@@ -1,0 +1,12 @@
+[package]
+name = "cicode-backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cicode-core = { path = "../cicode-core" }
+cicode-graph = { path = "../cicode-graph" }
+
+[lints]
+workspace = true

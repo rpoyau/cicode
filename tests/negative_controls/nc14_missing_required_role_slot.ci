@@ -1,0 +1,14 @@
+use lexicon core
+
+scope nc14:
+    given pinned repository repo
+
+    step missing_from passively:
+        read files passively
+        yielding immutable snapshot snap
+
+    step gate_it after missing_from:
+        verify snap.exit_code == 0
+        otherwise hold with HOLD_FAILED
+
+    emit snap

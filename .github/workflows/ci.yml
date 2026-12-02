@@ -1,0 +1,29 @@
+name: cicode-ci
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Debug tests (offline, warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace --offline
+      - name: Release tests (offline, warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace --release --offline
+      - name: CLI example & negative-control verification
+        run: |
+          cargo run --release --offline --bin cicode -- test examples
+          cargo run --release --offline --bin cicode -- test tests/negative_controls
+          cargo run --release --offline --bin cicode -- digest --strict examples --json > /tmp/manifest.json
+          cargo run --release --offline --bin cicode -- compile --target prompt examples/01_repo_patch_workflow.ci > /dev/null
+          cargo run --release --offline --bin cicode -- compile --target uow examples/01_repo_patch_workflow.ci > /dev/null
+          cargo run --release --offline --bin cicode -- compile --target aod-dec examples/02_q4_hinge_walk_audit.ci > /dev/null

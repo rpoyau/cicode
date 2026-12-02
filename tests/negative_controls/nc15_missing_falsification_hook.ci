@@ -1,0 +1,11 @@
+use lexicon core
+
+scope nc15:
+    given immutable state S
+    given immutable boundary B
+
+    step just_observe passively:
+        observe S on B passively
+        yielding immutable report rep
+
+    emit rep

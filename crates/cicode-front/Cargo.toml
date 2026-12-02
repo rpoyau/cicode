@@ -1,0 +1,11 @@
+[package]
+name = "cicode-front"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cicode-core = { path = "../cicode-core" }
+
+[lints]
+workspace = true

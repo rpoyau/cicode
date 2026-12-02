@@ -1,0 +1,19 @@
+[package]
+name = "cicode-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cicode"
+path = "src/main.rs"
+
+[dependencies]
+cicode-core = { path = "../cicode-core" }
+cicode-front = { path = "../cicode-front" }
+cicode-graph = { path = "../cicode-graph" }
+cicode-engine = { path = "../cicode-engine" }
+cicode-backends = { path = "../cicode-backends" }
+
+[lints]
+workspace = true

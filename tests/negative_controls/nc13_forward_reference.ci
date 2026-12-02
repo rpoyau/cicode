@@ -1,0 +1,15 @@
+use lexicon core
+
+scope nc13:
+    given immutable state S
+    given immutable boundary B
+
+    step use_before_def:
+        verify future_rep.back_reaction == 0
+        otherwise hold with HOLD_FAILED
+
+    step produce_late passively:
+        observe S on B passively
+        yielding immutable report future_rep
+
+    emit future_rep

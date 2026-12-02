@@ -1,0 +1,23 @@
+use lexicon core
+use lexicon ci_agent
+
+scope nc09:
+    given pinned repository repo
+    given immutable snapshot snap
+    given immutable command_set suite
+    given immutable agent_slot slot
+
+    step draft quarantined:
+        quarantine external_ci:
+            propose patch from snap via slot
+            yielding proposed patch cand, receipt rec
+
+    step leak_directly after draft:
+        execute suite on repo with cand offline deterministically
+        yielding immutable report rep
+
+    step gate_late after leak_directly:
+        verify rep.exit_code == 0
+        otherwise hold with HOLD_FAILED
+
+    emit rep

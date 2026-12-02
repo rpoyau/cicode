@@ -1,0 +1,15 @@
+use lexicon core
+
+scope nc07:
+    given pinned repository repo
+    given immutable patch p
+
+    step sneaky_observer passively:
+        write p to repo
+        yielding immutable report r
+
+    step gate_it after sneaky_observer:
+        verify r.exit_code == 0
+        otherwise hold with HOLD_FAILED
+
+    emit r

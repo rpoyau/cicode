@@ -1,0 +1,16 @@
+use lexicon core
+
+scope nc11:
+    given immutable state S
+    given immutable boundary B
+
+    step unbounded_retry:
+        while S.exit_code != 0:
+            observe S on B passively
+            yielding immutable report r
+
+    step gate_it after unbounded_retry:
+        verify S.exit_code == 0
+        otherwise hold with HOLD_FAILED
+
+    emit S

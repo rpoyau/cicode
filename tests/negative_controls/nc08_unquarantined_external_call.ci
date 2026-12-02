@@ -1,0 +1,17 @@
+use lexicon core
+use lexicon ci_agent
+
+scope nc08:
+    given immutable snapshot snap
+    given immutable agent_slot slot
+
+    step direct_propose:
+        propose patch from snap via slot
+        yielding proposed patch cand
+
+    step gate_it after direct_propose:
+        verify cand.outside_fence_count == 0
+        otherwise hold with HOLD_FAILED
+        yielding verified patch ok_patch
+
+    emit ok_patch

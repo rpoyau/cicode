@@ -1,0 +1,16 @@
+use lexicon core
+
+scope nc12:
+    given immutable state S
+    given immutable boundary B
+
+    step alpha after beta:
+        observe S on B passively
+        yielding immutable report ra
+
+    step beta after alpha:
+        verify S.exit_code == 0
+        otherwise hold with HOLD_FAILED
+        yielding verified verdict vb
+
+    emit vb

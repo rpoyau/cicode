@@ -1,0 +1,2 @@
+Carefully inspect the repo and fix the bug cleanly.
+Keep trying until it works well with at least 0.95 confidence and make sure everything looks good.

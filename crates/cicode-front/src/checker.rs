@@ -1,0 +1,1254 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use cicode_core::dag::{
+    ActionIr, BindingIr, CiDag, NodeIr, PremiseIr, QuarantineZoneIr, StepMode,
+};
+use cicode_core::diagnostics::{Diagnostic, RuleAnchor, Severity};
+use cicode_core::lexicon::{ActiveLexicon, BannedKind, EffectClass, LexiconRegistry};
+use cicode_core::rubric::CiRubric;
+use cicode_core::sha256::sha256_hex;
+
+use crate::ast::{ActionClause, Expr, Program, ScopeDecl, StepDecl, Stmt};
+use crate::parser::parse_source;
+
+#[derive(Clone, Debug)]
+pub struct CheckResult {
+    pub program: Program,
+    pub dags: Vec<CiDag>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub rubric: CiRubric,
+}
+
+#[derive(Clone, Debug)]
+struct VarInfo {
+    producer_step: Option<String>,
+    tainted: bool,
+    quarantine_zone: Option<String>,
+}
+
+/// Parse, run all 6 compile-time firewalls, compute the 8-bit `CiRubric`, and build canonical `CiDag`s.
+pub fn check_source(
+    file: &str,
+    source: &str,
+    registry: &LexiconRegistry,
+    strict: bool,
+) -> CheckResult {
+    let (program, mut diagnostics) = parse_source(file, source, registry);
+    let source_sha256 = sha256_hex(source.as_bytes());
+
+    let mut requested_lex = Vec::new();
+    for (name, line) in &program.use_lexicons {
+        if registry.get(name).is_none() {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "UnknownLexicon".to_string(),
+                rule: RuleAnchor::Ci1PremisesFixed,
+                file: file.to_string(),
+                line: *line,
+                column: 1,
+                message: format!("Unknown lexicon '{}'.", name),
+                suggested_fix: Some("Use 'core', 'ci_agent', 'ci_causal', 'aod', or load a pack via --lexicon-dir.".to_string()),
+                hoisted: false,
+            });
+        } else {
+            requested_lex.push(name.clone());
+        }
+    }
+
+    let mut active = registry
+        .build_active(&requested_lex)
+        .unwrap_or_else(|_| registry.build_active(&[]).expect("core lexicon"));
+
+    let mut user_nouns = Vec::new();
+    for nd in &program.noun_defs {
+        active.add_user_noun(nd.name.clone());
+        user_nouns.push(nd.name.clone());
+    }
+
+    if program.scopes.is_empty() && diagnostics.is_empty() {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code: "EmptyProgram".to_string(),
+            rule: RuleAnchor::Ci1PremisesFixed,
+            file: file.to_string(),
+            line: 1,
+            column: 1,
+            message: "Program declares zero scopes.".to_string(),
+            suggested_fix: Some("Declare at least one 'scope <name>:' block.".to_string()),
+            hoisted: false,
+        });
+    }
+
+    let mut dags = Vec::new();
+    let mut seen_scopes = BTreeSet::new();
+    for sc in &program.scopes {
+        if !seen_scopes.insert(sc.name.clone()) {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "DuplicateScopeAnchor".to_string(),
+                rule: RuleAnchor::Ci7AnchorsPrecise,
+                file: file.to_string(),
+                line: sc.line,
+                column: 1,
+                message: format!("Duplicate scope name '{}'.", sc.name),
+                suggested_fix: Some("Give every scope a unique identifier.".to_string()),
+                hoisted: false,
+            });
+        }
+        let mut sc_diags = Vec::new();
+        let dag = check_scope(
+            file,
+            &source_sha256,
+            sc,
+            &active,
+            &user_nouns,
+            strict,
+            &mut sc_diags,
+        );
+        diagnostics.extend(sc_diags);
+        dags.push(dag);
+    }
+
+    let mut rubric = CiRubric::new();
+    rubric.apply_diagnostics(&diagnostics);
+    for d in &mut dags {
+        d.rubric = rubric;
+    }
+
+    CheckResult {
+        program,
+        dags,
+        diagnostics,
+        rubric,
+    }
+}
+
+fn check_scope(
+    file: &str,
+    source_sha256: &str,
+    sc: &ScopeDecl,
+    active: &ActiveLexicon,
+    user_nouns: &[String],
+    strict: bool,
+    diags: &mut Vec<Diagnostic>,
+) -> CiDag {
+    let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
+    let mut premises_ir = Vec::new();
+
+    // Firewall 2 (CI1 / AF4): Midstream premise smuggling is forbidden.
+    for mg in &sc.midstream_givens {
+        diags.push(Diagnostic {
+            severity: if strict { Severity::Error } else { Severity::Warning },
+            code: "MidstreamPremiseForbidden".to_string(),
+            rule: RuleAnchor::Af4NoMidstreamImports,
+            file: file.to_string(),
+            line: mg.line,
+            column: 5,
+            message: format!(
+                "Midstream premise 'given {} {}' declared after steps have begun.",
+                mg.noun_type, mg.name
+            ),
+            suggested_fix: Some("Hoist all 'given' premises to the top of the scope before the first 'step'.".to_string()),
+            hoisted: !strict,
+        });
+    }
+
+    // Check upfront `given` premises.
+    for g in &sc.givens {
+        check_banned_word(file, &g.name, g.line, active, diags);
+        check_adjectives_and_noun(file, &g.adjectives, &g.noun_type, g.line, active, diags);
+        if let Some(dom) = &g.domain_expr {
+            check_expr_refs(file, dom, g.line, &env, active, None, None, &BTreeSet::new(), diags);
+        }
+        if let Some(def) = &g.default_expr {
+            check_expr_refs(file, def, g.line, &env, active, None, None, &BTreeSet::new(), diags);
+        }
+        if env.contains_key(&g.name) {
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: "DuplicateAnchor".to_string(),
+                rule: RuleAnchor::Ci7AnchorsPrecise,
+                file: file.to_string(),
+                line: g.line,
+                column: 5,
+                message: format!("Duplicate premise identifier '{}'.", g.name),
+                suggested_fix: Some("Use unique identifiers for every premise.".to_string()),
+                hoisted: false,
+            });
+        }
+        let tainted = g.adjectives.iter().any(|a| active.is_tainting_adjective(a));
+        env.insert(
+            g.name.clone(),
+            VarInfo {
+                producer_step: None,
+                tainted,
+                quarantine_zone: None,
+            },
+        );
+        premises_ir.push(PremiseIr {
+            name: g.name.clone(),
+            noun_type: g.noun_type.clone(),
+            adjectives: g.adjectives.clone(),
+            domain_expr: g.domain_expr.as_ref().map(Expr::to_canonical_string),
+            default_expr: g.default_expr.as_ref().map(Expr::to_canonical_string),
+            line: g.line,
+        });
+    }
+
+    // Collect step index and check duplicate step anchors.
+    let mut step_names = BTreeSet::new();
+    let mut step_order_map: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, st) in sc.steps.iter().enumerate() {
+        check_banned_word(file, &st.name, st.line, active, diags);
+        if !step_names.insert(st.name.clone()) {
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: "DuplicateStepAnchor".to_string(),
+                rule: RuleAnchor::Ci7AnchorsPrecise,
+                file: file.to_string(),
+                line: st.line,
+                column: 5,
+                message: format!("Duplicate step identifier '{}'.", st.name),
+                suggested_fix: Some("Rename one of the steps so every DAG node ID is unique.".to_string()),
+                hoisted: false,
+            });
+        } else {
+            step_order_map.insert(st.name.clone(), idx);
+        }
+    }
+
+    // Pre-collect future bindings so forward references get a clear ForwardReferenceForbidden diagnostic.
+    let mut all_future_bindings: BTreeMap<String, String> = BTreeMap::new();
+    for st in &sc.steps {
+        let mut names = Vec::new();
+        collect_yield_names(&st.body, &mut names);
+        for n in names {
+            all_future_bindings.entry(n).or_insert_with(|| st.name.clone());
+        }
+    }
+
+    let mut raw_nodes: Vec<NodeIr> = Vec::new();
+    let mut quarantine_zones: BTreeMap<String, QuarantineZoneIr> = BTreeMap::new();
+    let mut has_verification_hook = !sc.falsifiers.is_empty();
+    let mut has_hold_gate = false;
+
+    for st in &sc.steps {
+        for dep in &st.after {
+            if !step_names.contains(dep) {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "UnknownStepAnchor".to_string(),
+                    rule: RuleAnchor::Ci7AnchorsPrecise,
+                    file: file.to_string(),
+                    line: st.line,
+                    column: 5,
+                    message: format!("Step '{}' declares 'after {}', but step '{}' does not exist.", st.name, dep, dep),
+                    suggested_fix: Some("Reference an existing declared step ID in 'after'.".to_string()),
+                    hoisted: false,
+                });
+            }
+        }
+
+        let mut ctx = StepCheckCtx {
+            file,
+            step: st,
+            active,
+            env: &mut env,
+            all_future_bindings: &all_future_bindings,
+            local_loop_vars: BTreeSet::new(),
+            effects: BTreeSet::new(),
+            actions: Vec::new(),
+            data_deps: BTreeSet::new(),
+            outputs: Vec::new(),
+            hold_codes: BTreeSet::new(),
+            quarantine_zones: &mut quarantine_zones,
+            has_verification_hook: &mut has_verification_hook,
+            has_hold_gate: &mut has_hold_gate,
+            diags,
+        };
+        ctx.check_stmts(&st.body, None);
+
+        let mut deps_order: Vec<String> = st.after.clone();
+        deps_order.sort();
+        deps_order.dedup();
+
+        raw_nodes.push(NodeIr {
+            id: st.name.clone(),
+            rank: 0,
+            mode: st.mode,
+            effects: ctx.effects.into_iter().collect(),
+            actions: ctx.actions,
+            depends_on_data: ctx.data_deps.into_iter().collect(),
+            depends_on_order: deps_order,
+            outputs: ctx.outputs,
+            hold_codes: ctx.hold_codes.into_iter().collect(),
+            line: st.line,
+        });
+    }
+
+    // Check emits (and forbid emitting unadmitted quarantined bindings directly).
+    let mut emit_strs = Vec::new();
+    for (ex, line) in &sc.emits {
+        let mut referenced = BTreeSet::new();
+        ex.collect_root_idents(&mut referenced);
+        for id in &referenced {
+            if let Some(info) = env.get(id) {
+                if info.tainted {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "UnadmittedQuarantineLeak".to_string(),
+                        rule: RuleAnchor::Ci4QuarantineGated,
+                        file: file.to_string(),
+                        line: *line,
+                        column: 5,
+                        message: format!(
+                            "Cannot emit quarantined/proposed binding '{}' without first passing it through a 'verify'/'admit' gate.",
+                            id
+                        ),
+                        suggested_fix: Some(format!("Verify '{}' in a Gate step yielding a verified/admitted binding before emitting.", id)),
+                        hoisted: false,
+                    });
+                }
+            }
+        }
+        check_expr_refs(file, ex, *line, &env, active, Some(&all_future_bindings), None, &BTreeSet::new(), diags);
+        emit_strs.push(ex.to_canonical_string());
+    }
+
+    // Check falsifiers.
+    let mut falsifier_strs = Vec::new();
+    for (ex, line) in &sc.falsifiers {
+        check_expr_refs(file, ex, *line, &env, active, Some(&all_future_bindings), None, &BTreeSet::new(), diags);
+        falsifier_strs.push(ex.to_canonical_string());
+    }
+
+    // Firewall 6 (CI6): Concrete verification/falsification hook & typed HOLD gate required in strict mode.
+    if strict && (!has_verification_hook || !has_hold_gate) {
+        let missing = match (has_verification_hook, has_hold_gate) {
+            (false, false) => "both a verification/falsification hook ('verify'/'require'/'falsify when') and a typed 'HOLD_*' gate",
+            (false, true) => "a concrete verification/falsification hook ('verify'/'require'/'falsify when')",
+            (true, false) => "at least one typed 'HOLD_*' failure path",
+            (true, true) => unreachable!(),
+        };
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "MissingFalsificationHook".to_string(),
+            rule: RuleAnchor::Ci6FalsificationTied,
+            file: file.to_string(),
+            line: sc.line,
+            column: 1,
+            message: format!("Scope '{}' lacks {}.", sc.name, missing),
+            suggested_fix: Some("Bind explicit 'verify ... otherwise hold with HOLD_<CODE>' and/or 'falsify when:' checks.".to_string()),
+            hoisted: false,
+        });
+    }
+
+    // Firewall 2 (CI8): Verify DAG acyclicity via Kahn's algorithm and assign canonical topological ranks.
+    let ordered_nodes = topo_sort_nodes(file, raw_nodes, diags);
+
+    let mut dag = CiDag {
+        source_file: file.to_string(),
+        source_sha256: source_sha256.to_string(),
+        scope: sc.name.clone(),
+        frozen: sc.frozen,
+        lexicon_pins: active.pins.clone(),
+        rubric: CiRubric::new(),
+        user_nouns: user_nouns.to_vec(),
+        premises: premises_ir,
+        nodes: ordered_nodes,
+        quarantine_zones: quarantine_zones.into_values().collect(),
+        emits: emit_strs,
+        falsifiers: falsifier_strs,
+        graph_sha256: String::new(),
+    };
+    dag.graph_sha256 = dag.compute_graph_sha256();
+    dag
+}
+
+struct StepCheckCtx<'a> {
+    file: &'a str,
+    step: &'a StepDecl,
+    active: &'a ActiveLexicon,
+    env: &'a mut BTreeMap<String, VarInfo>,
+    all_future_bindings: &'a BTreeMap<String, String>,
+    local_loop_vars: BTreeSet<String>,
+    effects: BTreeSet<EffectClass>,
+    actions: Vec<ActionIr>,
+    data_deps: BTreeSet<String>,
+    outputs: Vec<BindingIr>,
+    hold_codes: BTreeSet<String>,
+    quarantine_zones: &'a mut BTreeMap<String, QuarantineZoneIr>,
+    has_verification_hook: &'a mut bool,
+    has_hold_gate: &'a mut bool,
+    diags: &'a mut Vec<Diagnostic>,
+}
+
+impl<'a> StepCheckCtx<'a> {
+    fn check_stmts(&mut self, stmts: &[Stmt], in_quarantine: Option<&str>) {
+        for st in stmts {
+            match st {
+                Stmt::Quarantine { zone, body, line } => {
+                    if self.step.mode == StepMode::Passive {
+                        self.diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "PassiveBackReactionForbidden".to_string(),
+                            rule: RuleAnchor::Ci5PassiveIsolated,
+                            file: self.file.to_string(),
+                            line: *line,
+                            column: 9,
+                            message: format!(
+                                "Quarantine block '{}' is forbidden inside passive step '{}'.",
+                                zone, self.step.name
+                            ),
+                            suggested_fix: Some("Move external/CI calls into a dedicated 'step <name> quarantined:' block.".to_string()),
+                            hoisted: false,
+                        });
+                    } else if self.step.mode != StepMode::Quarantined {
+                        self.diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "QuarantineRequiresQuarantinedStep".to_string(),
+                            rule: RuleAnchor::Ci4QuarantineGated,
+                            file: self.file.to_string(),
+                            line: *line,
+                            column: 9,
+                            message: format!(
+                                "Quarantine block '{}' requires its enclosing step '{}' to declare 'quarantined'.",
+                                zone, self.step.name
+                            ),
+                            suggested_fix: Some(format!("Change header to 'step {} quarantined:'.", self.step.name)),
+                            hoisted: false,
+                        });
+                    }
+                    self.quarantine_zones
+                        .entry(zone.clone())
+                        .or_insert_with(|| QuarantineZoneIr {
+                            zone: zone.clone(),
+                            step: self.step.name.clone(),
+                            verbs: Vec::new(),
+                            outputs: Vec::new(),
+                            gated_by: Vec::new(),
+                        });
+                    self.check_stmts(body, Some(zone.as_str()));
+                }
+                Stmt::When {
+                    branches,
+                    otherwise,
+                    line,
+                } => {
+                    if otherwise.is_none() {
+                        self.diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "NonExhaustiveBranch".to_string(),
+                            rule: RuleAnchor::Ci3ChoicesBounded,
+                            file: self.file.to_string(),
+                            line: *line,
+                            column: 9,
+                            message: format!(
+                                "Non-exhaustive 'when' statement in step '{}' is missing an 'otherwise:' branch.",
+                                self.step.name
+                            ),
+                            suggested_fix: Some("Add an explicit 'otherwise:' branch (e.g. 'hold with HOLD_<CODE>').".to_string()),
+                            hoisted: false,
+                        });
+                    }
+                    for (cond, body, bline) in branches {
+                        check_expr_refs(
+                            self.file,
+                            cond,
+                            *bline,
+                            self.env,
+                            self.active,
+                            Some(self.all_future_bindings),
+                            Some(&mut self.data_deps),
+                            &self.local_loop_vars,
+                            self.diags,
+                        );
+                        self.check_stmts(body, in_quarantine);
+                    }
+                    if let Some(ob) = otherwise {
+                        self.check_stmts(ob, in_quarantine);
+                    }
+                }
+                Stmt::ForEach {
+                    noun_type,
+                    var,
+                    bounded,
+                    iter,
+                    body,
+                    otherwise_hold,
+                    line,
+                    ..
+                } => {
+                    if !*bounded {
+                        self.diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "UnboundedIteration".to_string(),
+                            rule: RuleAnchor::Ci3ChoicesBounded,
+                            file: self.file.to_string(),
+                            line: *line,
+                            column: 9,
+                            message: format!(
+                                "'for each {}' in step '{}' must explicitly declare 'over bounded <expr>'.",
+                                var, self.step.name
+                            ),
+                            suggested_fix: Some(format!("Rewrite as 'for each {} over bounded <expr> at most <N>:'.", var)),
+                            hoisted: false,
+                        });
+                    }
+                    if let Some(nt) = noun_type {
+                        check_adjectives_and_noun(self.file, &[], nt, *line, self.active, self.diags);
+                    }
+                    check_banned_word(self.file, var, *line, self.active, self.diags);
+                    check_expr_refs(
+                        self.file,
+                        iter,
+                        *line,
+                        self.env,
+                        self.active,
+                        Some(self.all_future_bindings),
+                        Some(&mut self.data_deps),
+                        &self.local_loop_vars,
+                        self.diags,
+                    );
+                    self.local_loop_vars.insert(var.clone());
+                    self.check_stmts(body, in_quarantine);
+                    self.local_loop_vars.remove(var);
+                    if let Some((code, carrying)) = otherwise_hold {
+                        self.record_hold(code, *line);
+                        if let Some(c) = carrying {
+                            check_expr_refs(
+                                self.file,
+                                c,
+                                *line,
+                                self.env,
+                                self.active,
+                                Some(self.all_future_bindings),
+                                Some(&mut self.data_deps),
+                                &self.local_loop_vars,
+                                self.diags,
+                            );
+                        }
+                    }
+                }
+                Stmt::WhileLoop { line, .. } => {
+                    self.diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "UnboundedIteration".to_string(),
+                        rule: RuleAnchor::Ci3ChoicesBounded,
+                        file: self.file.to_string(),
+                        line: *line,
+                        column: 9,
+                        message: format!(
+                            "Unbounded 'while'/'loop' construct is forbidden in step '{}'.",
+                            self.step.name
+                        ),
+                        suggested_fix: Some("Replace with 'for each <item> over bounded <domain> at most <N>:' and a typed HOLD_* fallback.".to_string()),
+                        hoisted: false,
+                    });
+                }
+                Stmt::Hold {
+                    code,
+                    carrying,
+                    line,
+                } => {
+                    self.effects.insert(EffectClass::Gate);
+                    self.record_hold(code, *line);
+                    if let Some(c) = carrying {
+                        check_expr_refs(
+                            self.file,
+                            c,
+                            *line,
+                            self.env,
+                            self.active,
+                            Some(self.all_future_bindings),
+                            Some(&mut self.data_deps),
+                            &self.local_loop_vars,
+                            self.diags,
+                        );
+                    }
+                    let mut preps = BTreeMap::new();
+                    preps.insert("with".to_string(), code.clone());
+                    if let Some(c) = carrying {
+                        preps.insert("carrying".to_string(), c.to_canonical_string());
+                    }
+                    self.actions.push(ActionIr {
+                        verb: "hold".to_string(),
+                        effect: EffectClass::Gate,
+                        direct_object: None,
+                        prepositions: preps,
+                        adverbs: Vec::new(),
+                        hold_code: Some(code.clone()),
+                        yields: Vec::new(),
+                        in_quarantine: in_quarantine.map(ToString::to_string),
+                        line: *line,
+                    });
+                }
+                Stmt::ActionChain { clauses, .. } => {
+                    for (_, cl) in clauses {
+                        self.check_action_clause(cl, in_quarantine);
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_hold(&mut self, code: &str, line: usize) {
+        *self.has_hold_gate = true;
+        self.hold_codes.insert(code.to_string());
+        if !code.starts_with("HOLD_") {
+            self.diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: "InvalidHoldCode".to_string(),
+                rule: RuleAnchor::Ci6FalsificationTied,
+                file: self.file.to_string(),
+                line,
+                column: 9,
+                message: format!("Hold code '{}' must use canonical prefix 'HOLD_'.", code),
+                suggested_fix: Some(format!("Rename to 'HOLD_{}'.", code.to_uppercase())),
+                hoisted: false,
+            });
+        }
+    }
+
+    fn check_action_clause(&mut self, cl: &ActionClause, in_quarantine: Option<&str>) {
+        // 1. Check banned verbs / unknown verbs.
+        if let Some(banned) = self.active.banned.get(&cl.verb) {
+            self.diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: "WishyWashyTermForbidden".to_string(),
+                rule: RuleAnchor::Ci2LexiconClean,
+                file: self.file.to_string(),
+                line: cl.line,
+                column: 9,
+                message: format!("Wishy-washy verb '{}' is forbidden in strict cicode.", cl.verb),
+                suggested_fix: Some(banned.hint.clone()),
+                hoisted: false,
+            });
+            return;
+        }
+
+        let Some(vspec) = self.active.verbs.get(&cl.verb).cloned() else {
+            self.diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: "UnknownLexiconVerb".to_string(),
+                rule: RuleAnchor::Ci2LexiconClean,
+                file: self.file.to_string(),
+                line: cl.line,
+                column: 9,
+                message: format!(
+                    "Unknown verb '{}' in step '{}'. Import its domain lexicon or use a core verb.",
+                    cl.verb, self.step.name
+                ),
+                suggested_fix: Some("Import the appropriate 'use lexicon <pack>' or replace with a declared verb.".to_string()),
+                hoisted: false,
+            });
+            return;
+        };
+
+        self.effects.insert(vspec.effect);
+        if matches!(cl.verb.as_str(), "verify" | "require" | "falsify" | "fence_check") {
+            *self.has_verification_hook = true;
+        }
+
+        // 2. Effect firewalls: Passive zero-back-reaction & Quarantine containment.
+        if self.step.mode == StepMode::Passive
+            && matches!(vspec.effect, EffectClass::Transition | EffectClass::Quarantined)
+        {
+            self.diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: "PassiveBackReactionForbidden".to_string(),
+                rule: RuleAnchor::Ci5PassiveIsolated,
+                file: self.file.to_string(),
+                line: cl.line,
+                column: 9,
+                message: format!(
+                    "Verb '{}' (effect={}) is forbidden inside passive step '{}'; passive observation must have zero back-reaction.",
+                    cl.verb,
+                    vspec.effect.as_str(),
+                    self.step.name
+                ),
+                suggested_fix: Some("Use a passive verb ('read', 'observe', 'measure', 'inspect', 'audit') or move mutation out of the passive step.".to_string()),
+                hoisted: false,
+            });
+        }
+
+        if vspec.effect == EffectClass::Quarantined && in_quarantine.is_none() {
+            self.diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: "UnquarantinedExternalCall".to_string(),
+                rule: RuleAnchor::Ci4QuarantineGated,
+                file: self.file.to_string(),
+                line: cl.line,
+                column: 9,
+                message: format!(
+                    "External/nondeterministic verb '{}' must execute inside an explicit 'quarantine <zone>:' block.",
+                    cl.verb
+                ),
+                suggested_fix: Some("Wrap this call in 'quarantine external_ci:' inside a 'step <name> quarantined:' block.".to_string()),
+                hoisted: false,
+            });
+        }
+
+        // 3. Check adverbs against lexicon + verb effect compatibility.
+        for adv in &cl.adverbs {
+            if let Some(b) = self.active.banned.get(adv) {
+                self.diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "WishyWashyTermForbidden".to_string(),
+                    rule: RuleAnchor::Ci2LexiconClean,
+                    file: self.file.to_string(),
+                    line: cl.line,
+                    column: 9,
+                    message: format!("Wishy-washy adverb '{}' is forbidden in strict cicode.", adv),
+                    suggested_fix: Some(b.hint.clone()),
+                    hoisted: false,
+                });
+                continue;
+            }
+            match self.active.adverbs.get(adv) {
+                Some(aspec) => {
+                    if !aspec.compatible_effects.contains(&vspec.effect) {
+                        self.diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "IncompatibleAdverbEffect".to_string(),
+                            rule: RuleAnchor::Ci5PassiveIsolated,
+                            file: self.file.to_string(),
+                            line: cl.line,
+                            column: 9,
+                            message: format!(
+                                "Adverb '{}' is incompatible with verb '{}' (effect={}).",
+                                adv,
+                                cl.verb,
+                                vspec.effect.as_str()
+                            ),
+                            suggested_fix: Some("Use an adverb compatible with the verb's effect class.".to_string()),
+                            hoisted: false,
+                        });
+                    }
+                }
+                None => {
+                    self.diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "UnknownLexiconAdverb".to_string(),
+                        rule: RuleAnchor::Ci2LexiconClean,
+                        file: self.file.to_string(),
+                        line: cl.line,
+                        column: 9,
+                        message: format!("Unknown adverb '{}' on verb '{}'.", adv, cl.verb),
+                        suggested_fix: Some("Replace with a formal core adverb (e.g. 'passively', 'deterministically', 'strictly').".to_string()),
+                        hoisted: false,
+                    });
+                }
+            }
+        }
+
+        // 4. Check prepositional role slots (required, allowed, no duplicates).
+        let mut used_preps = BTreeSet::new();
+        let mut prep_map = BTreeMap::new();
+        for (prep, arg) in &cl.prepositions {
+            if !used_preps.insert(prep.clone()) {
+                self.diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "DuplicateRoleSlot".to_string(),
+                    rule: RuleAnchor::Ci7AnchorsPrecise,
+                    file: self.file.to_string(),
+                    line: cl.line,
+                    column: 9,
+                    message: format!("Duplicate preposition '{}' on verb '{}'.", prep, cl.verb),
+                    suggested_fix: Some("Combine multiple values into a tuple or remove the duplicate role slot.".to_string()),
+                    hoisted: false,
+                });
+            }
+            if !vspec.required_preps.contains(prep) && !vspec.optional_preps.contains(prep) {
+                self.diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "UndeclaredRoleSlot".to_string(),
+                    rule: RuleAnchor::Ci7AnchorsPrecise,
+                    file: self.file.to_string(),
+                    line: cl.line,
+                    column: 9,
+                    message: format!(
+                        "Preposition '{}' is not an allowed role slot for verb '{}'.",
+                        prep, cl.verb
+                    ),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
+            prep_map.insert(prep.clone(), arg.to_canonical_string());
+        }
+        for req in &vspec.required_preps {
+            if !used_preps.contains(req) {
+                self.diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "MissingRequiredRoleSlot".to_string(),
+                    rule: RuleAnchor::Ci7AnchorsPrecise,
+                    file: self.file.to_string(),
+                    line: cl.line,
+                    column: 9,
+                    message: format!(
+                        "Verb '{}' in step '{}' requires prepositional role slot '{}'.",
+                        cl.verb, self.step.name, req
+                    ),
+                    suggested_fix: Some(format!("Add '{} <target>' to '{}'.", req, cl.verb)),
+                    hoisted: false,
+                });
+            }
+        }
+
+        // 5. Check referenced inputs & quarantine taint propagation!
+        let mut referenced_inputs = BTreeSet::new();
+        if let Some(dobj) = &cl.direct_object {
+            // Allow bare lexicon nouns as categorical direct objects (e.g. `read files`, `propose patch`, `measure outcome`).
+            let is_lexicon_noun_obj = matches!(dobj, Expr::Ident(name) if self.active.nouns.contains(name) && !self.env.contains_key(name));
+            if !is_lexicon_noun_obj {
+                dobj.collect_root_idents(&mut referenced_inputs);
+                check_expr_refs(
+                    self.file,
+                    dobj,
+                    cl.line,
+                    self.env,
+                    self.active,
+                    Some(self.all_future_bindings),
+                    Some(&mut self.data_deps),
+                    &self.local_loop_vars,
+                    self.diags,
+                );
+            }
+        }
+        for (prep, arg) in &cl.prepositions {
+            // Allow symbolic exclusion tags after `without` (e.g., `without motif_labels`, `without inserting_zero`).
+            let is_exclusion_tag = prep == "without" && matches!(arg, Expr::Ident(w) if !self.active.banned.contains_key(w));
+            if !is_exclusion_tag {
+                arg.collect_root_idents(&mut referenced_inputs);
+                check_expr_refs(
+                    self.file,
+                    arg,
+                    cl.line,
+                    self.env,
+                    self.active,
+                    Some(self.all_future_bindings),
+                    Some(&mut self.data_deps),
+                    &self.local_loop_vars,
+                    self.diags,
+                );
+            }
+        }
+
+        // Check quarantine taint on consumed bindings.
+        let mut consumed_tainted_zones = Vec::new();
+        for ident in &referenced_inputs {
+            if let Some(info) = self.env.get(ident) {
+                if info.tainted {
+                    if vspec.effect == EffectClass::Gate {
+                        if let Some(z) = &info.quarantine_zone {
+                            consumed_tainted_zones.push(z.clone());
+                        }
+                    } else if in_quarantine.is_none()
+                        && matches!(vspec.effect, EffectClass::Transition | EffectClass::Pure)
+                    {
+                        self.diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "UnadmittedQuarantineLeak".to_string(),
+                            rule: RuleAnchor::Ci4QuarantineGated,
+                            file: self.file.to_string(),
+                            line: cl.line,
+                            column: 9,
+                            message: format!(
+                                "Tainted quarantined/proposed binding '{}' cannot flow directly into '{}' ({}) without passing through a Gate ('verify'/'admit').",
+                                ident,
+                                cl.verb,
+                                vspec.effect.as_str()
+                            ),
+                            suggested_fix: Some(format!("Verify '{}' with 'verify {} ... yielding verified ...' before using it in '{}'.", ident, ident, cl.verb)),
+                            hoisted: false,
+                        });
+                    }
+                }
+            }
+        }
+        for z in consumed_tainted_zones {
+            if let Some(qz) = self.quarantine_zones.get_mut(&z) {
+                if !qz.gated_by.contains(&self.step.name) {
+                    qz.gated_by.push(self.step.name.clone());
+                }
+            }
+        }
+
+        // 6. Check `otherwise hold with`.
+        let mut hold_code_out = None;
+        if let Some((code, carrying)) = &cl.otherwise_hold {
+            self.record_hold(code, cl.line);
+            hold_code_out = Some(code.clone());
+            if let Some(c) = carrying {
+                check_expr_refs(
+                    self.file,
+                    c,
+                    cl.line,
+                    self.env,
+                    self.active,
+                    Some(self.all_future_bindings),
+                    Some(&mut self.data_deps),
+                    &self.local_loop_vars,
+                    self.diags,
+                );
+            }
+        }
+
+        // 7. Register yielded bindings with provenance & taint status.
+        let mut yields_ir = Vec::new();
+        for b in &cl.yields {
+            check_banned_word(self.file, &b.name, b.line, self.active, self.diags);
+            check_adjectives_and_noun(
+                self.file,
+                &b.adjectives,
+                &b.noun_type,
+                b.line,
+                self.active,
+                self.diags,
+            );
+            let explicit_taint = b.adjectives.iter().any(|a| self.active.is_tainting_adjective(a));
+            let explicit_admit = b.adjectives.iter().any(|a| self.active.is_admitting_adjective(a));
+            let tainted = if vspec.effect == EffectClass::Gate && !explicit_taint {
+                false
+            } else if explicit_taint {
+                true
+            } else if in_quarantine.is_some() && b.noun_type != "receipt" && !explicit_admit {
+                true
+            } else {
+                false
+            };
+
+            if let Some(zone_name) = in_quarantine {
+                if let Some(qz) = self.quarantine_zones.get_mut(zone_name) {
+                    if !qz.verbs.contains(&cl.verb) {
+                        qz.verbs.push(cl.verb.clone());
+                    }
+                    if !qz.outputs.contains(&b.name) {
+                        qz.outputs.push(b.name.clone());
+                    }
+                }
+            }
+
+            self.env.insert(
+                b.name.clone(),
+                VarInfo {
+                    producer_step: Some(self.step.name.clone()),
+                    tainted,
+                    quarantine_zone: in_quarantine.map(ToString::to_string),
+                },
+            );
+
+            let bir = BindingIr {
+                name: b.name.clone(),
+                noun_type: b.noun_type.clone(),
+                adjectives: b.adjectives.clone(),
+                tainted,
+            };
+            self.outputs.push(bir.clone());
+            yields_ir.push(bir);
+        }
+
+        self.actions.push(ActionIr {
+            verb: cl.verb.clone(),
+            effect: vspec.effect,
+            direct_object: cl.direct_object.as_ref().map(Expr::to_canonical_string),
+            prepositions: prep_map,
+            adverbs: cl.adverbs.clone(),
+            hold_code: hold_code_out,
+            yields: yields_ir,
+            in_quarantine: in_quarantine.map(ToString::to_string),
+            line: cl.line,
+        });
+    }
+}
+
+fn check_banned_word(
+    file: &str,
+    word: &str,
+    line: usize,
+    active: &ActiveLexicon,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let Some(b) = active.banned.get(word) {
+        let code = match b.kind {
+            BannedKind::Pronoun => "DanglingPronounForbidden",
+            _ => "WishyWashyTermForbidden",
+        };
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: code.to_string(),
+            rule: RuleAnchor::Ci2LexiconClean,
+            file: file.to_string(),
+            line,
+            column: 1,
+            message: format!("Banned {} '{}' is forbidden in strict cicode.", b.kind.as_str(), word),
+            suggested_fix: Some(b.hint.clone()),
+            hoisted: false,
+        });
+    }
+}
+
+fn check_adjectives_and_noun(
+    file: &str,
+    adjectives: &[String],
+    noun_type: &str,
+    line: usize,
+    active: &ActiveLexicon,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for adj in adjectives {
+        if let Some(b) = active.banned.get(adj) {
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: "WishyWashyTermForbidden".to_string(),
+                rule: RuleAnchor::Ci2LexiconClean,
+                file: file.to_string(),
+                line,
+                column: 1,
+                message: format!("Wishy-washy adjective '{}' is forbidden in strict cicode.", adj),
+                suggested_fix: Some(b.hint.clone()),
+                hoisted: false,
+            });
+        } else if !active.adjectives.contains_key(adj) {
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: "UnknownLexiconAdjective".to_string(),
+                rule: RuleAnchor::Ci2LexiconClean,
+                file: file.to_string(),
+                line,
+                column: 1,
+                message: format!("Unknown adjective '{}' (not in imported lexicons).", adj),
+                suggested_fix: Some("Use a declared adjective from 'core' or an imported lexicon pack.".to_string()),
+                hoisted: false,
+            });
+        }
+    }
+    if let Some(b) = active.banned.get(noun_type) {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "DanglingPronounForbidden".to_string(),
+            rule: RuleAnchor::Ci2LexiconClean,
+            file: file.to_string(),
+            line,
+            column: 1,
+            message: format!("Banned term '{}' cannot be used as a noun type.", noun_type),
+            suggested_fix: Some(b.hint.clone()),
+            hoisted: false,
+        });
+    } else if !active.nouns.contains(noun_type) {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "UnknownLexiconNoun".to_string(),
+            rule: RuleAnchor::Ci2LexiconClean,
+            file: file.to_string(),
+            line,
+            column: 1,
+            message: format!("Unknown noun type '{}'. Declare it via 'define noun' or import its lexicon pack.", noun_type),
+            suggested_fix: Some(format!("Add 'define noun {}:' or import the domain lexicon defining '{}'.", noun_type, noun_type)),
+            hoisted: false,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_expr_refs(
+    file: &str,
+    expr: &Expr,
+    line: usize,
+    env: &BTreeMap<String, VarInfo>,
+    active: &ActiveLexicon,
+    future_bindings: Option<&BTreeMap<String, String>>,
+    mut data_deps: Option<&mut BTreeSet<String>>,
+    local_vars: &BTreeSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut idents = BTreeSet::new();
+    expr.collect_root_idents(&mut idents);
+    for id in idents {
+        if let Some(b) = active.banned.get(&id) {
+            let code = match b.kind {
+                BannedKind::Pronoun => "DanglingPronounForbidden",
+                _ => "WishyWashyTermForbidden",
+            };
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                code: code.to_string(),
+                rule: RuleAnchor::Ci2LexiconClean,
+                file: file.to_string(),
+                line,
+                column: 1,
+                message: format!("Banned {} '{}' referenced in expression.", b.kind.as_str(), id),
+                suggested_fix: Some(b.hint.clone()),
+                hoisted: false,
+            });
+            continue;
+        }
+        if local_vars.contains(&id) {
+            continue;
+        }
+        if let Some(info) = env.get(&id) {
+            if let (Some(deps), Some(prod)) = (data_deps.as_deref_mut(), &info.producer_step) {
+                deps.insert(prod.clone());
+            }
+            continue;
+        }
+        if let Some(future) = future_bindings {
+            if let Some(prod_step) = future.get(&id) {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "ForwardReferenceForbidden".to_string(),
+                    rule: RuleAnchor::Ci8DagClosed,
+                    file: file.to_string(),
+                    line,
+                    column: 1,
+                    message: format!(
+                        "Forward reference to '{}' (produced downstream by step '{}') violates strict DAG causal order.",
+                        id, prod_step
+                    ),
+                    suggested_fix: Some(format!("Reorder steps so '{}' executes before referencing '{}'.", prod_step, id)),
+                    hoisted: false,
+                });
+                continue;
+            }
+        }
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "UnboundIdentifier".to_string(),
+            rule: RuleAnchor::Rf2Closure,
+            file: file.to_string(),
+            line,
+            column: 1,
+            message: format!("Unbound identifier '{}' (RF2 closure: no undeclared free variables).", id),
+            suggested_fix: Some(format!("Declare '{}' in a 'given' premise or yield it from an upstream step.", id)),
+            hoisted: false,
+        });
+    }
+}
+
+fn collect_yield_names(stmts: &[Stmt], out: &mut Vec<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Quarantine { body, .. } | Stmt::WhileLoop { body, .. } | Stmt::ForEach { body, .. } => {
+                collect_yield_names(body, out);
+            }
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (_, b, _) in branches {
+                    collect_yield_names(b, out);
+                }
+                if let Some(ob) = otherwise {
+                    collect_yield_names(ob, out);
+                }
+            }
+            Stmt::Hold { .. } => {}
+            Stmt::ActionChain { clauses, .. } => {
+                for (_, cl) in clauses {
+                    for b in &cl.yields {
+                        out.push(b.name.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn topo_sort_nodes(
+    file: &str,
+    nodes: Vec<NodeIr>,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<NodeIr> {
+    let mut by_id: BTreeMap<String, NodeIr> = BTreeMap::new();
+    for n in nodes {
+        by_id.insert(n.id.clone(), n);
+    }
+
+    let mut in_deg: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, n) in &by_id {
+        let mut all_deps = BTreeSet::new();
+        for d in &n.depends_on_data {
+            if d != id && by_id.contains_key(d) {
+                all_deps.insert(d.clone());
+            }
+        }
+        for d in &n.depends_on_order {
+            if d == id {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "CycleDetected".to_string(),
+                    rule: RuleAnchor::Ci8DagClosed,
+                    file: file.to_string(),
+                    line: n.line,
+                    column: 5,
+                    message: format!("Self-cycle detected on step '{}'.", id),
+                    suggested_fix: Some("Remove self-dependency from 'after'.".to_string()),
+                    hoisted: false,
+                });
+            } else if by_id.contains_key(d) {
+                all_deps.insert(d.clone());
+            }
+        }
+        in_deg.insert(id.clone(), all_deps.len());
+        for d in all_deps {
+            dependents.entry(d).or_default().push(id.clone());
+        }
+    }
+
+    // Kahn's algorithm with deterministic lexicographical tie-breaking & exact rank tracking.
+    let mut ready: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut ranks: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, &deg) in &in_deg {
+        if deg == 0 {
+            ranks.insert(id.clone(), 0);
+            ready.insert((0, id.clone()));
+        }
+    }
+
+    let mut ordered = Vec::new();
+    while let Some((rank, id)) = ready.pop_first() {
+        if let Some(mut node) = by_id.remove(&id) {
+            node.rank = rank;
+            ordered.push(node);
+        }
+        if let Some(children) = dependents.get(&id) {
+            for child in children {
+                let entry = ranks.entry(child.clone()).or_insert(0);
+                *entry = (*entry).max(rank + 1);
+                if let Some(deg) = in_deg.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert((*ranks.get(child).unwrap_or(&0), child.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    if !by_id.is_empty() {
+        let cycle_members: Vec<String> = by_id.keys().cloned().collect();
+        let first_line = by_id.values().next().map(|n| n.line).unwrap_or(1);
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "CycleDetected".to_string(),
+            rule: RuleAnchor::Ci8DagClosed,
+            file: file.to_string(),
+            line: first_line,
+            column: 5,
+            message: format!(
+                "Dependency cycle detected among steps: [{}]. Instructions must form a strict DAG.",
+                cycle_members.join(", ")
+            ),
+            suggested_fix: Some("Break the cycle so every step depends strictly on earlier steps.".to_string()),
+            hoisted: false,
+        });
+        for (_, n) in by_id {
+            ordered.push(n);
+        }
+    }
+
+    ordered
+}

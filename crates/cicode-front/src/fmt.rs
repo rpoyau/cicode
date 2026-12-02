@@ -1,0 +1,231 @@
+use cicode_core::dag::StepMode;
+
+use crate::ast::{
+    ActionClause, BindingDecl, ChainJoin, GivenDecl, NounBody, Program, ScopeDecl, StepDecl, Stmt,
+};
+
+/// Canonical idempotent `.ci` formatter (`format_program(parse(format_program(p))) == format_program(p)`).
+pub fn format_program(program: &Program) -> String {
+    let mut out = String::new();
+    for (lex, _) in &program.use_lexicons {
+        out.push_str(&format!("use lexicon {}\n", lex));
+    }
+    for (sc, _) in &program.use_scopes {
+        out.push_str(&format!("use scope {}\n", sc));
+    }
+    if !program.use_lexicons.is_empty() || !program.use_scopes.is_empty() {
+        out.push('\n');
+    }
+    for nd in &program.noun_defs {
+        match &nd.body {
+            NounBody::Alias(ex) => {
+                out.push_str(&format!("define noun {} = {}\n\n", nd.name, ex.to_canonical_string()));
+            }
+            NounBody::Fields(fields) => {
+                out.push_str(&format!("define noun {}:\n", nd.name));
+                for (fname, fty) in fields {
+                    out.push_str(&format!("    {}: {}\n", fname, fty));
+                }
+                out.push('\n');
+            }
+        }
+    }
+    for (idx, sc) in program.scopes.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        format_scope(sc, &mut out);
+    }
+    out
+}
+
+fn format_scope(sc: &ScopeDecl, out: &mut String) {
+    if sc.frozen {
+        out.push_str(&format!("scope {} frozen:\n", sc.name));
+    } else {
+        out.push_str(&format!("scope {}:\n", sc.name));
+    }
+    for g in &sc.givens {
+        format_given(g, out);
+    }
+    for st in &sc.steps {
+        out.push('\n');
+        format_step(st, out);
+    }
+    for g in &sc.midstream_givens {
+        out.push('\n');
+        format_given(g, out);
+    }
+    if !sc.emits.is_empty() {
+        out.push('\n');
+        let joined: Vec<String> = sc
+            .emits
+            .iter()
+            .map(|(e, _)| e.to_canonical_string())
+            .collect();
+        out.push_str(&format!("    emit {}\n", joined.join(", ")));
+    }
+    if !sc.falsifiers.is_empty() {
+        out.push('\n');
+        out.push_str("    falsify when:\n");
+        for (ex, _) in &sc.falsifiers {
+            out.push_str(&format!("        {}\n", ex.to_canonical_string()));
+        }
+    }
+}
+
+fn format_given(g: &GivenDecl, out: &mut String) {
+    out.push_str("    given ");
+    for adj in &g.adjectives {
+        out.push_str(adj);
+        out.push(' ');
+    }
+    out.push_str(&g.noun_type);
+    out.push(' ');
+    out.push_str(&g.name);
+    if let Some(dom) = &g.domain_expr {
+        out.push_str(" in ");
+        out.push_str(&dom.to_canonical_string());
+    }
+    if let Some(def) = &g.default_expr {
+        out.push_str(" = ");
+        out.push_str(&def.to_canonical_string());
+    }
+    out.push('\n');
+}
+
+fn format_step(st: &StepDecl, out: &mut String) {
+    out.push_str(&format!("    step {}", st.name));
+    match st.mode {
+        StepMode::Normal => {}
+        StepMode::Passive => out.push_str(" passively"),
+        StepMode::Quarantined => out.push_str(" quarantined"),
+    }
+    if !st.after.is_empty() {
+        out.push_str(" after ");
+        out.push_str(&st.after.join(", "));
+    }
+    out.push_str(":\n");
+    format_stmts(&st.body, 8, out);
+}
+
+fn format_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    for st in stmts {
+        match st {
+            Stmt::Quarantine { zone, body, .. } => {
+                out.push_str(&format!("{}quarantine {}:\n", pad, zone));
+                format_stmts(body, indent + 4, out);
+            }
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (cond, body, _) in branches {
+                    out.push_str(&format!("{}when {}:\n", pad, cond.to_canonical_string()));
+                    format_stmts(body, indent + 4, out);
+                }
+                if let Some(ob) = otherwise {
+                    out.push_str(&format!("{}otherwise:\n", pad));
+                    format_stmts(ob, indent + 4, out);
+                }
+            }
+            Stmt::ForEach {
+                noun_type,
+                var,
+                bounded,
+                iter,
+                max_bound,
+                body,
+                otherwise_hold,
+                ..
+            } => {
+                out.push_str(&format!("{}for each ", pad));
+                if let Some(nt) = noun_type {
+                    out.push_str(nt);
+                    out.push(' ');
+                }
+                out.push_str(var);
+                out.push_str(if *bounded { " over bounded " } else { " over " });
+                out.push_str(&iter.to_canonical_string());
+                if let Some(mb) = max_bound {
+                    out.push_str(&format!(" at most {}", mb));
+                }
+                out.push_str(":\n");
+                format_stmts(body, indent + 4, out);
+                if let Some((code, carrying)) = otherwise_hold {
+                    out.push_str(&format!("{}otherwise hold with {}", pad, code));
+                    if let Some(c) = carrying {
+                        out.push_str(&format!(" carrying {}", c.to_canonical_string()));
+                    }
+                    out.push('\n');
+                }
+            }
+            Stmt::WhileLoop { cond, body, .. } => {
+                out.push_str(&format!("{}while {}:\n", pad, cond.to_canonical_string()));
+                format_stmts(body, indent + 4, out);
+            }
+            Stmt::Hold { code, carrying, .. } => {
+                out.push_str(&format!("{}hold with {}", pad, code));
+                if let Some(c) = carrying {
+                    out.push_str(&format!(" carrying {}", c.to_canonical_string()));
+                }
+                out.push('\n');
+            }
+            Stmt::ActionChain { clauses, .. } => {
+                for (join, cl) in clauses {
+                    match join {
+                        ChainJoin::First => {}
+                        ChainJoin::And => out.push_str(&format!("{}and\n", pad)),
+                        ChainJoin::Then => out.push_str(&format!("{}then\n", pad)),
+                    }
+                    format_action_clause(cl, &pad, out);
+                }
+            }
+        }
+    }
+}
+
+fn format_action_clause(cl: &ActionClause, pad: &str, out: &mut String) {
+    out.push_str(pad);
+    out.push_str(&cl.verb);
+    if let Some(dobj) = &cl.direct_object {
+        out.push(' ');
+        out.push_str(&dobj.to_canonical_string());
+    }
+    for (prep, arg) in &cl.prepositions {
+        out.push(' ');
+        out.push_str(prep);
+        out.push(' ');
+        out.push_str(&arg.to_canonical_string());
+    }
+    for adv in &cl.adverbs {
+        out.push(' ');
+        out.push_str(adv);
+    }
+    out.push('\n');
+    if let Some((code, carrying)) = &cl.otherwise_hold {
+        out.push_str(&format!("{}otherwise hold with {}", pad, code));
+        if let Some(c) = carrying {
+            out.push_str(&format!(" carrying {}", c.to_canonical_string()));
+        }
+        out.push('\n');
+    }
+    if !cl.yields.is_empty() {
+        let bindings: Vec<String> = cl.yields.iter().map(format_binding).collect();
+        out.push_str(&format!("{}yielding {}\n", pad, bindings.join(", ")));
+    }
+}
+
+fn format_binding(b: &BindingDecl) -> String {
+    let mut s = String::new();
+    for adj in &b.adjectives {
+        s.push_str(adj);
+        s.push(' ');
+    }
+    s.push_str(&b.noun_type);
+    s.push(' ');
+    s.push_str(&b.name);
+    s
+}

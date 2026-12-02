@@ -1,0 +1,14 @@
+use lexicon core
+
+scope nc02:
+    given immutable state S
+
+    step read_state passively:
+        observe it on S passively
+        yielding immutable report r
+
+    step gate_it after read_state:
+        verify r.back_reaction == 0
+        otherwise hold with HOLD_FAILED
+
+    emit r

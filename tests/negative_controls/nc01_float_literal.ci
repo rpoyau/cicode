@@ -1,0 +1,10 @@
+use lexicon core
+
+scope nc01:
+    given exact ratio threshold = 0.95
+
+    step check_it:
+        verify threshold > 0
+        otherwise hold with HOLD_BAD_THRESHOLD
+
+    emit threshold

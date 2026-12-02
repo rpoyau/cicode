@@ -1,0 +1,15 @@
+use lexicon core
+
+scope nc03:
+    given immutable state S
+    given immutable boundary B
+
+    step check_s passively:
+        observe S on B carefully
+        yielding immutable report r
+
+    step gate_s after check_s:
+        verify r.back_reaction == 0
+        otherwise hold with HOLD_FAILED
+
+    emit r

@@ -1,0 +1,39 @@
+# Example 02 — Raw Q4 Edge-Walk & Passive Boundary-Current Readout
+# Encodes the exact walk.pyz / AOD_Edge_Walk discipline: raw walk first,
+# spatial vs stationary zero separated, passive zero-back-reaction readout second.
+
+use lexicon core
+use lexicon aod
+
+scope q4_hinge_walk_audit frozen:
+    given immutable q4_boundary B
+    given exact window cut_window = (0, 256]
+    given immutable region target_region = {0, 1}
+    given immutable ticket_tape tickets
+
+    step run_raw_walk:
+        walk from q4(0) under B over cut_window with tickets without motif_labels deterministically
+        yielding immutable trace committed_trace
+
+    step verify_hamming after run_raw_walk:
+        for each event e over bounded committed_trace.events at most 256:
+            when e.is_spatial == true:
+                require hamming_distance(e.before_vertex, e.after_vertex) == 1
+            otherwise:
+                require e.before_vertex == e.after_vertex
+        otherwise hold with HOLD_NON_Q4_STEP
+
+    step observe_boundary passively after run_raw_walk:
+        observe committed_trace on target_region passively without-back-reaction
+        yielding immutable boundary_report traffic
+
+    step verify_conservation after observe_boundary:
+        verify (traffic.exits - traffic.entries) == (committed_trace.started_inside - committed_trace.finished_inside) strictly
+        otherwise hold with HOLD_BOUNDARY_CONSERVATION_FAILED
+        yielding verified verdict conservation_verdict
+
+    emit committed_trace.digest, traffic, conservation_verdict
+
+    falsify when:
+        traffic.back_reaction != 0
+        committed_trace.non_q4_steps > 0

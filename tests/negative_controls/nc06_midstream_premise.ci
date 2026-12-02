@@ -1,0 +1,17 @@
+use lexicon core
+
+scope nc06:
+    given immutable state S
+    given immutable boundary B
+
+    step first_step passively:
+        observe S on B passively
+        yielding immutable report r
+
+    given exact count smuggled_limit = 10
+
+    step gate_it after first_step:
+        verify r.back_reaction == 0
+        otherwise hold with HOLD_FAILED
+
+    emit r

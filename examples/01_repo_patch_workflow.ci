@@ -1,0 +1,43 @@
+# Example 01 — General CI: Deterministic Repository Patch Workflow
+# Replaces wishy-washy coding-agent prompts with a statically verified CI-DAG.
+
+use lexicon core
+use lexicon ci_agent
+
+scope repo_patch_workflow:
+    given pinned repository repo
+    given immutable path_set allowed_paths
+    given immutable spec task_spec
+    given immutable command_set check_suite
+    given immutable agent_slot model_slot
+
+    step inspect_repo passively:
+        read files from repo within allowed_paths passively
+        yielding immutable snapshot base_snap
+
+    step draft_change quarantined after inspect_repo:
+        quarantine external_ci:
+            propose patch from base_snap under task_spec within allowed_paths via model_slot
+            yielding proposed patch candidate_patch, receipt model_receipt
+
+    step check_fence after draft_change:
+        verify candidate_patch within allowed_paths strictly
+        otherwise hold with HOLD_WRITE_FENCE_VIOLATION
+        yielding fenced patch fenced_patch
+
+    step test_candidate after check_fence:
+        execute check_suite on repo with fenced_patch offline deterministically
+        yielding immutable report test_report
+
+    step certify after test_candidate:
+        when test_report.exit_code == 0 and test_report.failed == 0:
+            admit fenced_patch with (test_report, model_receipt) strictly
+            yielding verified patch accepted_patch
+        otherwise:
+            hold with HOLD_VERIFICATION_FAILED carrying test_report
+
+    emit accepted_patch, test_report, model_receipt
+
+    falsify when:
+        test_report.exit_code != 0
+        fenced_patch.outside_fence_count > 0

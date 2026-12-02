@@ -1,0 +1,12 @@
+[package]
+name = "cicode-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cicode-core = { path = "../cicode-core" }
+cicode-front = { path = "../cicode-front" }
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+use lexicon core
+
+scope nc05:
+    given pinned repository repo
+
+    step bad_step:
+        fix repo
+        yielding verified patch p
+
+    step gate_it after bad_step:
+        verify p.outside_fence_count == 0
+        otherwise hold with HOLD_FAILED
+
+    emit p

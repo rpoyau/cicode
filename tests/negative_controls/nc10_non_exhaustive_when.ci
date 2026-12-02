@@ -1,0 +1,11 @@
+use lexicon core
+
+scope nc10:
+    given immutable report rep
+
+    step partial_branch:
+        when rep.exit_code == 0:
+            verify rep.failed == 0
+            otherwise hold with HOLD_FAILED
+
+    emit rep

@@ -1,0 +1,46 @@
+# Example 03 — Counterfactual Channel Operativity (Structural Removal vs Zero)
+# General causal CI attribution pattern; maps 1-to-1 to AOD Main Section 6 Op_e^{O,H}.
+
+use lexicon core
+use lexicon ci_causal
+
+scope channel_operativity_test:
+    given immutable complete_state S_k
+    given retained relation r_e in S_k.retained
+    given immutable response_law U
+    given immutable input_stream E
+    given exact count H = 1
+
+    step excise_relation:
+        remove r_e from S_k without inserting_zero structurally
+        yielding counterfactual complete_state S_without_e
+
+    step evolve_matched after excise_relation:
+        evolve S_k under U with E over bounded H deterministically
+        yielding state S_future
+        and
+        evolve S_without_e under U with E over bounded H deterministically
+        yielding state S_cf_future
+
+    step evaluate_operativity after evolve_matched:
+        verify S_future.law_digest == S_cf_future.law_digest strictly
+        otherwise hold with HOLD_UNMATCHED_INTERVENTION
+        then
+        measure outcome from S_future passively
+        yielding value out_with
+        and
+        measure outcome from S_cf_future passively
+        yielding value out_without
+        then
+        when out_with != out_without:
+            warrant operative_channel(r_e, H) with (out_with, out_without) strictly
+            yielding verified verdict op_verdict
+        otherwise:
+            warrant non_operative_channel(r_e, H) with (out_with, out_without) strictly
+            yielding verified verdict op_verdict
+
+    emit op_verdict
+
+    falsify when:
+        S_without_e.inserted_numeric_zero == true
+        S_future.law_digest != S_cf_future.law_digest

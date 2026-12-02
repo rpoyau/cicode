@@ -1,0 +1,51 @@
+# Example 04 — Active Inquiry & Candidate Identification Round
+# Generalized pre-touch forecast -> quarantined touch -> deterministic rule-out -> warrant.
+
+use lexicon core
+use lexicon ci_causal
+
+scope active_inquiry_round:
+    given immutable panel known_panels
+    given immutable candidate_set candidates
+    given immutable menu query_menu
+    given immutable observer world_sensor
+
+    step recall_evidence passively:
+        recall known_panels from candidates passively
+        yielding immutable record prior_evidence
+
+    step choose_and_forecast after recall_evidence:
+        score_menu query_menu from prior_evidence over candidates deterministically
+        yielding tile chosen_tile
+        then
+        forecast_all candidates from prior_evidence at chosen_tile deterministically
+        yielding pre_touch forecast_map pre_forecasts
+
+    step probe_world quarantined after choose_and_forecast:
+        quarantine external_world:
+            touch chosen_tile at chosen_tile via world_sensor
+            yielding quarantined reading observed_reading, receipt touch_receipt
+
+    step verify_reading after probe_world:
+        verify observed_reading against known_panels strictly
+        otherwise hold with HOLD_INVALID_READING
+        yielding admitted reading valid_reading
+
+    step narrow_candidates after verify_reading:
+        keep candidates from pre_forecasts against valid_reading deterministically
+        yielding surviving candidate_set survivors
+
+    step judge_warrant after narrow_candidates:
+        when survivors.count == 1:
+            name_candidate survivors from pre_forecasts with (valid_reading, touch_receipt) strictly
+            yielding verified verdict identity_verdict
+        when survivors.count == 0:
+            hold with HOLD_OUTSIDE_KNOWN carrying valid_reading
+        otherwise:
+            hold with HOLD_AMBIGUOUS_CANDIDATES carrying survivors
+
+    emit chosen_tile, pre_forecasts, identity_verdict, touch_receipt
+
+    falsify when:
+        prior_evidence.mutated_during_recall == true
+        survivors.count > candidates.count
