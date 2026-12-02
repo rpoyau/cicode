@@ -39,9 +39,21 @@
 cargo run --bin cicode -- check --strict examples/01_repo_patch_workflow.ci
 cargo run --bin cicode -- check --strict --json examples/02_q4_hinge_walk_audit.ci
 
-# Two-Pass Prompt Decompiler & Stratified Inquiry Gate on free-form prose
+# Two-Pass Prompt Decompiler, Stratified Inquiry Gate, & M5 NL-to-cicode Compactor
 cargo run --bin cicode -- decompile tests/decompile/wishy_washy_prompt.txt
 cargo run --bin cicode -- inquire --json tests/decompile/wishy_washy_prompt.txt
+cargo run --bin cicode -- compact examples/app_schedule_timeline/messy_request.txt --answers examples/app_schedule_timeline/compact_answers.json -o /tmp/compacted.ci
+
+# Schedule Timeline + Spatial Map Application (valid recurring vs travel conflict vs past tamper)
+cargo run --bin cicode -- explain examples/app_schedule_timeline/timeline_app.ci \
+  --inputs examples/app_schedule_timeline/inputs.json \
+  --receipts examples/app_schedule_timeline/receipt_valid_recurring.json
+cargo run --bin cicode -- explain examples/app_schedule_timeline/timeline_app.ci \
+  --inputs examples/app_schedule_timeline/inputs.json \
+  --receipts examples/app_schedule_timeline/receipt_travel_conflict.json
+cargo run --bin cicode -- explain examples/app_schedule_timeline/timeline_app.ci \
+  --inputs examples/app_schedule_timeline/inputs.json \
+  --receipts examples/app_schedule_timeline/receipt_past_tamper.json
 
 # Canonical formatter, CI-DAG v1 IR emission, and graph visualization
 cargo run --bin cicode -- fmt examples/01_repo_patch_workflow.ci
@@ -56,9 +68,9 @@ cargo run --bin cicode -- slice --manifest /tmp/cicode-manifest.json --files 02_
 cargo run --bin cicode -- run --mock-receipts examples/01_repo_patch_workflow.ci
 cargo run --bin cicode -- explain --mock-receipts examples/02_q4_hinge_walk_audit.ci
 
-# Compile converged CI-DAG to concrete target implementations
-cargo run --bin cicode -- compile --target prompt examples/01_repo_patch_workflow.ci
-cargo run --bin cicode -- compile --target uow examples/01_repo_patch_workflow.ci
+# Compile converged CI-DAG to concrete target implementations (incl. schema-exact rpoyau/uow & Pure-Wave aod-dec)
+cargo run --bin cicode -- compile --target prompt examples/app_schedule_timeline/timeline_app.ci
+cargo run --bin cicode -- compile --target uow examples/app_schedule_timeline/timeline_app.ci
 cargo run --bin cicode -- compile --target aod-dec examples/02_q4_hinge_walk_audit.ci
 
 # Run directory test suites (positive 0xFF + sibling .expect_error negative controls)

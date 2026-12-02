@@ -6,13 +6,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use cicode_backends::{compile_dag, Target};
+use cicode_backends::{compile_scope, Target};
 use cicode_core::json::{parse_json, JsonValue};
 use cicode_core::lexicon::LexiconRegistry;
 use cicode_engine::eval::{run_checked, RunOptions};
 use cicode_engine::explain::explain_trace;
 use cicode_engine::value::RuntimeValue;
 use cicode_front::checker::check_source;
+use cicode_front::compactor::{compact_remarks, CompactOptions};
 use cicode_front::decompiler::decompile_prompt;
 use cicode_front::fmt::format_program;
 use cicode_front::parser::parse_source;
@@ -51,6 +52,7 @@ COMMANDS:
     check      <file.ci> [--strict] [--json] [--lexicon-dir <dir>]
     decompile  <prompt.txt> [--json] [--lexicon-dir <dir>]
     inquire    <prompt.txt> [--json] [--lexicon-dir <dir>]
+    compact    <prompt.txt> [--remark <text>]* [--answers <ans.json>] [--domain <pack>] [-o <out.ci>] [--json]
     fmt        <file.ci> [--check | --write | -o <out>] [--lexicon-dir <dir>]
     dag        <file.ci> [-o <out.json>] [--lexicon-dir <dir>]
     digest     <root_dir> [--baseline <manifest.json>] [-o <out.json>] [--strict] [--json] [--lexicon-dir <dir>]
@@ -79,6 +81,7 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
         "check" => cmd_check(rest),
         "decompile" => cmd_decompile(rest, false),
         "inquire" => cmd_decompile(rest, true),
+        "compact" => cmd_compact(rest),
         "fmt" => cmd_fmt(rest),
         "dag" => cmd_dag(rest),
         "digest" => cmd_digest(rest),
@@ -689,7 +692,7 @@ fn cmd_compile(args: &[String]) -> Result<i32, String> {
         return Ok(1);
     }
     let dag = res.dags.first().ok_or("no scope")?;
-    let compiled = compile_dag(dag, target)?;
+    let compiled = compile_scope(dag, res.program.scopes.first(), target)?;
     if let Some(out) = output {
         fs::write(&out, &compiled)
             .map_err(|e| format!("failed to write {}: {}", out.display(), e))?;
@@ -697,6 +700,121 @@ fn cmd_compile(args: &[String]) -> Result<i32, String> {
         print!("{}", compiled);
     }
     Ok(0)
+}
+
+fn cmd_compact(args: &[String]) -> Result<i32, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut remarks: Vec<String> = Vec::new();
+    let mut answers_path: Option<PathBuf> = None;
+    let mut domain: Option<String> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut json = false;
+    let mut lex_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--remark" => {
+                i += 1;
+                remarks.push(args.get(i).ok_or("--remark requires text")?.clone());
+            }
+            "--answers" => {
+                i += 1;
+                answers_path = Some(PathBuf::from(args.get(i).ok_or("--answers requires path")?));
+            }
+            "--domain" => {
+                i += 1;
+                domain = Some(args.get(i).ok_or("--domain requires pack name")?.clone());
+            }
+            "-o" | "--output" => {
+                i += 1;
+                output = Some(PathBuf::from(args.get(i).ok_or("-o requires path")?));
+            }
+            "--json" => json = true,
+            "--lexicon-dir" => {
+                i += 1;
+                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+            }
+            s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
+            s => file = Some(PathBuf::from(s)),
+        }
+        i += 1;
+    }
+
+    let base_prose = match &file {
+        Some(p) => fs::read_to_string(p)
+            .map_err(|e| format!("failed to read {}: {}", p.display(), e))?,
+        None if !remarks.is_empty() => String::new(),
+        None => return Err("compact requires <prompt.txt> or at least one --remark".to_string()),
+    };
+    let file_label = file
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "<remarks>".to_string());
+
+    let mut answers = BTreeMap::new();
+    if let Some(ap) = answers_path {
+        let text = fs::read_to_string(&ap)
+            .map_err(|e| format!("failed to read {}: {}", ap.display(), e))?;
+        let parsed = parse_json(&text)?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| format!("{} must contain a JSON object", ap.display()))?;
+        for (k, v) in obj {
+            let val_str = match v {
+                JsonValue::Str(s) => s.clone(),
+                JsonValue::Int(n) => n.to_string(),
+                JsonValue::Bool(b) => b.to_string(),
+                other => other.to_canonical_string(),
+            };
+            answers.insert(k.clone(), val_str);
+        }
+    }
+
+    let reg = load_registry(lex_dir.as_deref())?;
+    let rep = compact_remarks(
+        &file_label,
+        &base_prose,
+        &CompactOptions {
+            domain,
+            remarks,
+            answers,
+        },
+        &reg,
+    );
+
+    if let (Some(out), Some(src)) = (&output, &rep.cicode_source) {
+        fs::write(out, src).map_err(|e| format!("failed to write {}: {}", out.display(), e))?;
+    }
+
+    if json {
+        println!("{}", rep.to_json().to_pretty_string());
+    } else if rep.is_converged() {
+        println!(
+            "CICODE COMPACT: CONVERGED [0xFF] domain={} graph_sha256={}",
+            rep.domain,
+            rep.graph_sha256.as_deref().unwrap_or("")
+        );
+        if output.is_none() {
+            if let Some(src) = &rep.cicode_source {
+                println!("\n{}", src);
+            }
+        }
+    } else {
+        println!(
+            "CICODE COMPACT: {} (domain={}, rubric=[{}], {} inquiry ticket(s))",
+            rep.status,
+            rep.domain,
+            rep.rubric.to_bitstring(),
+            rep.remaining_inquiries.len()
+        );
+        for t in &rep.remaining_inquiries {
+            println!("  [{} | {} | {}] {}: {}", t.id, t.rung.as_str(), t.rule.code(), t.trigger, t.question);
+            println!("    answer_slot: {}", t.required_form);
+        }
+    }
+
+    Ok(if rep.is_converged() { 0 } else { 1 })
 }
 
 fn cmd_test(args: &[String]) -> Result<i32, String> {

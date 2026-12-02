@@ -272,6 +272,9 @@ fn check_scope(
         deps_order.sort();
         deps_order.dedup();
 
+        // Intra-step sequential references are local bindings, not inter-step DAG edges.
+        ctx.data_deps.remove(&st.name);
+
         raw_nodes.push(NodeIr {
             id: st.name.clone(),
             rank: 0,

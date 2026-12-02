@@ -162,3 +162,4 @@ preposition after role=order_after
 preposition before role=order_before
 preposition carrying role=payload
 preposition as role=alias
+preposition for role=beneficiary

@@ -1,0 +1,25 @@
+{
+  "draft_schedule_proposal::propose": {
+    "candidate_patch": {
+      "op": "edit_past",
+      "targets_past": true,
+      "id": "EV-001",
+      "title": "Rewrite History Kickoff",
+      "kind": "milestone",
+      "start_tick": 4,
+      "end_tick": 8,
+      "place": "hq",
+      "participants": [
+        { "actor": "alice", "role": "organizer" }
+      ],
+      "recurrence": {
+        "interval_ticks": 0,
+        "count": 1
+      }
+    },
+    "planner_receipt": {
+      "proposal_source": "quarantined_scheduler_v1",
+      "scenario": "illegal_past_history_tamper"
+    }
+  }
+}

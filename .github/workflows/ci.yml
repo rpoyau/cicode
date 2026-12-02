@@ -19,11 +19,21 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace --release --offline
-      - name: CLI example & negative-control verification
+      - name: CLI examples, Schedule+Map app, M5 compact, & negative controls
         run: |
           cargo run --release --offline --bin cicode -- test examples
           cargo run --release --offline --bin cicode -- test tests/negative_controls
           cargo run --release --offline --bin cicode -- digest --strict examples --json > /tmp/manifest.json
-          cargo run --release --offline --bin cicode -- compile --target prompt examples/01_repo_patch_workflow.ci > /dev/null
-          cargo run --release --offline --bin cicode -- compile --target uow examples/01_repo_patch_workflow.ci > /dev/null
+          cargo run --release --offline --bin cicode -- run \
+            examples/app_schedule_timeline/timeline_app.ci \
+            --inputs examples/app_schedule_timeline/inputs.json \
+            --receipts examples/app_schedule_timeline/receipt_valid_recurring.json --json > /tmp/schedule_trace.json
+          cargo run --release --offline --bin cicode -- compact \
+            examples/app_schedule_timeline/messy_request.txt \
+            --answers examples/app_schedule_timeline/compact_answers.json \
+            -o /tmp/compacted_schedule.ci
+          cargo run --release --offline --bin cicode -- check --strict /tmp/compacted_schedule.ci
+          cargo run --release --offline --bin cicode -- compile --target prompt examples/app_schedule_timeline/timeline_app.ci > /dev/null
+          cargo run --release --offline --bin cicode -- compile --target uow examples/app_schedule_timeline/timeline_app.ci > /tmp/bundle.toml
+          python3 -c 'import tomllib, pathlib; d = tomllib.loads(pathlib.Path("/tmp/bundle.toml").read_text()); assert all(k in d for k in ("bundle_id","milestone_id","phase_id","parent_bundle","objective","scope","invariants","validation"))'
           cargo run --release --offline --bin cicode -- compile --target aod-dec examples/02_q4_hinge_walk_audit.ci > /dev/null

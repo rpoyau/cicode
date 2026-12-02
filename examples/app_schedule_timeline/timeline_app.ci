@@ -1,0 +1,74 @@
+# Schedule Timeline + Spatial Map Application
+# Combines an immutable committed past log with a planned recurring future schedule,
+# actors, roles, exact integer map coordinates, travel-time feasibility, and passive views.
+
+use lexicon core
+use lexicon schedule_map
+
+scope schedule_timeline_map_app:
+    given committed past_log past_events
+    given planned future_plan future_events
+    given immutable actor_directory actors
+    given immutable map_graph places
+    given exact window horizon = (0, 120]
+    given exact count now_tick = 24
+    given exact count max_occurrences = 12
+    given immutable planner_slot scheduler_slot
+
+    step project_baseline passively:
+        project_timeline from past_events with future_events over horizon passively without-back-reaction
+        yielding immutable calendar_view baseline_calendar
+        and
+        project_map from future_events on places with past_events over horizon passively without-back-reaction
+        yielding immutable map_view baseline_map
+
+    step draft_schedule_proposal quarantined after project_baseline:
+        quarantine external_planner:
+            propose schedule_patch from baseline_calendar under places within horizon via scheduler_slot
+            yielding proposed schedule_patch candidate_patch, receipt planner_receipt
+
+    step guard_past_and_expand after draft_schedule_proposal:
+        verify candidate_patch.targets_past == false and candidate_patch.start_tick > now_tick strictly
+        otherwise hold with HOLD_PAST_EVENT_IMMUTABLE carrying candidate_patch
+        yielding verified schedule_patch future_only_patch
+        then
+        expand_recurrence from future_only_patch over bounded horizon with max_occurrences deterministically
+        yielding planned expanded_events candidate_instances
+
+    step check_schedule_invariants after guard_past_and_expand:
+        check_conflicts on candidate_instances against future_events with actors deterministically
+        yielding immutable conflict_report conflicts
+        and
+        check_travel on candidate_instances over places with future_events deterministically
+        yielding immutable travel_report travel
+
+    step verify_and_admit after check_schedule_invariants:
+        when conflicts.invalid_role_count > 0:
+            hold with HOLD_INVALID_ROLE carrying conflicts
+        when conflicts.unknown_place_count > 0:
+            hold with HOLD_UNKNOWN_PLACE carrying conflicts
+        when conflicts.overlap_count > 0:
+            hold with HOLD_ACTOR_CONFLICT carrying conflicts
+        when travel.infeasible_leg_count > 0:
+            hold with HOLD_TRAVEL_INFEASIBLE carrying travel
+        otherwise:
+            admit candidate_instances with (conflicts, travel, planner_receipt) strictly
+            yielding admitted expanded_events admitted_instances
+
+    step commit_future_timeline after verify_and_admit:
+        schedule admitted_instances into future_events with past_events over horizon atomically
+        yielding updated timeline next_timeline
+
+    step project_updated_views passively after commit_future_timeline:
+        project_timeline from past_events with next_timeline over horizon passively without-back-reaction
+        yielding immutable calendar_view final_calendar
+        and
+        project_map from next_timeline on places with past_events over horizon passively without-back-reaction
+        yielding immutable map_view final_map
+
+    emit final_calendar, final_map, conflicts, travel, planner_receipt
+
+    falsify when:
+        final_calendar.past_digest != baseline_calendar.past_digest
+        conflicts.overlap_count > 0
+        travel.infeasible_leg_count > 0

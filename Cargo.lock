@@ -7,6 +7,7 @@ name = "cicode-backends"
 version = "0.1.0"
 dependencies = [
  "cicode-core",
+ "cicode-front",
  "cicode-graph",
 ]
 

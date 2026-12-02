@@ -1,0 +1,94 @@
+{
+  "now_tick": 24,
+  "max_occurrences": 12,
+  "places": {
+    "hq": { "x": 0, "y": 0, "label": "Central HQ", "zone": "core" },
+    "lab": { "x": 4, "y": 3, "label": "Field Lab", "zone": "north" },
+    "dock": { "x": 12, "y": 5, "label": "East Dock", "zone": "harbor" },
+    "clinic": { "x": 2, "y": 8, "label": "West Clinic", "zone": "west" },
+    "station": { "x": 6, "y": 1, "label": "Transit Station", "zone": "south" }
+  },
+  "actors": {
+    "alice": { "name": "Alice", "allowed_roles": ["organizer", "engineer", "observer"] },
+    "bob": { "name": "Bob", "allowed_roles": ["engineer", "courier", "attendee"] },
+    "carol": { "name": "Carol", "allowed_roles": ["organizer", "courier", "observer"] }
+  },
+  "past_events": [
+    {
+      "id": "EV-001",
+      "title": "Architecture Kickoff",
+      "kind": "milestone",
+      "start_tick": 4,
+      "end_tick": 8,
+      "place": "hq",
+      "participants": [
+        { "actor": "alice", "role": "organizer" },
+        { "actor": "bob", "role": "engineer" }
+      ],
+      "immutable": true
+    },
+    {
+      "id": "EV-002",
+      "title": "Sensor Kit Delivery",
+      "kind": "delivery",
+      "start_tick": 12,
+      "end_tick": 16,
+      "place": "dock",
+      "participants": [
+        { "actor": "carol", "role": "courier" },
+        { "actor": "bob", "role": "engineer" }
+      ],
+      "immutable": true
+    },
+    {
+      "id": "EV-003",
+      "title": "Baseline Calibration",
+      "kind": "observation",
+      "start_tick": 18,
+      "end_tick": 22,
+      "place": "lab",
+      "participants": [
+        { "actor": "alice", "role": "engineer" },
+        { "actor": "carol", "role": "observer" }
+      ],
+      "immutable": true
+    }
+  ],
+  "future_events": [
+    {
+      "id": "EV-101",
+      "title": "Morning Dispatch",
+      "kind": "meeting",
+      "start_tick": 28,
+      "end_tick": 32,
+      "place": "hq",
+      "participants": [
+        { "actor": "alice", "role": "organizer" },
+        { "actor": "carol", "role": "observer" }
+      ]
+    },
+    {
+      "id": "EV-102",
+      "title": "Clinic Telemetry Check",
+      "kind": "maintenance",
+      "start_tick": 48,
+      "end_tick": 54,
+      "place": "clinic",
+      "participants": [
+        { "actor": "alice", "role": "engineer" }
+      ]
+    },
+    {
+      "id": "EV-103",
+      "title": "Station Freight Pickup",
+      "kind": "delivery",
+      "start_tick": 40,
+      "end_tick": 46,
+      "place": "station",
+      "participants": [
+        { "actor": "bob", "role": "courier" },
+        { "actor": "carol", "role": "organizer" }
+      ]
+    }
+  ]
+}

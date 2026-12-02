@@ -1,0 +1,10 @@
+{
+  "scope_name": "weekly_field_sync_schedule",
+  "place": "lab",
+  "start_tick": "64",
+  "duration_ticks": "4",
+  "horizon_end": "120",
+  "recurrence_count": "3",
+  "interval_ticks": "24",
+  "allow_past_mutation": "false"
+}

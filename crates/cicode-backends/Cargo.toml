@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cicode-core = { path = "../cicode-core" }
+cicode-front = { path = "../cicode-front" }
 cicode-graph = { path = "../cicode-graph" }
 
 [lints]

@@ -1,0 +1,25 @@
+{
+  "draft_schedule_proposal::propose": {
+    "candidate_patch": {
+      "op": "add_future",
+      "targets_past": false,
+      "id": "EV-201",
+      "title": "Urgent Dock Inspection",
+      "kind": "maintenance",
+      "start_tick": 59,
+      "end_tick": 63,
+      "place": "dock",
+      "participants": [
+        { "actor": "alice", "role": "engineer" }
+      ],
+      "recurrence": {
+        "interval_ticks": 0,
+        "count": 1
+      }
+    },
+    "planner_receipt": {
+      "proposal_source": "quarantined_scheduler_v1",
+      "scenario": "infeasible_travel_clinic_to_dock"
+    }
+  }
+}

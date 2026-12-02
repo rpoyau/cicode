@@ -2,4 +2,5 @@
 
 pub mod eval;
 pub mod explain;
+pub mod schedule;
 pub mod value;

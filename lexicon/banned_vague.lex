@@ -13,6 +13,7 @@ pronoun something hint=Declare an explicit typed noun instead of 'something'.
 pronoun stuff hint=Declare an explicit typed noun instead of 'stuff'.
 pronoun thing hint=Declare an explicit typed noun instead of 'thing'.
 pronoun everything hint=Specify an explicit bounded domain or path_set instead of 'everything'.
+pronoun somewhere hint=Specify an exact map place identifier or integer coordinate instead of 'somewhere'.
 
 # Subjective / unmeasurable adjectives
 weasel_adj good hint=Replace 'good' with an explicit verifiable predicate or numeric threshold.
@@ -29,6 +30,8 @@ weasel_adj relevant hint=Specify an explicit scope or reachability bound (e.g., 
 weasel_adj better hint=Specify the exact comparison metric and direction instead of 'better'.
 weasel_adj robust hint=Specify concrete failure modes and typed HOLD_* gates instead of 'robust'.
 weasel_adj intuitive hint=Replace 'intuitive' with an explicit structural specification.
+weasel_adj nearby hint=Replace 'nearby' with an explicit integer travel-tick bound or quadrance radius.
+weasel_adj quick hint=Replace 'quick' with an explicit exact integer duration in ticks.
 
 # Vague / vibes adverbs
 weasel_adv carefully hint=Replace 'carefully' with a formal modifier ('passively', 'strictly', 'fail-closed', 'deterministically').
@@ -45,6 +48,9 @@ weasel_adv quickly hint=Specify an explicit finite step or fuel bound instead of
 weasel_adv safely hint=Specify exact safety invariants ('within <fence>', 'passively', 'fail-closed').
 weasel_adv automatically hint=Declare the exact trigger step and deterministic causal edge instead of 'automatically'.
 weasel_adv basically hint=Remove filler adverb 'basically'.
+weasel_adv forever hint=Replace 'forever' with a bounded finite recurrence count and explicit horizon window.
+weasel_adv soon hint=Replace 'soon' with an exact start tick or bounded window (u, v].
+weasel_adv eventually hint=Replace 'eventually' with an exact finite deadline tick.
 
 # Catch-all ambiguous verbs
 weasel_verb handle hint=Replace 'handle' with an explicit verb ('verify', 'route', 'transform', 'hold').

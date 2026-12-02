@@ -493,6 +493,42 @@ fn exec_action(
         return Ok(());
     }
 
+    // Domain evaluator hook: Calendar Timeline + Spatial Map (`schedule_map` pack).
+    let dobj_val = cl
+        .direct_object
+        .as_ref()
+        .and_then(|e| eval_expr(e, env).ok());
+    let mut prep_vals = BTreeMap::new();
+    for (p, arg) in &cl.prepositions {
+        if let Ok(v) = eval_expr(arg, env) {
+            prep_vals.insert(p.clone(), v);
+        }
+    }
+    if let Some(domain_val) = crate::schedule::eval_schedule_verb(&cl.verb, dobj_val.as_ref(), &prep_vals) {
+        for b in &cl.yields {
+            env.insert(b.name.clone(), domain_val.clone());
+            step_outputs.insert(b.name.clone(), domain_val.clone());
+        }
+        return Ok(());
+    }
+
+    // Forward verified/admitted payload records across Gate verbs (`verify`, `admit`) when present.
+    if matches!(cl.verb.as_str(), "verify" | "admit") {
+        let carried_source = match (&cl.direct_object, &cl.otherwise_hold) {
+            (Some(Expr::Ident(id)), _) => env.get(id).cloned(),
+            (_, Some((_, Some(Expr::Ident(id))))) => env.get(id).cloned(),
+            _ => None,
+        };
+        if let Some(src_val) = carried_source {
+            for b in &cl.yields {
+                let val = opts.inputs.get(&b.name).cloned().unwrap_or_else(|| src_val.clone());
+                env.insert(b.name.clone(), val.clone());
+                step_outputs.insert(b.name.clone(), val);
+            }
+            return Ok(());
+        }
+    }
+
     // Check if an explicit deterministic replay override was provided in `opts.inputs` for yielded bindings.
     for b in &cl.yields {
         let val = if let Some(override_v) = opts.inputs.get(&b.name) {
