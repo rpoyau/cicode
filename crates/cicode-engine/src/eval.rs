@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use cicode_core::dag::{CiDag, StepMode};
+use cicode_core::exact::Rational;
 use cicode_core::json::JsonValue;
 use cicode_core::lexicon::{EffectClass, LexiconRegistry};
 use cicode_core::sha256::sha256_hex;
@@ -152,6 +153,7 @@ pub fn run_checked(
         .program
         .scopes
         .first()
+        .or_else(|| checked.program.declarations.first().map(|d| &d.scope))
         .ok_or_else(|| "No scope AST available.".to_string())?;
     let lex_names: Vec<String> = checked
         .program
@@ -512,6 +514,24 @@ fn exec_action(
         return Ok(());
     }
 
+    if cl.verb == "propagate" {
+        let dist_val = eval_markov_propagate(dobj_val.as_ref(), &prep_vals)?;
+        for b in &cl.yields {
+            env.insert(b.name.clone(), dist_val.clone());
+            step_outputs.insert(b.name.clone(), dist_val.clone());
+        }
+        return Ok(());
+    }
+
+    if cl.verb == "repeat_bip" {
+        let sched_val = eval_bip_timeline_repeat(dobj_val.as_ref(), &prep_vals)?;
+        for b in &cl.yields {
+            env.insert(b.name.clone(), sched_val.clone());
+            step_outputs.insert(b.name.clone(), sched_val.clone());
+        }
+        return Ok(());
+    }
+
     // Forward verified/admitted payload records across Gate verbs (`verify`, `admit`) when present.
     if matches!(cl.verb.as_str(), "verify" | "admit") {
         let carried_source = match (&cl.direct_object, &cl.otherwise_hold) {
@@ -540,6 +560,263 @@ fn exec_action(
         step_outputs.insert(b.name.clone(), val);
     }
     Ok(())
+}
+
+fn eval_markov_propagate(
+    model_val: Option<&RuntimeValue>,
+    preps: &BTreeMap<String, RuntimeValue>,
+) -> Result<RuntimeValue, String> {
+    let mut origin_vertex: usize = 0;
+    let mut exclude_reversal: bool = true;
+    let mut admissible_axes: Vec<usize> = vec![0, 1, 2, 3];
+
+    if let Some(RuntimeValue::Record(m)) = model_val {
+        if let Some(ov) = m.get("origin_vertex").and_then(RuntimeValue::as_int) {
+            if !(0..=15).contains(&ov) {
+                return Err(format!("origin_vertex {} out of Q4 range 0..=15", ov));
+            }
+            origin_vertex = ov as usize;
+        }
+        if let Some(er) = m.get("exclude_reversal").and_then(RuntimeValue::as_bool) {
+            exclude_reversal = er;
+        } else if let Some(case_str) = m.get("case").and_then(|v| match v {
+            RuntimeValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }) {
+            if case_str.contains("immediate_reversal") || case_str.contains("allow") {
+                exclude_reversal = false;
+            }
+        }
+        if let Some(RuntimeValue::List(ax_list)) = m.get("axes") {
+            let mut parsed = Vec::new();
+            for item in ax_list {
+                let a = item.as_int().ok_or("model axis must be integer")?;
+                if !(0..=3).contains(&a) {
+                    return Err(format!("model axis {} out of range 0..=3", a));
+                }
+                if !parsed.contains(&(a as usize)) {
+                    parsed.push(a as usize);
+                }
+            }
+            if parsed.is_empty() {
+                return Err("model axes must be non-empty".to_string());
+            }
+            admissible_axes = parsed;
+        }
+    }
+
+    let steps: usize = match preps.get("over") {
+        Some(RuntimeValue::Window(u, v)) => {
+            if *v < *u {
+                return Err(format!("invalid propagation window ({}, {}]", u, v));
+            }
+            (*v - *u) as usize
+        }
+        Some(other) => {
+            let n = other.as_int().ok_or("propagate 'over' requires window")?;
+            if n < 0 {
+                return Err("negative propagation horizon".to_string());
+            }
+            n as usize
+        }
+        None => return Err("propagate missing 'over' window".to_string()),
+    };
+
+    // Complete 80-slot labelled state distribution:
+    // none_mass[0..16] for (vertex, previous_axis=null), dir_mass[v*4 + a] for (vertex, previous_axis=a).
+    let mut none_mass = [Rational::ZERO; 16];
+    let mut dir_mass = [Rational::ZERO; 64];
+    none_mass[origin_vertex] = Rational::ONE;
+
+    for _ in 0..steps {
+        let mut next_dir = [Rational::ZERO; 64];
+        let k_first = Rational::from_int(admissible_axes.len() as i128);
+        for v in 0..16 {
+            if none_mass[v] != Rational::ZERO {
+                let step_mass = none_mass[v].checked_div(k_first)?;
+                for &a in &admissible_axes {
+                    let nxt_v = v ^ (1 << a);
+                    let slot = nxt_v * 4 + a;
+                    next_dir[slot] = next_dir[slot].checked_add(step_mass)?;
+                }
+            }
+            for prev_a in 0..4 {
+                let m = dir_mass[v * 4 + prev_a];
+                if m != Rational::ZERO {
+                    let elig: Vec<usize> = admissible_axes
+                        .iter()
+                        .copied()
+                        .filter(|&a| !(exclude_reversal && a == prev_a))
+                        .collect();
+                    if elig.is_empty() {
+                        return Err(format!(
+                            "dead-end transition row at vertex {}, previous_axis {}",
+                            v, prev_a
+                        ));
+                    }
+                    let k_elig = Rational::from_int(elig.len() as i128);
+                    let step_mass = m.checked_div(k_elig)?;
+                    for a in elig {
+                        let nxt_v = v ^ (1 << a);
+                        let slot = nxt_v * 4 + a;
+                        next_dir[slot] = next_dir[slot].checked_add(step_mass)?;
+                    }
+                }
+            }
+        }
+        none_mass = [Rational::ZERO; 16];
+        dir_mass = next_dir;
+    }
+
+    let mut total = Rational::ZERO;
+    let mut states_list = Vec::new();
+    let mut shell_masses = [Rational::ZERO; 5];
+
+    if steps == 0 {
+        for (v, &m) in none_mass.iter().enumerate() {
+            total = total.checked_add(m)?;
+            let h = v.count_ones() as usize;
+            shell_masses[h] = shell_masses[h].checked_add(m)?;
+            let mut srec = BTreeMap::new();
+            srec.insert("vertex".to_string(), RuntimeValue::Int(v as i128));
+            srec.insert("previous_axis".to_string(), RuntimeValue::Null);
+            srec.insert(
+                "mass".to_string(),
+                if m.is_integer() {
+                    RuntimeValue::Int(m.num())
+                } else {
+                    RuntimeValue::Ratio(m)
+                },
+            );
+            states_list.push(RuntimeValue::Record(srec));
+        }
+    } else {
+        for v in 0usize..16 {
+            let h = v.count_ones() as usize;
+            for a in 0usize..4 {
+                let m = dir_mass[v * 4 + a];
+                total = total.checked_add(m)?;
+                shell_masses[h] = shell_masses[h].checked_add(m)?;
+                let mut srec = BTreeMap::new();
+                srec.insert("vertex".to_string(), RuntimeValue::Int(v as i128));
+                srec.insert("previous_axis".to_string(), RuntimeValue::Int(a as i128));
+                srec.insert(
+                    "mass".to_string(),
+                    if m.is_integer() {
+                        RuntimeValue::Int(m.num())
+                    } else {
+                        RuntimeValue::Ratio(m)
+                    },
+                );
+                states_list.push(RuntimeValue::Record(srec));
+            }
+        }
+    }
+
+    let shells_list: Vec<RuntimeValue> = shell_masses
+        .iter()
+        .enumerate()
+        .map(|(sh, &m)| {
+            let mut r = BTreeMap::new();
+            r.insert("shell".to_string(), RuntimeValue::Int(sh as i128));
+            r.insert(
+                "mass".to_string(),
+                if m.is_integer() {
+                    RuntimeValue::Int(m.num())
+                } else {
+                    RuntimeValue::Ratio(m)
+                },
+            );
+            RuntimeValue::Record(r)
+        })
+        .collect();
+
+    let mut out = BTreeMap::new();
+    out.insert(
+        "total".to_string(),
+        if total.is_integer() {
+            RuntimeValue::Int(total.num())
+        } else {
+            RuntimeValue::Ratio(total)
+        },
+    );
+    out.insert("horizon".to_string(), RuntimeValue::Int(steps as i128));
+    out.insert("origin_vertex".to_string(), RuntimeValue::Int(origin_vertex as i128));
+    out.insert("exclude_reversal".to_string(), RuntimeValue::Bool(exclude_reversal));
+    out.insert("states".to_string(), RuntimeValue::List(states_list));
+    out.insert("shells".to_string(), RuntimeValue::List(shells_list));
+    Ok(RuntimeValue::Record(out))
+}
+
+fn eval_bip_timeline_repeat(
+    dobj: Option<&RuntimeValue>,
+    preps: &BTreeMap<String, RuntimeValue>,
+) -> Result<RuntimeValue, String> {
+    let event_id = dobj
+        .and_then(RuntimeValue::as_int)
+        .ok_or("repeat_bip requires whole integer event_id")?;
+    let reference = match preps.get("on") {
+        Some(RuntimeValue::Str(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => return Err("repeat_bip requires 'on <reference>'".to_string()),
+    };
+    let initial_due = preps
+        .get("from")
+        .and_then(RuntimeValue::as_int)
+        .ok_or("repeat_bip requires whole integer initial_due in 'from'")?;
+    let stride = preps
+        .get("with")
+        .and_then(RuntimeValue::as_int)
+        .ok_or("repeat_bip requires whole integer stride in 'with'")?;
+    if initial_due < 0 || stride < 1 {
+        return Err(format!(
+            "invalid bip recurrence parameters: initial_due={}, stride={}",
+            initial_due, stride
+        ));
+    }
+    let obs_items = match preps.get("at") {
+        Some(RuntimeValue::List(xs)) => xs.clone(),
+        Some(single) => vec![single.clone()],
+        None => Vec::new(),
+    };
+
+    let mut current_due = initial_due;
+    let mut events = Vec::new();
+    for item in obs_items {
+        let obs = item
+            .as_int()
+            .ok_or("bip observation must be a nonnegative whole integer")?;
+        if obs < 0 {
+            return Err(format!("negative bip observation {}", obs));
+        }
+        let due_before = current_due;
+        let (status, successor_due) = if obs >= current_due {
+            let next_d = current_due
+                .checked_add(stride)
+                .ok_or("bip due count overflow")?;
+            current_due = next_d;
+            ("emitted", next_d)
+        } else {
+            ("idle", current_due)
+        };
+        let mut row = BTreeMap::new();
+        row.insert("event_id".to_string(), RuntimeValue::Int(event_id));
+        row.insert("reference".to_string(), RuntimeValue::Str(reference.clone()));
+        row.insert("held_observation".to_string(), RuntimeValue::Int(obs));
+        row.insert("due_before".to_string(), RuntimeValue::Int(due_before));
+        row.insert("successor_due".to_string(), RuntimeValue::Int(successor_due));
+        row.insert("status".to_string(), RuntimeValue::Str(status.to_string()));
+        events.push(RuntimeValue::Record(row));
+    }
+
+    let mut out = BTreeMap::new();
+    out.insert("event_id".to_string(), RuntimeValue::Int(event_id));
+    out.insert("reference".to_string(), RuntimeValue::Str(reference));
+    out.insert("initial_due".to_string(), RuntimeValue::Int(initial_due));
+    out.insert("stride_bips".to_string(), RuntimeValue::Int(stride));
+    out.insert("final_due".to_string(), RuntimeValue::Int(current_due));
+    out.insert("events".to_string(), RuntimeValue::List(events));
+    Ok(RuntimeValue::Record(out))
 }
 
 fn default_value_for_binding(
@@ -586,6 +863,9 @@ fn default_value_for_binding(
             }
             return RuntimeValue::Int(4);
         }
+        "count" => {
+            return RuntimeValue::Int(1);
+        }
         "candidate_set" => {
             rec.insert("count".to_string(), RuntimeValue::Int(1));
         }
@@ -611,8 +891,12 @@ fn default_value_for_binding(
 fn eval_expr(expr: &Expr, env: &BTreeMap<String, RuntimeValue>) -> Result<RuntimeValue, String> {
     match expr {
         Expr::Null => Ok(RuntimeValue::Null),
+        Expr::FoundationNull => Ok(RuntimeValue::FoundationNull),
         Expr::Hinge0H => Ok(RuntimeValue::Hinge0H),
         Expr::Dwell0D => Ok(RuntimeValue::Dwell0D),
+        Expr::Vertex0000 => Ok(RuntimeValue::Vertex0000),
+        Expr::Anchor00_8 => Ok(RuntimeValue::Anchor00_8),
+        Expr::ScopeB0 => Ok(RuntimeValue::ScopeB0),
         Expr::Bool(b) => Ok(RuntimeValue::Bool(*b)),
         Expr::Int(n) => Ok(RuntimeValue::Int(*n)),
         Expr::Str(s) => Ok(RuntimeValue::Str(s.clone())),
@@ -622,10 +906,14 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, RuntimeValue>) -> Result<Runtim
             .unwrap_or_else(|| RuntimeValue::Str(name.clone()))),
         Expr::Field { base, field } => {
             let bval = eval_expr(base, env)?;
-            if let RuntimeValue::Record(map) = bval {
-                Ok(map.get(field).cloned().unwrap_or(RuntimeValue::Null))
-            } else {
-                Ok(RuntimeValue::Null)
+            match bval {
+                RuntimeValue::Record(map) => Ok(map.get(field).cloned().unwrap_or(RuntimeValue::Null)),
+                RuntimeValue::Window(u, v) => match field.as_str() {
+                    "start" => Ok(RuntimeValue::Int(u)),
+                    "end" => Ok(RuntimeValue::Int(v)),
+                    _ => Ok(RuntimeValue::Null),
+                },
+                _ => Ok(RuntimeValue::Null),
             }
         }
         Expr::Call { callee, args } => {
@@ -682,8 +970,8 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, RuntimeValue>) -> Result<Runtim
         Expr::Window { start, end } => {
             let s = eval_expr(start, env)?.as_int().ok_or("window start must be integer")?;
             let e = eval_expr(end, env)?.as_int().ok_or("window end must be integer")?;
-            if s >= e {
-                return Err(format!("invalid window ({}, {}]: start must be < end", s, e));
+            if s > e {
+                return Err(format!("invalid window ({}, {}]: start must be <= end", s, e));
             }
             Ok(RuntimeValue::Window(s, e))
         }

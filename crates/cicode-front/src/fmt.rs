@@ -13,7 +13,21 @@ pub fn format_program(program: &Program) -> String {
     for (sc, _) in &program.use_scopes {
         out.push_str(&format!("use scope {}\n", sc));
     }
-    if !program.use_lexicons.is_empty() || !program.use_scopes.is_empty() {
+    for ud in &program.use_declarations {
+        out.push_str(&format!(
+            "use declaration {} from \"{}\" sha256 \"{}\"\n",
+            ud.semantic_id, ud.from_path, ud.expected_sha256
+        ));
+    }
+    for fd in &program.foundations {
+        out.push_str("foundation Null ≡ ∞\n");
+        let _ = fd;
+    }
+    if !program.use_lexicons.is_empty()
+        || !program.use_scopes.is_empty()
+        || !program.use_declarations.is_empty()
+        || !program.foundations.is_empty()
+    {
         out.push('\n');
     }
     for nd in &program.noun_defs {
@@ -30,8 +44,35 @@ pub fn format_program(program: &Program) -> String {
             }
         }
     }
-    for (idx, sc) in program.scopes.iter().enumerate() {
+    for (idx, decl) in program.declarations.iter().enumerate() {
         if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("declaration {} version {}:\n", decl.semantic_id, decl.version));
+        out.push_str(&format!(
+            "    owner repository \"{}\" commit \"{}\" tree \"{}\"\n",
+            decl.owner.repository, decl.owner.commit, decl.owner.tree
+        ));
+        out.push_str(&format!(
+            "    source driver \"{}\" unit \"{}\" blob \"{}\" sha256 \"{}\"\n",
+            decl.source.driver, decl.source.unit, decl.source.blob, decl.source.sha256
+        ));
+        let prems: Vec<String> = decl.premises.iter().map(|p| format!("\"{}\"", p)).collect();
+        out.push_str(&format!("    premises [{}]\n\n", prems.join(", ")));
+        let mut sc_buf = String::new();
+        format_scope(&decl.scope, &mut sc_buf);
+        for line in sc_buf.lines() {
+            if line.is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str("    ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    for (idx, sc) in program.scopes.iter().enumerate() {
+        if idx > 0 || !program.declarations.is_empty() {
             out.push('\n');
         }
         format_scope(sc, &mut out);

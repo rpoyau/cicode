@@ -10,6 +10,8 @@ pub const BUILTIN_CI_AGENT_LEX: &str = include_str!("../../../lexicon/packs/ci_a
 pub const BUILTIN_CI_CAUSAL_LEX: &str = include_str!("../../../lexicon/packs/ci_causal.lex");
 pub const BUILTIN_AOD_LEX: &str = include_str!("../../../lexicon/packs/aod.lex");
 pub const BUILTIN_SCHEDULE_MAP_LEX: &str = include_str!("../../../lexicon/packs/schedule_map.lex");
+pub const BUILTIN_MARKOV_LEX: &str = include_str!("../../../lexicon/packs/markov.lex");
+pub const BUILTIN_BIP_TIMELINE_LEX: &str = include_str!("../../../lexicon/packs/bip_timeline.lex");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum EffectClass {
@@ -286,6 +288,8 @@ impl LexiconRegistry {
             BUILTIN_CI_CAUSAL_LEX,
             BUILTIN_AOD_LEX,
             BUILTIN_SCHEDULE_MAP_LEX,
+            BUILTIN_MARKOV_LEX,
+            BUILTIN_BIP_TIMELINE_LEX,
         ] {
             let lex = Lexicon::parse(raw)?;
             available.insert(lex.name.clone(), lex);

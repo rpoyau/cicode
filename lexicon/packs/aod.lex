@@ -55,3 +55,12 @@ verb fuse effect=transition req=from opt=into,under,with
 verb superpose effect=pure req=on opt=with,under
 verb simulate effect=transition req=on opt=over,with,under
 verb prepare effect=pure req=in opt=with,under
+
+# Relational cadence & Machian comparison vocabulary (`aod.main.cadence_ratio`)
+noun lineage
+noun contact_history
+noun return_history
+noun cadence_profile
+noun cadence_outcome
+preposition relative_to role=reference
+verb evaluate_cadence effect=pure req=relative_to opt=at,over,with,under

@@ -1,0 +1,1482 @@
+//! Exact float-free Markov fixture evaluator (`cicode analyze`) and full-labelled-state
+//! producer comparator (`cicode compare`) for `aod.markov.fixture.v1`, `aod.markov.full_state.v1`,
+//! and `aod.markov.empirical.v1`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+use cicode_core::exact::Rational;
+use cicode_core::json::{parse_json, JsonValue};
+use cicode_core::lexicon::LexiconRegistry;
+use cicode_core::sha256::sha256_hex;
+use cicode_front::ast::Expr;
+use cicode_front::checker::check_source;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Atomically writes one or more destination files in their parent directories,
+/// rejecting overlapping destination paths or directory destinations and preserving
+/// all pre-existing files on error.
+pub fn atomic_publish_files(
+    input_guard: Option<&Path>,
+    outputs: &[(PathBuf, Vec<u8>)],
+) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    if let Some(inp) = input_guard {
+        seen.insert(normalize_dest_key(inp)?);
+    }
+    for (dest, _) in outputs {
+        if dest.exists() && !dest.is_file() {
+            return Err(format!("expected a file destination: {}", dest.display()));
+        }
+        let key = normalize_dest_key(dest)?;
+        if !seen.insert(key) {
+            return Err(
+                "input, D.E.C. output, source map, expanded CI and DAG need separate paths"
+                    .to_string(),
+            );
+        }
+    }
+
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let write_res: Result<(), String> = (|| {
+        for (dest, bytes) in outputs {
+            let parent = dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if !parent.exists() {
+                return Err(format!(
+                    "destination directory does not exist: {}",
+                    parent.display()
+                ));
+            }
+            let seq = TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let base_name = dest
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("out");
+            let tmp = parent.join(format!(".cicode-tmp-{}-{}-{}", pid, seq, base_name));
+            fs::write(&tmp, bytes)
+                .map_err(|e| format!("failed to stage {}: {}", tmp.display(), e))?;
+            staged.push((tmp, dest.clone()));
+        }
+        for (tmp, dest) in &staged {
+            fs::rename(tmp, dest).map_err(|e| {
+                format!(
+                    "failed to atomically publish {} -> {}: {}",
+                    tmp.display(),
+                    dest.display(),
+                    e
+                )
+            })?;
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        for (tmp, _) in &staged {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+    write_res
+}
+
+fn normalize_dest_key(p: &Path) -> Result<PathBuf, String> {
+    if p.exists() {
+        return fs::canonicalize(p)
+            .map_err(|e| format!("cannot resolve path {}: {}", p.display(), e));
+    }
+    let parent = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = if parent.exists() {
+        fs::canonicalize(parent)
+            .map_err(|e| format!("cannot resolve parent {}: {}", parent.display(), e))?
+    } else {
+        parent.to_path_buf()
+    };
+    let fname = p
+        .file_name()
+        .ok_or_else(|| format!("invalid file path {}", p.display()))?;
+    Ok(canon_parent.join(fname))
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalyzeRequest {
+    pub setup_path: PathBuf,
+    pub contract: String,
+    pub output_path: PathBuf,
+    pub receipt_path: Option<PathBuf>,
+    pub markov_bin: Option<PathBuf>,
+    pub argv: Vec<String>,
+}
+
+pub fn run_analyze(req: &AnalyzeRequest) -> Result<JsonValue, String> {
+    let raw_bytes = fs::read(&req.setup_path)
+        .map_err(|e| format!("failed to read setup {}: {}", req.setup_path.display(), e))?;
+    let raw_text = std::str::from_utf8(&raw_bytes)
+        .map_err(|_| format!("setup {} is not valid UTF-8", req.setup_path.display()))?;
+    let setup_sha256 = sha256_hex(&raw_bytes);
+
+    // Delegate to standalone external Markov reference binary if configured.
+    let explicit_bin = req.markov_bin.clone().or_else(|| {
+        std::env::var("AOD_MARKOV_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+
+    let (payload, producer_id) = if let Some(bin_path) = explicit_bin {
+        if !bin_path.is_file() {
+            return Err(format!(
+                "configured Markov reference binary does not exist: {}",
+                bin_path.display()
+            ));
+        }
+        let seq = TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp_out = std::env::temp_dir().join(format!(
+            "cicode-markov-ext-{}-{}.json",
+            std::process::id(),
+            seq
+        ));
+        let out = Command::new(&bin_path)
+            .arg("--setup")
+            .arg(&req.setup_path)
+            .arg("--contract")
+            .arg(&req.contract)
+            .arg("--output")
+            .arg(&tmp_out)
+            .output()
+            .map_err(|e| format!("failed to launch {}: {}", bin_path.display(), e))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(format!(
+                "external Markov reference {} failed (exit {:?}): {}",
+                bin_path.display(),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let ext_bytes = fs::read(&tmp_out).map_err(|e| {
+            format!(
+                "external Markov reference {} produced no output: {}",
+                bin_path.display(),
+                e
+            )
+        })?;
+        let _ = fs::remove_file(&tmp_out);
+        let ext_text = std::str::from_utf8(&ext_bytes)
+            .map_err(|_| "external Markov output is not UTF-8".to_string())?;
+        let parsed = parse_json(ext_text)?;
+        validate_emitted_contract(&parsed, &req.contract, &setup_sha256)?;
+        let bin_sha = fs::read(&bin_path)
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default();
+        (
+            parsed,
+            format!("external:{}:sha256:{}", bin_path.display(), bin_sha),
+        )
+    } else {
+        match req.contract.as_str() {
+            "aod.markov.fixture.v1" => (
+                evaluate_fixture_v1(raw_text, &setup_sha256)?,
+                "cicode.builtin.exact_rational_reference.v1".to_string(),
+            ),
+            "aod.markov.full_state.v1" => (
+                evaluate_full_state_v1(raw_text, &setup_sha256, &req.argv)?,
+                "cicode.builtin.exact_rational_reference.v1".to_string(),
+            ),
+            "aod.markov.empirical.v1" => (
+                evaluate_empirical_v1(raw_text, &setup_sha256, &req.argv)?,
+                "cicode.builtin.empirical_history_estimator.v1".to_string(),
+            ),
+            other => {
+                return Err(format!(
+                    "unsupported analysis contract '{}'; expected aod.markov.fixture.v1, aod.markov.full_state.v1, or aod.markov.empirical.v1",
+                    other
+                ));
+            }
+        }
+    };
+
+    let out_bytes = format!("{}\n", payload.to_pretty_string()).into_bytes();
+    let out_sha256 = sha256_hex(&out_bytes);
+    let mut files_to_publish = vec![(req.output_path.clone(), out_bytes)];
+
+    let receipt = JsonValue::from_entries(vec![
+        (
+            "argv",
+            JsonValue::Array(req.argv.iter().cloned().map(JsonValue::Str).collect()),
+        ),
+        ("contract", JsonValue::Str(req.contract.clone())),
+        ("exit", JsonValue::Int(0)),
+        ("output_sha256", JsonValue::Str(out_sha256)),
+        ("producer", JsonValue::Str(producer_id)),
+        ("setup_sha256", JsonValue::Str(setup_sha256)),
+        ("status", JsonValue::Str("ok".to_string())),
+    ]);
+    if let Some(rp) = &req.receipt_path {
+        files_to_publish.push((
+            rp.clone(),
+            format!("{}\n", receipt.to_pretty_string()).into_bytes(),
+        ));
+    }
+
+    atomic_publish_files(Some(&req.setup_path), &files_to_publish)?;
+    Ok(receipt)
+}
+
+fn validate_emitted_contract(
+    doc: &JsonValue,
+    expected_contract: &str,
+    expected_setup_sha: &str,
+) -> Result<(), String> {
+    if doc.get("contract").and_then(JsonValue::as_str) != Some(expected_contract) {
+        return Err(format!("output contract mismatch (expected '{}')", expected_contract));
+    }
+    if doc.get("setup_sha256").and_then(JsonValue::as_str) != Some(expected_setup_sha) {
+        return Err("output setup_sha256 does not match input setup bytes".to_string());
+    }
+    if expected_contract == "aod.markov.fixture.v1" {
+        if doc.get("evidence_kind").and_then(JsonValue::as_str) != Some("declared_finite_exact") {
+            return Err("fixture v1 requires evidence_kind='declared_finite_exact'".to_string());
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Exact Independent `aod.markov.fixture.v1` & `aod.markov.full_state.v1`
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct Q4SetupSpec {
+    axes: Vec<usize>,
+    origin_vertex: usize,
+    start_step: usize,
+    stop_step: usize,
+    shells: Vec<usize>,
+    cases_ordered: Vec<(String, bool)>, // (name, exclude_reversal)
+}
+
+fn parse_q4_setup(raw_text: &str, root: &JsonValue) -> Result<Q4SetupSpec, String> {
+    let q4 = root
+        .get("r05_q4")
+        .ok_or("setup JSON missing 'r05_q4' object")?;
+    let q4_obj = q4.as_object().ok_or("'r05_q4' must be a JSON object")?;
+    let expected_keys: BTreeSet<&str> = [
+        "axes",
+        "cases",
+        "initial_incoming_axis",
+        "model",
+        "observable",
+        "origin_vertex",
+        "path_law",
+        "shell_order",
+        "window_steps",
+    ]
+    .into_iter()
+    .collect();
+    let actual_keys: BTreeSet<&str> = q4_obj.keys().map(String::as_str).collect();
+    if actual_keys != expected_keys {
+        return Err("r05_q4 has missing or unexpected fields".to_string());
+    }
+    if q4.get("model").and_then(JsonValue::as_str) != Some("four-bit cube with single-axis flips")
+    {
+        return Err("unsupported r05_q4.model".to_string());
+    }
+    if q4.get("initial_incoming_axis") != Some(&JsonValue::Null) {
+        return Err("r05_q4.initial_incoming_axis must be null".to_string());
+    }
+    if q4.get("path_law").and_then(JsonValue::as_str)
+        != Some("uniform over admissible axes at every step")
+    {
+        return Err("unsupported r05_q4.path_law".to_string());
+    }
+    if q4.get("observable").and_then(JsonValue::as_str)
+        != Some("Hamming weight of the final vertex")
+    {
+        return Err("unsupported r05_q4.observable".to_string());
+    }
+    let origin = q4
+        .get("origin_vertex")
+        .and_then(JsonValue::as_int)
+        .ok_or("r05_q4.origin_vertex must be integer")?;
+    if !(0..=15).contains(&origin) {
+        return Err(format!("r05_q4.origin_vertex {} outside 0..15", origin));
+    }
+    let axes_json = q4
+        .get("axes")
+        .and_then(JsonValue::as_array)
+        .ok_or("r05_q4.axes must be array")?;
+    let mut axes = Vec::new();
+    for a in axes_json {
+        let v = a.as_int().ok_or("r05_q4 axis must be integer")?;
+        if !(0..=3).contains(&v) || axes.contains(&(v as usize)) {
+            return Err("r05_q4.axes must contain distinct bit-axis labels in 0..=3".to_string());
+        }
+        axes.push(v as usize);
+    }
+    if axes.len() != 4 {
+        return Err("r05_q4.axes must list all 4 cube axes".to_string());
+    }
+    let shells_json = q4
+        .get("shell_order")
+        .and_then(JsonValue::as_array)
+        .ok_or("r05_q4.shell_order must be array")?;
+    let mut shells = Vec::new();
+    for s in shells_json {
+        let v = s.as_int().ok_or("shell label must be integer")?;
+        if !(0..=4).contains(&v) {
+            return Err("shell label outside 0..=4".to_string());
+        }
+        shells.push(v as usize);
+    }
+    if shells != vec![0, 1, 2, 3, 4] {
+        return Err("r05_q4.shell_order must be [0, 1, 2, 3, 4]".to_string());
+    }
+    let win = q4
+        .get("window_steps")
+        .and_then(JsonValue::as_array)
+        .ok_or("r05_q4.window_steps must be [start, stop]")?;
+    if win.len() != 2 {
+        return Err("r05_q4.window_steps must have 2 elements".to_string());
+    }
+    let start = win[0].as_int().ok_or("window start must be integer")?;
+    let stop = win[1].as_int().ok_or("window stop must be integer")?;
+    if start < 0 || stop < start {
+        return Err("invalid r05_q4.window_steps".to_string());
+    }
+
+    let cases_map = q4
+        .get("cases")
+        .and_then(JsonValue::as_object)
+        .ok_or("r05_q4.cases must be object")?;
+    let ordered_keys = extract_subobject_key_order(raw_text, "cases")
+        .filter(|ks| ks.len() == cases_map.len() && ks.iter().all(|k| cases_map.contains_key(k)))
+        .unwrap_or_else(|| {
+            let mut ks: Vec<String> = Vec::new();
+            if cases_map.contains_key("incoming_axis_memory") {
+                ks.push("incoming_axis_memory".to_string());
+            }
+            for k in cases_map.keys() {
+                if !ks.contains(k) {
+                    ks.push(k.clone());
+                }
+            }
+            ks
+        });
+
+    let mut cases_ordered = Vec::new();
+    for cname in ordered_keys {
+        let law = cases_map
+            .get(&cname)
+            .and_then(JsonValue::as_str)
+            .ok_or("Q4 case law must be string")?;
+        let excl = match law {
+            "exclude immediate reversal" => true,
+            "allow immediate reversal" => false,
+            other => return Err(format!("unsupported Q4 law '{}'", other)),
+        };
+        cases_ordered.push((cname, excl));
+    }
+    if cases_ordered.is_empty() {
+        return Err("r05_q4.cases must be non-empty".to_string());
+    }
+
+    Ok(Q4SetupSpec {
+        axes,
+        origin_vertex: origin as usize,
+        start_step: start as usize,
+        stop_step: stop as usize,
+        shells,
+        cases_ordered,
+    })
+}
+
+/// Propagates exact path counts and exact rational masses over all 80 `(vertex, prev_axis)` states.
+pub fn propagate_q4_exact_states(
+    origin_vertex: usize,
+    axes: &[usize],
+    steps: usize,
+    exclude_reversal: bool,
+) -> Result<(Vec<(usize, Option<usize>, i128, Rational)>, [i128; 5], [Rational; 5], i128), String> {
+    let mut none_counts = [0_i128; 16];
+    let mut dir_counts = [0_i128; 64];
+    let mut none_mass = [Rational::ZERO; 16];
+    let mut dir_mass = [Rational::ZERO; 64];
+    none_counts[origin_vertex] = 1;
+    none_mass[origin_vertex] = Rational::ONE;
+
+    for _ in 0..steps {
+        let mut next_counts = [0_i128; 64];
+        let mut next_mass = [Rational::ZERO; 64];
+        let k_first = Rational::from_int(axes.len() as i128);
+        for v in 0..16 {
+            if none_counts[v] > 0 {
+                let dm = none_mass[v].checked_div(k_first)?;
+                for &a in axes {
+                    let nv = v ^ (1 << a);
+                    next_counts[nv * 4 + a] += none_counts[v];
+                    next_mass[nv * 4 + a] = next_mass[nv * 4 + a].checked_add(dm)?;
+                }
+            }
+            for prev_a in 0..4 {
+                let c = dir_counts[v * 4 + prev_a];
+                if c > 0 {
+                    let elig: Vec<usize> = axes
+                        .iter()
+                        .copied()
+                        .filter(|&a| !(exclude_reversal && a == prev_a))
+                        .collect();
+                    if elig.is_empty() {
+                        return Err("empty admissible move set".to_string());
+                    }
+                    let dm = dir_mass[v * 4 + prev_a]
+                        .checked_div(Rational::from_int(elig.len() as i128))?;
+                    for a in elig {
+                        let nv = v ^ (1 << a);
+                        next_counts[nv * 4 + a] += c;
+                        next_mass[nv * 4 + a] = next_mass[nv * 4 + a].checked_add(dm)?;
+                    }
+                }
+            }
+        }
+        none_counts = [0_i128; 16];
+        none_mass = [Rational::ZERO; 16];
+        dir_counts = next_counts;
+        dir_mass = next_mass;
+    }
+
+    let mut labelled = Vec::new();
+    let mut shell_counts = [0_i128; 5];
+    let mut shell_masses = [Rational::ZERO; 5];
+    let mut total_paths = 0_i128;
+
+    if steps == 0 {
+        for v in 0usize..16 {
+            let h = v.count_ones() as usize;
+            shell_counts[h] += none_counts[v];
+            shell_masses[h] = shell_masses[h].checked_add(none_mass[v])?;
+            total_paths += none_counts[v];
+            labelled.push((v, None, none_counts[v], none_mass[v]));
+        }
+    } else {
+        for v in 0usize..16 {
+            let h = v.count_ones() as usize;
+            for a in 0usize..4 {
+                let c = dir_counts[v * 4 + a];
+                let m = dir_mass[v * 4 + a];
+                shell_counts[h] += c;
+                shell_masses[h] = shell_masses[h].checked_add(m)?;
+                total_paths += c;
+                labelled.push((v, Some(a), c, m));
+            }
+        }
+    }
+
+    Ok((labelled, shell_counts, shell_masses, total_paths))
+}
+
+fn q4_adjacent_step_tv(origin_vertex: usize, axes: &[usize], step_t: usize) -> Result<Rational, String> {
+    let (_, _, mu_t, _) = propagate_q4_exact_states(origin_vertex, axes, step_t, true)?;
+    let (_, _, mu_next, _) = propagate_q4_exact_states(origin_vertex, axes, step_t + 1, true)?;
+    let stationary = [
+        Rational::new(1, 16)?,
+        Rational::new(4, 16)?,
+        Rational::new(6, 16)?,
+        Rational::new(4, 16)?,
+        Rational::new(1, 16)?,
+    ];
+    let two = Rational::from_int(2);
+    let mut l1 = Rational::ZERO;
+    for h in 0..5 {
+        let avg = mu_t[h].checked_add(mu_next[h])?.checked_div(two)?;
+        let diff = avg.checked_sub(stationary[h])?;
+        let abs_diff = if diff.num() < 0 { diff.checked_neg()? } else { diff };
+        l1 = l1.checked_add(abs_diff)?;
+    }
+    l1.checked_div(two)
+}
+
+fn evaluate_current_cases(raw_text: &str, root: &JsonValue) -> Result<Vec<JsonValue>, String> {
+    let cur = root
+        .get("r07_current")
+        .ok_or("setup JSON missing 'r07_current' object")?;
+    let cur_obj = cur.as_object().ok_or("'r07_current' must be a JSON object")?;
+    let expected_keys: BTreeSet<&str> = [
+        "boundary",
+        "commit_offset",
+        "duration_by_carrier",
+        "initial_orientation_response",
+        "initial_reflection_memory",
+        "model",
+        "observable",
+        "orientation_law",
+        "rings",
+        "sign_masses",
+        "support",
+        "window",
+    ]
+    .into_iter()
+    .collect();
+    let actual_keys: BTreeSet<&str> = cur_obj.keys().map(String::as_str).collect();
+    if actual_keys != expected_keys {
+        return Err("r07_current has missing or unexpected fields".to_string());
+    }
+    if cur.get("model").and_then(JsonValue::as_str)
+        != Some("conditional coupled-preparation first round")
+        || cur.get("support").and_then(JsonValue::as_str) != Some("ordered cyclic ring")
+        || cur.get("initial_orientation_response").and_then(JsonValue::as_int) != Some(0)
+        || cur.get("initial_reflection_memory").and_then(JsonValue::as_int) != Some(0)
+        || cur.get("orientation_law").and_then(JsonValue::as_str)
+            != Some("independent signs on the carriers")
+        || cur.get("commit_offset").and_then(JsonValue::as_str)
+            != Some("r[i] * (r[i] + r[previous])")
+        || cur.get("observable").and_then(JsonValue::as_str)
+            != Some("sum -sign[i] * r[i] where offset[i] < offset[next]")
+    {
+        return Err("unsupported r07_current law or observable specification".to_string());
+    }
+
+    let dur_map = cur
+        .get("duration_by_carrier")
+        .and_then(JsonValue::as_object)
+        .ok_or("r07_current.duration_by_carrier must be object")?;
+    let mut durations: BTreeMap<String, i128> = BTreeMap::new();
+    for (k, v) in dur_map {
+        let d = v
+            .as_int()
+            .ok_or_else(|| format!("carrier '{}' duration must be a positive integer", k))?;
+        if d <= 0 {
+            return Err(format!("carrier '{}' duration must be > 0, got {}", k, d));
+        }
+        durations.insert(k.clone(), d);
+    }
+
+    let sign_map = cur
+        .get("sign_masses")
+        .and_then(JsonValue::as_object)
+        .ok_or("r07_current.sign_masses must be object")?;
+    let p_minus = Rational::parse(
+        sign_map
+            .get("-1")
+            .and_then(JsonValue::as_str)
+            .ok_or("sign_masses missing '-1'")?,
+    )?;
+    let p_plus = Rational::parse(
+        sign_map
+            .get("+1")
+            .and_then(JsonValue::as_str)
+            .ok_or("sign_masses missing '+1'")?,
+    )?;
+    if p_minus < Rational::ZERO
+        || p_plus < Rational::ZERO
+        || p_minus.checked_add(p_plus)? != Rational::ONE
+    {
+        return Err("sign_masses must be nonnegative and sum to 1".to_string());
+    }
+
+    let rings_map = cur
+        .get("rings")
+        .and_then(JsonValue::as_object)
+        .ok_or("r07_current.rings must be object")?;
+    let ring_keys = extract_subobject_key_order(raw_text, "rings")
+        .filter(|ks| ks.len() == rings_map.len() && ks.iter().all(|k| rings_map.contains_key(k)))
+        .unwrap_or_else(|| rings_map.keys().cloned().collect());
+
+    let mut out_cases = Vec::new();
+    for isotope in ring_keys {
+        let carriers_arr = rings_map
+            .get(&isotope)
+            .and_then(JsonValue::as_array)
+            .ok_or("ring entry must be carrier array")?;
+        if carriers_arr.is_empty() || carriers_arr.len() > 20 {
+            return Err(format!("invalid ring carrier count for '{}'", isotope));
+        }
+        let mut r_vec = Vec::new();
+        for c in carriers_arr {
+            let cname = c.as_str().ok_or("carrier name must be string")?;
+            let d = durations
+                .get(cname)
+                .copied()
+                .ok_or_else(|| format!("undeclared carrier '{}' in ring '{}'", cname, isotope))?;
+            r_vec.push(d);
+        }
+        let n = r_vec.len();
+        let mut offsets = Vec::with_capacity(n);
+        for i in 0..n {
+            let prev = r_vec[(i + n - 1) % n];
+            offsets.push(r_vec[i] * (r_vec[i] + prev));
+        }
+        let active_indices: Vec<usize> = (0..n)
+            .filter(|&i| offsets[i] < offsets[(i + 1) % n])
+            .collect();
+
+        let total_paths: i128 = 1_i128 << n;
+        let mut bin_counts: BTreeMap<i128, i128> = BTreeMap::new();
+        let mut bin_masses: BTreeMap<i128, Rational> = BTreeMap::new();
+
+        for mask in 0..(1_usize << n) {
+            let mut path_mass = Rational::ONE;
+            let mut signs = vec![0_i128; n];
+            for bit in 0..n {
+                if ((mask >> bit) & 1) == 0 {
+                    signs[bit] = -1;
+                    path_mass = path_mass.checked_mul(p_minus)?;
+                } else {
+                    signs[bit] = 1;
+                    path_mass = path_mass.checked_mul(p_plus)?;
+                }
+            }
+            let mut j_sum = 0_i128;
+            for &idx in &active_indices {
+                j_sum -= signs[idx] * r_vec[idx];
+            }
+            *bin_counts.entry(j_sum).or_insert(0) += 1;
+            let cur_m = bin_masses.get(&j_sum).copied().unwrap_or(Rational::ZERO);
+            bin_masses.insert(j_sum, cur_m.checked_add(path_mass)?);
+        }
+
+        let mut mean = Rational::ZERO;
+        for (&j, &m) in &bin_masses {
+            mean = mean.checked_add(Rational::from_int(j).checked_mul(m)?)?;
+        }
+        let mut variance = Rational::ZERO;
+        for (&j, &m) in &bin_masses {
+            let diff = Rational::from_int(j).checked_sub(mean)?;
+            let sq = diff.checked_mul(diff)?;
+            variance = variance.checked_add(sq.checked_mul(m)?)?;
+        }
+
+        let bins_json: Vec<JsonValue> = bin_counts
+            .iter()
+            .map(|(&label, &cnt)| {
+                let m = bin_masses[&label];
+                JsonValue::from_entries(vec![
+                    ("count", JsonValue::Int(cnt)),
+                    ("label", JsonValue::Int(label)),
+                    ("mass", JsonValue::Str(m.to_string())),
+                ])
+            })
+            .collect();
+
+        out_cases.push(JsonValue::from_entries(vec![
+            ("bins", JsonValue::Array(bins_json)),
+            ("case", JsonValue::Str(format!("current/{}", isotope))),
+            ("mean", JsonValue::Str(mean.to_string())),
+            ("total_paths", JsonValue::Int(total_paths)),
+            ("variance", JsonValue::Str(variance.to_string())),
+        ]));
+    }
+
+    Ok(out_cases)
+}
+
+pub fn evaluate_fixture_v1(raw_text: &str, setup_sha256: &str) -> Result<JsonValue, String> {
+    let root = parse_json(raw_text)?;
+    let root_obj = root.as_object().ok_or("setup root must be a JSON object")?;
+    if root_obj.len() != 2 || !root_obj.contains_key("r05_q4") || !root_obj.contains_key("r07_current") {
+        return Err("v1 setup root must contain exactly 'r05_q4' and 'r07_current'".to_string());
+    }
+    let q4_spec = parse_q4_setup(raw_text, &root)?;
+    let horizon = q4_spec.stop_step - q4_spec.start_step;
+
+    let mut cases_out = Vec::new();
+    for (cname, excl) in &q4_spec.cases_ordered {
+        let (_, shell_counts, shell_masses, total_paths) = propagate_q4_exact_states(
+            q4_spec.origin_vertex,
+            &q4_spec.axes,
+            horizon,
+            *excl,
+        )?;
+        let bins: Vec<JsonValue> = q4_spec
+            .shells
+            .iter()
+            .map(|&sh| {
+                JsonValue::from_entries(vec![
+                    ("count", JsonValue::Int(shell_counts[sh])),
+                    ("label", JsonValue::Int(sh as i128)),
+                    ("mass", JsonValue::Str(shell_masses[sh].to_string())),
+                ])
+            })
+            .collect();
+        cases_out.push(JsonValue::from_entries(vec![
+            ("bins", JsonValue::Array(bins)),
+            ("case", JsonValue::Str(format!("q4/{}", cname))),
+            ("total_paths", JsonValue::Int(total_paths)),
+        ]));
+    }
+
+    cases_out.extend(evaluate_current_cases(raw_text, &root)?);
+
+    let tv4 = q4_adjacent_step_tv(q4_spec.origin_vertex, &q4_spec.axes, 4)?;
+    let tv10 = q4_adjacent_step_tv(q4_spec.origin_vertex, &q4_spec.axes, 10)?;
+
+    Ok(JsonValue::from_entries(vec![
+        ("cases", JsonValue::Array(cases_out)),
+        ("contract", JsonValue::Str("aod.markov.fixture.v1".to_string())),
+        (
+            "evidence_kind",
+            JsonValue::Str("declared_finite_exact".to_string()),
+        ),
+        (
+            "q4_memory_adjacent_step_tv",
+            JsonValue::Array(vec![
+                JsonValue::from_entries(vec![
+                    ("step", JsonValue::Int(4)),
+                    ("value", JsonValue::Str(tv4.to_string())),
+                ]),
+                JsonValue::from_entries(vec![
+                    ("step", JsonValue::Int(10)),
+                    ("value", JsonValue::Str(tv10.to_string())),
+                ]),
+            ]),
+        ),
+        ("setup_sha256", JsonValue::Str(setup_sha256.to_string())),
+    ]))
+}
+
+pub fn evaluate_full_state_v1(
+    raw_text: &str,
+    setup_sha256: &str,
+    argv: &[String],
+) -> Result<JsonValue, String> {
+    let root = parse_json(raw_text)?;
+    let q4_spec = parse_q4_setup(raw_text, &root)?;
+    let horizon = q4_spec.stop_step - q4_spec.start_step;
+
+    let mut q4_full_cases = Vec::new();
+    for (cname, excl) in &q4_spec.cases_ordered {
+        let (labelled, shell_counts, shell_masses, total_paths) = propagate_q4_exact_states(
+            q4_spec.origin_vertex,
+            &q4_spec.axes,
+            horizon,
+            *excl,
+        )?;
+        let states_json: Vec<JsonValue> = labelled
+            .into_iter()
+            .map(|(v, prev_a, cnt, m)| {
+                let axis_val = match prev_a {
+                    Some(a) => JsonValue::Int(a as i128),
+                    None => JsonValue::Null,
+                };
+                let label_str = match prev_a {
+                    Some(a) => format!("({},{})", v, a),
+                    None => format!("({},null)", v),
+                };
+                JsonValue::from_entries(vec![
+                    ("count", JsonValue::Int(cnt)),
+                    ("incoming_axis", axis_val),
+                    ("label", JsonValue::Str(label_str)),
+                    ("mass", JsonValue::Str(m.to_string())),
+                    ("vertex", JsonValue::Int(v as i128)),
+                ])
+            })
+            .collect();
+        let shells_json: Vec<JsonValue> = (0..5)
+            .map(|sh| {
+                JsonValue::from_entries(vec![
+                    ("count", JsonValue::Int(shell_counts[sh])),
+                    ("label", JsonValue::Int(sh as i128)),
+                    ("mass", JsonValue::Str(shell_masses[sh].to_string())),
+                ])
+            })
+            .collect();
+        q4_full_cases.push(JsonValue::from_entries(vec![
+            ("case", JsonValue::Str(format!("q4/{}", cname))),
+            ("horizon", JsonValue::Int(horizon as i128)),
+            ("origin_vertex", JsonValue::Int(q4_spec.origin_vertex as i128)),
+            ("shells", JsonValue::Array(shells_json)),
+            ("states", JsonValue::Array(states_json)),
+            ("total_paths", JsonValue::Int(total_paths)),
+        ]));
+    }
+
+    Ok(JsonValue::from_entries(vec![
+        (
+            "argv",
+            JsonValue::Array(argv.iter().cloned().map(JsonValue::Str).collect()),
+        ),
+        ("cases", JsonValue::Array(q4_full_cases)),
+        ("contract", JsonValue::Str("aod.markov.full_state.v1".to_string())),
+        (
+            "evidence_kind",
+            JsonValue::Str("declared_finite_exact".to_string()),
+        ),
+        (
+            "producer",
+            JsonValue::Str("cicode.builtin.exact_rational_reference.v1".to_string()),
+        ),
+        ("setup_sha256", JsonValue::Str(setup_sha256.to_string())),
+        ("status", JsonValue::Str("ok".to_string())),
+    ]))
+}
+
+// ============================================================================
+// Type-Preserving Empirical Kernel Estimator (`aod.markov.empirical.v1`)
+// ============================================================================
+
+/// Encodes a memory-depth history window into a collision-free, type-preserving key
+/// (preventing `["a,b", "c"]` vs `["a", "b,c"]` delimiter collisions and `"1"` vs `1` type aliasing).
+fn encode_typed_state_token(v: &JsonValue, support_kind: &str) -> Result<String, String> {
+    match (support_kind, v) {
+        ("int", JsonValue::Int(n)) => Ok(format!("i:{}", n)),
+        ("str", JsonValue::Str(s)) => Ok(format!("s:{}:{}", s.len(), s)),
+        (expected, actual) => Err(format!(
+            "state token {:?} violates declared support type '{}'",
+            actual, expected
+        )),
+    }
+}
+
+fn encode_history_key(tokens: &[String]) -> String {
+    let mut out = format!("k={}|", tokens.len());
+    for t in tokens {
+        out.push_str(&format!("{}#{}|", t.len(), t));
+    }
+    out
+}
+
+pub fn evaluate_empirical_v1(
+    raw_text: &str,
+    setup_sha256: &str,
+    argv: &[String],
+) -> Result<JsonValue, String> {
+    let root = parse_json(raw_text)?;
+    let support_type = root
+        .get("support_type")
+        .and_then(JsonValue::as_str)
+        .ok_or("empirical setup missing 'support_type' ('int' or 'str')")?;
+    if !matches!(support_type, "int" | "str") {
+        return Err(format!("unsupported empirical support_type '{}'", support_type));
+    }
+    let support_arr = root
+        .get("support")
+        .and_then(JsonValue::as_array)
+        .ok_or("empirical setup missing 'support' array")?;
+    if support_arr.is_empty() {
+        return Err("empirical support must be non-empty".to_string());
+    }
+    let mut allowed_tokens = BTreeSet::new();
+    let mut ordered_support = Vec::new();
+    for item in support_arr {
+        let tok = encode_typed_state_token(item, support_type)?;
+        if !allowed_tokens.insert(tok.clone()) {
+            return Err("duplicate element in empirical support".to_string());
+        }
+        ordered_support.push((tok, item.clone()));
+    }
+
+    let memory_depth = root
+        .get("memory_depth")
+        .and_then(JsonValue::as_int)
+        .unwrap_or(1);
+    if !(1..=8).contains(&memory_depth) {
+        return Err("empirical memory_depth must be in 1..=8".to_string());
+    }
+    let depth = memory_depth as usize;
+
+    let train_arr = root
+        .get("train_histories")
+        .and_then(JsonValue::as_array)
+        .ok_or("empirical setup missing 'train_histories'")?;
+    let held_arr = root
+        .get("held_out_histories")
+        .and_then(JsonValue::as_array)
+        .ok_or("empirical setup missing 'held_out_histories'")?;
+
+    let mut train_ids = BTreeSet::new();
+    let mut row_counts: BTreeMap<String, BTreeMap<String, i128>> = BTreeMap::new();
+    let mut row_exposure: BTreeMap<String, i128> = BTreeMap::new();
+
+    for h in train_arr {
+        let hid = h
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .ok_or("train history missing string 'id'")?;
+        if !train_ids.insert(hid.to_string()) {
+            return Err(format!("duplicate train history ID '{}'", hid));
+        }
+        let evs = h
+            .get("events")
+            .and_then(JsonValue::as_array)
+            .ok_or("train history missing 'events' array")?;
+        let mut encoded = Vec::with_capacity(evs.len());
+        for ev in evs {
+            let t = encode_typed_state_token(ev, support_type)?;
+            if !allowed_tokens.contains(&t) {
+                return Err(format!("train history '{}' contains out-of-support state", hid));
+            }
+            encoded.push(t);
+        }
+        if encoded.len() > depth {
+            for i in depth..encoded.len() {
+                let key = encode_history_key(&encoded[i - depth..i]);
+                let nxt = encoded[i].clone();
+                *row_exposure.entry(key.clone()).or_insert(0) += 1;
+                *row_counts.entry(key).or_default().entry(nxt).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut held_ids = BTreeSet::new();
+    let mut held_evaluated = 0_i128;
+    let mut held_unvisited = 0_i128;
+    for h in held_arr {
+        let hid = h
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .ok_or("held-out history missing string 'id'")?;
+        if train_ids.contains(hid) {
+            return Err(format!(
+                "train/held-out leakage detected: history '{}' appears in both sets",
+                hid
+            ));
+        }
+        if !held_ids.insert(hid.to_string()) {
+            return Err(format!("duplicate held-out history ID '{}'", hid));
+        }
+        let evs = h
+            .get("events")
+            .and_then(JsonValue::as_array)
+            .ok_or("held-out history missing 'events' array")?;
+        let mut encoded = Vec::with_capacity(evs.len());
+        for ev in evs {
+            let t = encode_typed_state_token(ev, support_type)?;
+            if !allowed_tokens.contains(&t) {
+                return Err(format!("held-out history '{}' contains out-of-support state", hid));
+            }
+            encoded.push(t);
+        }
+        if encoded.len() > depth {
+            for i in depth..encoded.len() {
+                let key = encode_history_key(&encoded[i - depth..i]);
+                if row_exposure.get(&key).copied().unwrap_or(0) > 0 {
+                    held_evaluated += 1;
+                } else {
+                    held_unvisited += 1;
+                }
+            }
+        }
+    }
+
+    // Also include candidate conditioning rows explicitly listed in `query_states` so unobserved rows are reported `"undefined"`.
+    if let Some(q_arr) = root.get("query_states").and_then(JsonValue::as_array) {
+        for q in q_arr {
+            let seq = q.as_array().ok_or("query_state must be array of states")?;
+            if seq.len() != depth {
+                return Err("query_state length must equal memory_depth".to_string());
+            }
+            let mut enc = Vec::new();
+            for s in seq {
+                let t = encode_typed_state_token(s, support_type)?;
+                if !allowed_tokens.contains(&t) {
+                    return Err("query_state contains out-of-support token".to_string());
+                }
+                enc.push(t);
+            }
+            let key = encode_history_key(&enc);
+            row_exposure.entry(key).or_insert(0);
+        }
+    }
+
+    let mut rows_json = Vec::new();
+    for (state_key, &exposure) in &row_exposure {
+        if exposure == 0 {
+            rows_json.push(JsonValue::from_entries(vec![
+                ("exposure", JsonValue::Int(0)),
+                ("row_status", JsonValue::Str("undefined".to_string())),
+                ("state_key", JsonValue::Str(state_key.clone())),
+                ("transitions", JsonValue::Null),
+            ]));
+        } else {
+            let counts = &row_counts[state_key];
+            let mut sum_m = Rational::ZERO;
+            let mut trans_list = Vec::new();
+            for (tok_key, raw_val) in &ordered_support {
+                let cnt = counts.get(tok_key).copied().unwrap_or(0);
+                let mass = Rational::new(cnt, exposure)?;
+                sum_m = sum_m.checked_add(mass)?;
+                trans_list.push(JsonValue::from_entries(vec![
+                    ("count", JsonValue::Int(cnt)),
+                    ("mass", JsonValue::Str(mass.to_string())),
+                    ("target", raw_val.clone()),
+                ]));
+            }
+            if sum_m != Rational::ONE {
+                return Err("internal empirical row normalization failure".to_string());
+            }
+            rows_json.push(JsonValue::from_entries(vec![
+                ("exposure", JsonValue::Int(exposure)),
+                ("row_status", JsonValue::Str("observed".to_string())),
+                ("state_key", JsonValue::Str(state_key.clone())),
+                ("transitions", JsonValue::Array(trans_list)),
+            ]));
+        }
+    }
+
+    Ok(JsonValue::from_entries(vec![
+        (
+            "argv",
+            JsonValue::Array(argv.iter().cloned().map(JsonValue::Str).collect()),
+        ),
+        ("contract", JsonValue::Str("aod.markov.empirical.v1".to_string())),
+        (
+            "evidence_kind",
+            JsonValue::Str("trace_empirical_unsmoothed".to_string()),
+        ),
+        ("held_out_evaluated_transitions", JsonValue::Int(held_evaluated)),
+        ("held_out_unvisited_transitions", JsonValue::Int(held_unvisited)),
+        ("memory_depth", JsonValue::Int(memory_depth)),
+        (
+            "producer",
+            JsonValue::Str("cicode.builtin.empirical_history_estimator.v1".to_string()),
+        ),
+        ("rows", JsonValue::Array(rows_json)),
+        ("setup_sha256", JsonValue::Str(setup_sha256.to_string())),
+        ("status", JsonValue::Str("ok".to_string())),
+    ]))
+}
+
+// ============================================================================
+// Full-Labelled-State Comparator (`cicode compare`)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct CompareRequest {
+    pub setup_path: PathBuf,
+    pub left_path: PathBuf,
+    pub right_path: PathBuf,
+    pub ci_path: Option<PathBuf>,
+    pub case_name: String,
+    pub output_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProducerLaw {
+    pub producer: String,
+    /// Ordered map `"(<vertex>,<axis_or_null>)" -> exact Rational mass`
+    pub full_states: BTreeMap<(usize, Option<usize>), Rational>,
+    /// 5-bin Hamming shell masses `[s0, s1, s2, s3, s4]`
+    pub shells: [Rational; 5],
+}
+
+pub fn run_compare(req: &CompareRequest) -> Result<JsonValue, String> {
+    let setup_bytes = fs::read(&req.setup_path)
+        .map_err(|e| format!("failed to read setup {}: {}", req.setup_path.display(), e))?;
+    let setup_text = std::str::from_utf8(&setup_bytes)
+        .map_err(|_| "setup file is not UTF-8".to_string())?;
+    let setup_sha256 = sha256_hex(&setup_bytes);
+    let setup_json = parse_json(setup_text)?;
+    let q4_spec = parse_q4_setup(setup_text, &setup_json)?;
+    let setup_horizon = (q4_spec.stop_step - q4_spec.start_step) as i128;
+
+    // Cross-check optional `.ci` source declaration against `--setup` before comparing producers!
+    let mut source_span_info = JsonValue::Null;
+    if let Some(ci_file) = &req.ci_path {
+        let ci_src = fs::read_to_string(ci_file)
+            .map_err(|e| format!("failed to read {}: {}", ci_file.display(), e))?;
+        let reg = LexiconRegistry::with_builtins()?;
+        let checked = check_source(&ci_file.to_string_lossy(), &ci_src, &reg, true);
+        if !checked.rubric.is_converged() {
+            return Err(format!(
+                "CICode source {} failed strict check before comparison",
+                ci_file.display()
+            ));
+        }
+        let sc = checked
+            .program
+            .scopes
+            .first()
+            .ok_or("CICode source has no scope")?;
+        let mut prop_line = sc.line;
+        for st in &sc.steps {
+            for stmt in &st.body {
+                if let cicode_front::ast::Stmt::ActionChain { clauses, .. } = stmt {
+                    for (_, cl) in clauses {
+                        if cl.verb == "propagate" {
+                            prop_line = cl.line;
+                        }
+                    }
+                }
+            }
+        }
+        for g in &sc.givens {
+            if g.noun_type == "window" {
+                if let Some(Expr::Window { start, end }) = &g.default_expr {
+                    if let (Expr::Int(lo), Expr::Int(hi)) = (start.as_ref(), end.as_ref()) {
+                        if (*hi - *lo) != setup_horizon {
+                            return Err(format!(
+                                "{}:{}:1: source window ({}, {}] disagrees with setup window_steps [{}, {}]",
+                                ci_file.display(),
+                                g.line,
+                                lo,
+                                hi,
+                                q4_spec.start_step,
+                                q4_spec.stop_step
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        source_span_info = JsonValue::from_entries(vec![
+            ("column", JsonValue::Int(9)),
+            ("file", JsonValue::Str(ci_file.to_string_lossy().to_string())),
+            ("line", JsonValue::Int(prop_line as i128)),
+            ("scope", JsonValue::Str(sc.name.clone())),
+        ]);
+    }
+
+    let left = load_producer_law(&req.left_path, &req.case_name, &setup_sha256)?;
+    let right = load_producer_law(&req.right_path, &req.case_name, &setup_sha256)?;
+
+    if left.producer == right.producer {
+        // Still allow comparing distinct files, while recording producer identities explicitly.
+    }
+
+    // 1. MANDATORY FULL-LABELLED-STATE COMPARISON BEFORE SHELL PROJECTION!
+    let mut first_state_diff: Option<JsonValue> = None;
+    if !left.full_states.is_empty() && !right.full_states.is_empty() {
+        let mut all_keys: BTreeSet<(usize, Option<usize>)> = BTreeSet::new();
+        all_keys.extend(left.full_states.keys().copied());
+        all_keys.extend(right.full_states.keys().copied());
+        for key in all_keys {
+            let lv = left.full_states.get(&key).copied().unwrap_or(Rational::ZERO);
+            let rv = right
+                .full_states
+                .get(&key)
+                .copied()
+                .unwrap_or(Rational::ZERO);
+            if lv != rv {
+                let label = match key.1 {
+                    Some(a) => format!("({},{})", key.0, a),
+                    None => format!("({},null)", key.0),
+                };
+                first_state_diff = Some(JsonValue::from_entries(vec![
+                    ("comparison_stage", JsonValue::Str("full_labelled_state".to_string())),
+                    ("hamming_shell", JsonValue::Int(key.0.count_ones() as i128)),
+                    ("label", JsonValue::Str(label)),
+                    ("left_mass", JsonValue::Str(lv.to_string())),
+                    ("right_mass", JsonValue::Str(rv.to_string())),
+                    ("source_span", source_span_info.clone()),
+                ]));
+                break;
+            }
+        }
+    } else if left.full_states.is_empty() != right.full_states.is_empty() {
+        return Err(
+            "cannot satisfy full-state comparison when one producer omits labelled (vertex, incoming_axis) states"
+                .to_string(),
+        );
+    }
+
+    // 2. Shell projection comparison (after full-state check).
+    let mut first_shell_diff: Option<JsonValue> = None;
+    for sh in 0..5 {
+        if left.shells[sh] != right.shells[sh] {
+            first_shell_diff = Some(JsonValue::from_entries(vec![
+                ("comparison_stage", JsonValue::Str("hamming_shell_projection".to_string())),
+                ("label", JsonValue::Int(sh as i128)),
+                ("left_mass", JsonValue::Str(left.shells[sh].to_string())),
+                ("right_mass", JsonValue::Str(right.shells[sh].to_string())),
+                ("source_span", source_span_info.clone()),
+            ]));
+            break;
+        }
+    }
+
+    let shells_equal = first_shell_diff.is_none();
+    let passed = first_state_diff.is_none() && first_shell_diff.is_none();
+    let first_diff = first_state_diff.or(first_shell_diff);
+
+    let report = JsonValue::from_entries(vec![
+        ("case", JsonValue::Str(req.case_name.clone())),
+        (
+            "first_difference",
+            first_diff.clone().unwrap_or(JsonValue::Null),
+        ),
+        (
+            "full_state_checked",
+            JsonValue::Bool(!left.full_states.is_empty() && !right.full_states.is_empty()),
+        ),
+        ("left_producer", JsonValue::Str(left.producer)),
+        ("passed", JsonValue::Bool(passed)),
+        ("right_producer", JsonValue::Str(right.producer)),
+        ("setup_sha256", JsonValue::Str(setup_sha256)),
+        ("shells_equal", JsonValue::Bool(shells_equal)),
+        ("source_declaration", source_span_info),
+    ]);
+
+    if let Some(out) = &req.output_path {
+        atomic_publish_files(
+            Some(&req.setup_path),
+            &[(
+                out.clone(),
+                format!("{}\n", report.to_pretty_string()).into_bytes(),
+            )],
+        )?;
+    }
+
+    if !passed {
+        return Err(format!(
+            "producer comparison failed: {}",
+            first_diff.unwrap_or(JsonValue::Null).to_canonical_string()
+        ));
+    }
+    Ok(report)
+}
+
+fn load_producer_law(
+    path: &Path,
+    case_name: &str,
+    expected_setup_sha: &str,
+) -> Result<ProducerLaw, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read producer artifact {}: {}", path.display(), e))?;
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        let doc = parse_json(&text)?;
+        if let Some(sha) = doc.get("setup_sha256").and_then(JsonValue::as_str) {
+            if sha != expected_setup_sha {
+                return Err(format!(
+                    "producer artifact {} setup_sha256 '{}' mismatches setup '{}'",
+                    path.display(),
+                    sha,
+                    expected_setup_sha
+                ));
+            }
+        }
+        let producer = doc
+            .get("producer")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("json_artifact")
+            .to_string();
+        let cases = doc
+            .get("cases")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| format!("{} missing 'cases' array", path.display()))?;
+        let target_case = cases
+            .iter()
+            .find(|c| c.get("case").and_then(JsonValue::as_str) == Some(case_name))
+            .ok_or_else(|| format!("{} missing case '{}'", path.display(), case_name))?;
+
+        let mut full_states = BTreeMap::new();
+        let mut shells = [Rational::ZERO; 5];
+        if let Some(st_arr) = target_case.get("states").and_then(JsonValue::as_array) {
+            let mut sum_states = Rational::ZERO;
+            for s in st_arr {
+                let v = s
+                    .get("vertex")
+                    .and_then(JsonValue::as_int)
+                    .ok_or("state missing integer vertex")?;
+                if !(0..=15).contains(&v) {
+                    return Err("state vertex out of 0..=15".to_string());
+                }
+                let prev_a = match s.get("incoming_axis") {
+                    Some(JsonValue::Null) | None => None,
+                    Some(JsonValue::Int(a)) if (0..=3).contains(a) => Some(*a as usize),
+                    _ => return Err("state incoming_axis must be null or 0..=3".to_string()),
+                };
+                let m = Rational::parse(
+                    s.get("mass")
+                        .and_then(JsonValue::as_str)
+                        .ok_or("state missing rational mass string")?,
+                )?;
+                if m < Rational::ZERO {
+                    return Err("negative state probability mass rejected".to_string());
+                }
+                sum_states = sum_states.checked_add(m)?;
+                let key = (v as usize, prev_a);
+                if full_states.insert(key, m).is_some() {
+                    return Err("duplicate (vertex, incoming_axis) state key".to_string());
+                }
+                let h = (v as usize).count_ones() as usize;
+                shells[h] = shells[h].checked_add(m)?;
+            }
+            if sum_states != Rational::ONE {
+                return Err(format!(
+                    "full-state distribution in {} sums to {}, expected 1",
+                    path.display(),
+                    sum_states
+                ));
+            }
+        }
+        let bins_key = if target_case.get("shells").is_some() {
+            "shells"
+        } else {
+            "bins"
+        };
+        if let Some(b_arr) = target_case.get(bins_key).and_then(JsonValue::as_array) {
+            if b_arr.len() != 5 {
+                return Err("expected 5 Q4 shell bins".to_string());
+            }
+            let mut sh_parsed = [Rational::ZERO; 5];
+            let mut sum_sh = Rational::ZERO;
+            for (idx, b) in b_arr.iter().enumerate() {
+                let lbl = b
+                    .get("label")
+                    .and_then(JsonValue::as_int)
+                    .ok_or("shell bin missing integer label")?;
+                if lbl != idx as i128 {
+                    return Err("permuted or missing Q4 shell label".to_string());
+                }
+                let m = Rational::parse(
+                    b.get("mass")
+                        .and_then(JsonValue::as_str)
+                        .ok_or("shell bin missing mass")?,
+                )?;
+                if m < Rational::ZERO {
+                    return Err("negative shell mass rejected".to_string());
+                }
+                sh_parsed[idx] = m;
+                sum_sh = sum_sh.checked_add(m)?;
+            }
+            if sum_sh != Rational::ONE {
+                return Err("shell masses do not sum to 1".to_string());
+            }
+            shells = sh_parsed;
+        }
+        Ok(ProducerLaw {
+            producer,
+            full_states,
+            shells,
+        })
+    } else {
+        // Parse native `dec-markov` stdout (`state (<v>,<a|null>) <mass>` and `shell <h> <mass>`)!
+        let mut full_states = BTreeMap::new();
+        let mut shells = [Rational::ZERO; 5];
+        let mut seen_shells = [false; 5];
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("state (") {
+                let (pair, mass_str) = rest
+                    .split_once(") ")
+                    .ok_or_else(|| format!("malformed native state row: {}", line))?;
+                let (v_str, a_str) = pair
+                    .split_once(',')
+                    .ok_or_else(|| format!("malformed state label: {}", pair))?;
+                let v: usize = v_str
+                    .parse()
+                    .map_err(|_| format!("invalid vertex '{}'", v_str))?;
+                if v > 15 {
+                    return Err("native vertex out of 0..=15".to_string());
+                }
+                let prev_a = if a_str == "null" {
+                    None
+                } else {
+                    let a: usize = a_str
+                        .parse()
+                        .map_err(|_| format!("invalid axis '{}'", a_str))?;
+                    if a > 3 {
+                        return Err("native axis out of 0..=3".to_string());
+                    }
+                    Some(a)
+                };
+                let m = Rational::parse(mass_str)?;
+                if m < Rational::ZERO {
+                    return Err("negative native state mass".to_string());
+                }
+                full_states.insert((v, prev_a), m);
+            } else if let Some(rest) = line.strip_prefix("shell ") {
+                let (h_str, mass_str) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("malformed native shell row: {}", line))?;
+                let h: usize = h_str
+                    .parse()
+                    .map_err(|_| format!("invalid shell '{}'", h_str))?;
+                if h >= 5 {
+                    return Err("native shell out of 0..=4".to_string());
+                }
+                shells[h] = Rational::parse(mass_str)?;
+                seen_shells[h] = true;
+            }
+        }
+        if full_states.is_empty() || !seen_shells.iter().all(|&b| b) {
+            return Err(format!(
+                "native output {} lacks complete labelled states or 5 shells",
+                path.display()
+            ));
+        }
+        Ok(ProducerLaw {
+            producer: format!("dec_native_stdout:{}", path.display()),
+            full_states,
+            shells,
+        })
+    }
+}
+
+/// Preserves exact JSON source key order for `"cases": { ... }` and `"rings": { ... }`.
+fn extract_subobject_key_order(raw_json: &str, field_name: &str) -> Option<Vec<String>> {
+    let needle = format!("\"{}\"", field_name);
+    let bytes = raw_json.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = raw_json[pos..].find(&needle) {
+        let mut i = pos + rel + needle.len();
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b':') {
+            pos = i;
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'{') {
+            pos = i;
+            continue;
+        }
+        i += 1;
+        let mut depth = 1usize;
+        let mut keys = Vec::new();
+        let mut expecting_key = true;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                b'"' => {
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let s = raw_json.get(start..i)?.to_string();
+                    i += 1;
+                    if depth == 1 && expecting_key {
+                        keys.push(s);
+                        expecting_key = false;
+                    }
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                b',' if depth == 1 => {
+                    expecting_key = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        return Some(keys);
+    }
+    None
+}

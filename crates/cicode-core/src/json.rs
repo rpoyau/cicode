@@ -361,6 +361,9 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value()?;
+            if map.contains_key(&key) {
+                return Err(format!("duplicate JSON object key '{}'", key));
+            }
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {

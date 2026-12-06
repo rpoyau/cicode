@@ -5,8 +5,9 @@ use cicode_core::diagnostics::{Diagnostic, RuleAnchor, Severity};
 use cicode_core::lexicon::{ActiveLexicon, LexiconRegistry};
 
 use crate::ast::{
-    ActionClause, BinaryOp, BindingDecl, ChainJoin, Expr, GivenDecl, NounBody, NounDef, Program,
-    ScopeDecl, StepDecl, Stmt, UnaryOp,
+    ActionClause, BinaryOp, BindingDecl, ChainJoin, DeclarationExport, DeclarationOwner,
+    DeclarationSource, Expr, FOUNDATION_AOD_ID, FOUNDATION_SEMANTIC_ID, FoundationDecl, GivenDecl,
+    NounBody, NounDef, Program, ScopeDecl, StepDecl, Stmt, UnaryOp, UseDeclaration,
 };
 use crate::lexer::{lex, Token, TokenKind};
 
@@ -178,9 +179,47 @@ impl Parser {
             )
     }
 
+    fn parse_dotted_ident(&mut self, context: &str) -> Option<String> {
+        let (mut full, _) = self.expect_ident(context)?;
+        while matches!(self.peek().kind, TokenKind::Slash | TokenKind::Dot) {
+            let sep = match self.advance().kind {
+                TokenKind::Slash => '/',
+                _ => '.',
+            };
+            full.push(sep);
+            if let Some((seg, _)) = self.expect_ident(context) {
+                full.push_str(&seg);
+            }
+        }
+        Some(full)
+    }
+
+    fn expect_str_lit(&mut self, context: &str) -> Option<String> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Str(s) => {
+                self.advance();
+                Some(s)
+            }
+            _ => {
+                self.error(
+                    "ExpectedStringLiteral",
+                    RuleAnchor::Ci1PremisesFixed,
+                    tok.line,
+                    tok.column,
+                    format!("Expected string literal in {}, found {:?}.", context, tok.kind),
+                );
+                None
+            }
+        }
+    }
+
     fn parse_program(&mut self) -> Program {
         let mut use_lexicons = Vec::new();
         let mut use_scopes = Vec::new();
+        let mut foundations = Vec::new();
+        let mut use_declarations = Vec::new();
+        let mut declarations = Vec::new();
         let mut noun_defs = Vec::new();
         let mut scopes = Vec::new();
 
@@ -194,19 +233,45 @@ impl Parser {
                         use_lexicons.push((name, line));
                     }
                 } else if self.consume_ident("scope") {
-                    if let Some((path, _)) = self.expect_ident("use scope") {
-                        let mut full = path;
-                        while matches!(self.peek().kind, TokenKind::Slash | TokenKind::Dot) {
-                            let sep = match self.advance().kind {
-                                TokenKind::Slash => '/',
-                                _ => '.',
-                            };
-                            full.push(sep);
-                            if let Some((seg, _)) = self.expect_ident("use scope path") {
-                                full.push_str(&seg);
-                            }
-                        }
+                    if let Some(full) = self.parse_dotted_ident("use scope") {
                         use_scopes.push((full, line));
+                    }
+                } else if self.consume_ident("declaration") {
+                    let col = self.peek().column;
+                    if let Some(sem_id) = self.parse_dotted_ident("use declaration") {
+                        if !self.consume_ident("from") {
+                            let tok = self.peek().clone();
+                            self.error(
+                                "InvalidUseDeclaration",
+                                RuleAnchor::Ci1PremisesFixed,
+                                tok.line,
+                                tok.column,
+                                "Expected 'from \"<path>\"' in 'use declaration'.".to_string(),
+                            );
+                        }
+                        let from_path = self
+                            .expect_str_lit("use declaration from path")
+                            .unwrap_or_default();
+                        if !self.consume_ident("sha256") {
+                            let tok = self.peek().clone();
+                            self.error(
+                                "InvalidUseDeclaration",
+                                RuleAnchor::Ci1PremisesFixed,
+                                tok.line,
+                                tok.column,
+                                "Expected 'sha256 \"<digest>\"' in 'use declaration'.".to_string(),
+                            );
+                        }
+                        let expected_sha256 = self
+                            .expect_str_lit("use declaration sha256")
+                            .unwrap_or_default();
+                        use_declarations.push(UseDeclaration {
+                            semantic_id: sem_id,
+                            from_path,
+                            expected_sha256,
+                            line,
+                            column: col,
+                        });
                     }
                 } else {
                     let tok = self.peek().clone();
@@ -215,10 +280,18 @@ impl Parser {
                         RuleAnchor::Ci1PremisesFixed,
                         tok.line,
                         tok.column,
-                        "Expected 'use lexicon <name>' or 'use scope <path>'.".to_string(),
+                        "Expected 'use lexicon <name>', 'use scope <path>', or 'use declaration <id> from \"<path>\" sha256 \"<digest>\"'.".to_string(),
                     );
                 }
                 self.skip_to_newline();
+            } else if self.is_ident("foundation") {
+                if let Some(fd) = self.parse_foundation_decl() {
+                    foundations.push(fd);
+                }
+            } else if self.is_ident("declaration") {
+                if let Some(decl) = self.parse_declaration_export() {
+                    declarations.push(decl);
+                }
             } else if self.is_ident("define") {
                 if let Some(def) = self.parse_noun_def() {
                     self.active.add_user_noun(def.name.clone());
@@ -236,7 +309,7 @@ impl Parser {
                     tok.line,
                     tok.column,
                     format!(
-                        "Unexpected top-level token {:?}; expected 'use', 'define noun', or 'scope'.",
+                        "Unexpected top-level token {:?}; expected 'use', 'foundation', 'declaration', 'define noun', or 'scope'.",
                         tok.kind
                     ),
                 );
@@ -248,9 +321,232 @@ impl Parser {
         Program {
             use_lexicons,
             use_scopes,
+            foundations,
+            use_declarations,
+            declarations,
             noun_defs,
             scopes,
         }
+    }
+
+    fn parse_foundation_decl(&mut self) -> Option<FoundationDecl> {
+        let kw = self.advance(); // foundation
+        let start_tok = self.peek().clone();
+        let mut parts = Vec::new();
+        while !matches!(
+            self.peek().kind,
+            TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+        ) {
+            let t = self.advance();
+            match t.kind {
+                TokenKind::Ident(s) => parts.push(s),
+                TokenKind::FoundationGlyph(g) => parts.push(g),
+                TokenKind::Equiv => parts.push("≡".to_string()),
+                TokenKind::EqEq => parts.push("==".to_string()),
+                other => {
+                    self.error(
+                        "InvalidFoundationSpelling",
+                        RuleAnchor::Rf1DistinctionPrecedes,
+                        t.line,
+                        t.column,
+                        format!("Unsupported token {:?} in foundation declaration.", other),
+                    );
+                    self.skip_to_newline();
+                    return None;
+                }
+            }
+        }
+        if matches!(self.peek().kind, TokenKind::Newline) {
+            self.advance();
+        }
+        let joined = parts.join(" ");
+        let valid = matches!(
+            joined.as_str(),
+            "null_infinity"
+                | "Null ≡ ∞"
+                | "Null == infinity"
+                | "Null == ∞"
+                | "𝒩 ≡ ∞ ≡ χ"
+                | "𝒩 ≡ ∞"
+        );
+        if !valid {
+            self.error(
+                "InvalidFoundationSpelling",
+                RuleAnchor::Rf1DistinctionPrecedes,
+                start_tok.line,
+                start_tok.column,
+                format!(
+                    "Unrecognized foundation spelling '{}'; expected 'null_infinity', 'Null ≡ ∞', or '𝒩 ≡ ∞ ≡ χ'.",
+                    joined
+                ),
+            );
+            return None;
+        }
+        Some(FoundationDecl {
+            semantic_id: FOUNDATION_SEMANTIC_ID.to_string(),
+            aod_id: FOUNDATION_AOD_ID.to_string(),
+            raw_spelling: joined,
+            line: kw.line,
+            column: kw.column,
+        })
+    }
+
+    fn parse_declaration_export(&mut self) -> Option<DeclarationExport> {
+        let line = self.peek().line;
+        self.advance(); // declaration
+        let semantic_id = self.parse_dotted_ident("declaration semantic ID")?;
+        if !self.consume_ident("version") {
+            let tok = self.peek().clone();
+            self.error(
+                "MalformedDeclaration",
+                RuleAnchor::Ci1PremisesFixed,
+                tok.line,
+                tok.column,
+                "Expected 'version <int>' after declaration ID.".to_string(),
+            );
+            self.skip_to_newline();
+            return None;
+        }
+        let version = match self.peek().kind {
+            TokenKind::Int(n) if n >= 1 => {
+                self.advance();
+                n as u32
+            }
+            _ => {
+                let tok = self.peek().clone();
+                self.error(
+                    "MalformedDeclaration",
+                    RuleAnchor::Ci1PremisesFixed,
+                    tok.line,
+                    tok.column,
+                    "Expected positive integer version in declaration header.".to_string(),
+                );
+                1
+            }
+        };
+        self.expect_kind(&TokenKind::Colon, "':' after declaration header");
+        self.skip_to_newline();
+        if !self.expect_kind(&TokenKind::Indent, "indented declaration body") {
+            return None;
+        }
+
+        let mut owner: Option<DeclarationOwner> = None;
+        let mut source: Option<DeclarationSource> = None;
+        let mut premises: Vec<String> = Vec::new();
+        let mut scope_opt: Option<ScopeDecl> = None;
+
+        while !matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
+                break;
+            }
+            if self.consume_ident("owner") {
+                let _ = self.consume_ident("repository");
+                let repository = self.expect_str_lit("owner repository").unwrap_or_default();
+                let _ = self.consume_ident("commit");
+                let commit = self.expect_str_lit("owner commit").unwrap_or_default();
+                let _ = self.consume_ident("tree");
+                let tree = self.expect_str_lit("owner tree").unwrap_or_default();
+                owner = Some(DeclarationOwner {
+                    repository,
+                    commit,
+                    tree,
+                });
+                self.skip_to_newline();
+            } else if self.consume_ident("source") {
+                let _ = self.consume_ident("driver");
+                let driver = self.expect_str_lit("source driver").unwrap_or_default();
+                let _ = self.consume_ident("unit");
+                let unit = self.expect_str_lit("source unit").unwrap_or_default();
+                let _ = self.consume_ident("blob");
+                let blob = self.expect_str_lit("source blob").unwrap_or_default();
+                let _ = self.consume_ident("sha256");
+                let sha256 = self.expect_str_lit("source sha256").unwrap_or_default();
+                source = Some(DeclarationSource {
+                    driver,
+                    unit,
+                    blob,
+                    sha256,
+                });
+                self.skip_to_newline();
+            } else if self.consume_ident("premises") {
+                if self.expect_kind(&TokenKind::LBracket, "'[' starting premises list") {
+                    while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                        if let Some(lbl) = self.expect_str_lit("premise label") {
+                            premises.push(lbl);
+                        } else {
+                            break;
+                        }
+                        if matches!(self.peek().kind, TokenKind::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_kind(&TokenKind::RBracket, "']' closing premises list");
+                }
+                self.skip_to_newline();
+            } else if self.is_ident("scope") {
+                scope_opt = self.parse_scope();
+            } else {
+                let tok = self.peek().clone();
+                self.error(
+                    "UnexpectedDeclarationItem",
+                    RuleAnchor::Ci1PremisesFixed,
+                    tok.line,
+                    tok.column,
+                    format!(
+                        "Unexpected item {:?} inside declaration '{}'; expected 'owner', 'source', 'premises', or 'scope'.",
+                        tok.kind, semantic_id
+                    ),
+                );
+                self.skip_to_newline();
+            }
+        }
+        if matches!(self.peek().kind, TokenKind::Dedent) {
+            self.advance();
+        }
+
+        let Some(owner) = owner else {
+            self.error(
+                "MalformedDeclaration",
+                RuleAnchor::Ci1PremisesFixed,
+                line,
+                1,
+                format!("Declaration '{}' is missing 'owner' binding.", semantic_id),
+            );
+            return None;
+        };
+        let Some(source) = source else {
+            self.error(
+                "MalformedDeclaration",
+                RuleAnchor::Ci1PremisesFixed,
+                line,
+                1,
+                format!("Declaration '{}' is missing 'source' binding.", semantic_id),
+            );
+            return None;
+        };
+        let Some(scope) = scope_opt else {
+            self.error(
+                "MalformedDeclaration",
+                RuleAnchor::Ci1PremisesFixed,
+                line,
+                1,
+                format!("Declaration '{}' is missing 'scope' body.", semantic_id),
+            );
+            return None;
+        };
+
+        Some(DeclarationExport {
+            semantic_id,
+            version,
+            owner,
+            source,
+            premises,
+            scope,
+            line,
+        })
     }
 
     fn parse_noun_def(&mut self) -> Option<NounDef> {
@@ -704,10 +1000,42 @@ impl Parser {
         let iter = self.parse_expr(true)?;
         let max_bound = if self.consume_ident("at") {
             let _ = self.consume_ident("most");
-            match self.peek().kind {
+            let btok = self.peek().clone();
+            match &btok.kind {
                 TokenKind::Int(n) => {
+                    let v = *n;
                     self.advance();
-                    Some(n)
+                    Some(v)
+                }
+                TokenKind::FoundationGlyph(_) => {
+                    self.advance();
+                    self.error(
+                        "IllicitNullInfinityCoercion",
+                        RuleAnchor::Rf1DistinctionPrecedes,
+                        btok.line,
+                        btok.column,
+                        "Foundational Null/∞ cannot be used as a finite iteration bound or array extent.".to_string(),
+                    );
+                    None
+                }
+                TokenKind::Ident(s)
+                    if matches!(
+                        s.as_str(),
+                        "Null" | "null" | "null_infinity" | "inf" | "infinity" | "Infinity"
+                    ) =>
+                {
+                    self.advance();
+                    self.error(
+                        "IllicitNullInfinityCoercion",
+                        RuleAnchor::Rf1DistinctionPrecedes,
+                        btok.line,
+                        btok.column,
+                        format!(
+                            "Foundational '{}' cannot be used as a finite iteration bound or array extent.",
+                            s
+                        ),
+                    );
+                    None
                 }
                 _ => None,
             }
@@ -1057,10 +1385,42 @@ impl Parser {
                 self.advance();
                 Some(Expr::Dwell0D)
             }
+            TokenKind::Vertex0000 => {
+                self.advance();
+                Some(Expr::Vertex0000)
+            }
+            TokenKind::Anchor00_8 => {
+                self.advance();
+                Some(Expr::Anchor00_8)
+            }
+            TokenKind::ScopeB0 => {
+                self.advance();
+                Some(Expr::ScopeB0)
+            }
+            TokenKind::FoundationGlyph(_) => {
+                self.advance();
+                Some(Expr::FoundationNull)
+            }
             TokenKind::Ident(s) => {
                 self.advance();
                 if s == "null" {
                     return Some(Expr::Null);
+                }
+                if s == "Null" || s == "null_infinity" {
+                    return Some(Expr::FoundationNull);
+                }
+                if matches!(s.as_str(), "inf" | "infinity" | "Infinity" | "INF") {
+                    self.error(
+                        "IllicitNullInfinityCoercion",
+                        RuleAnchor::Rf1DistinctionPrecedes,
+                        tok.line,
+                        tok.column,
+                        format!(
+                            "Machine/numeric infinity '{}' is forbidden; bind 'foundation Null ≡ ∞' at the ontological boundary without numeric coercion.",
+                            s
+                        ),
+                    );
+                    return Some(Expr::FoundationNull);
                 }
                 if s == "true" {
                     return Some(Expr::Bool(true));

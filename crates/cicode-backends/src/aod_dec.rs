@@ -275,11 +275,110 @@ fn lower_action(cl: &ActionClause, pad: &str, out: &mut String) {
     }
 }
 
+pub fn scope_contains_foundation_null(sc: &ScopeDecl) -> bool {
+    for g in &sc.givens {
+        if g.domain_expr.as_ref().is_some_and(Expr::contains_foundation_null)
+            || g.default_expr.as_ref().is_some_and(Expr::contains_foundation_null)
+        {
+            return true;
+        }
+    }
+    for st in &sc.steps {
+        if stmts_contain_foundation_null(&st.body) {
+            return true;
+        }
+    }
+    for (e, _) in &sc.emits {
+        if e.contains_foundation_null() {
+            return true;
+        }
+    }
+    for (f, _) in &sc.falsifiers {
+        if f.contains_foundation_null() {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmts_contain_foundation_null(stmts: &[Stmt]) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Quarantine { body, .. } => {
+                if stmts_contain_foundation_null(body) {
+                    return true;
+                }
+            }
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (c, b, _) in branches {
+                    if c.contains_foundation_null() || stmts_contain_foundation_null(b) {
+                        return true;
+                    }
+                }
+                if let Some(ob) = otherwise {
+                    if stmts_contain_foundation_null(ob) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::ForEach {
+                iter,
+                body,
+                otherwise_hold,
+                ..
+            } => {
+                if iter.contains_foundation_null()
+                    || stmts_contain_foundation_null(body)
+                    || otherwise_hold
+                        .as_ref()
+                        .and_then(|(_, c)| c.as_ref())
+                        .is_some_and(Expr::contains_foundation_null)
+                {
+                    return true;
+                }
+            }
+            Stmt::WhileLoop { cond, body, .. } => {
+                if cond.contains_foundation_null() || stmts_contain_foundation_null(body) {
+                    return true;
+                }
+            }
+            Stmt::Hold { carrying, .. } => {
+                if carrying.as_ref().is_some_and(Expr::contains_foundation_null) {
+                    return true;
+                }
+            }
+            Stmt::ActionChain { clauses, .. } => {
+                for (_, cl) in clauses {
+                    if cl.direct_object.as_ref().is_some_and(Expr::contains_foundation_null)
+                        || cl.prepositions.iter().any(|(_, a)| a.contains_foundation_null())
+                        || cl
+                            .otherwise_hold
+                            .as_ref()
+                            .and_then(|(_, c)| c.as_ref())
+                            .is_some_and(Expr::contains_foundation_null)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn lower_expr(expr: &Expr) -> String {
     match expr {
         Expr::Null => "null".to_string(),
+        Expr::FoundationNull => "UNSUPPORTED_FOUNDATION_NULL".to_string(),
         Expr::Hinge0H => "0_H".to_string(),
         Expr::Dwell0D => "0_D".to_string(),
+        Expr::Vertex0000 => "0".to_string(),
+        Expr::Anchor00_8 => "b\"00_8\"".to_string(),
+        Expr::ScopeB0 => "b\"B_0\"".to_string(),
         Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         Expr::Int(n) => n.to_string(),
         Expr::Str(s) => format!("b\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),

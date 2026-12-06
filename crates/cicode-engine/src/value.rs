@@ -8,9 +8,13 @@ use cicode_core::json::JsonValue;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuntimeValue {
     Null,
+    FoundationNull,
     Removed,
     Hinge0H,
     Dwell0D,
+    Vertex0000,
+    Anchor00_8,
+    ScopeB0,
     Bool(bool),
     Int(i128),
     Ratio(Rational),
@@ -36,6 +40,12 @@ impl RuntimeValue {
                     Self::Hinge0H
                 } else if s == "0_D" {
                     Self::Dwell0D
+                } else if s == "0000" {
+                    Self::Vertex0000
+                } else if s == "00_8" || s == "00\u{2088}" {
+                    Self::Anchor00_8
+                } else if s == "B_0" || s == "B\u{2080}" {
+                    Self::ScopeB0
                 } else {
                     Self::Str(s.clone())
                 }
@@ -54,9 +64,16 @@ impl RuntimeValue {
     pub fn to_json(&self) -> JsonValue {
         match self {
             Self::Null => JsonValue::Null,
+            Self::FoundationNull => JsonValue::from_entries(vec![
+                ("aod_id", JsonValue::Str("aod.main.null_presentation".into())),
+                ("foundation", JsonValue::Str("afc.ax.null_infinity".into())),
+            ]),
             Self::Removed => JsonValue::from_entries(vec![("structural", JsonValue::Str("REMOVED".into()))]),
             Self::Hinge0H => JsonValue::from_entries(vec![("trit", JsonValue::Str("0_H".into()))]),
             Self::Dwell0D => JsonValue::from_entries(vec![("trit", JsonValue::Str("0_D".into()))]),
+            Self::Vertex0000 => JsonValue::from_entries(vec![("vertex", JsonValue::Str("0000".into()))]),
+            Self::Anchor00_8 => JsonValue::from_entries(vec![("anchor", JsonValue::Str("00_8".into()))]),
+            Self::ScopeB0 => JsonValue::from_entries(vec![("scope", JsonValue::Str("B_0".into()))]),
             Self::Bool(b) => JsonValue::Bool(*b),
             Self::Int(n) => JsonValue::Int(*n),
             Self::Ratio(r) => JsonValue::from_entries(vec![
@@ -114,9 +131,13 @@ impl fmt::Display for RuntimeValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Null => write!(f, "null"),
+            Self::FoundationNull => write!(f, "Null"),
             Self::Removed => write!(f, "<REMOVED>"),
             Self::Hinge0H => write!(f, "0_H"),
             Self::Dwell0D => write!(f, "0_D"),
+            Self::Vertex0000 => write!(f, "0000"),
+            Self::Anchor00_8 => write!(f, "00_8"),
+            Self::ScopeB0 => write!(f, "B_0"),
             Self::Bool(b) => write!(f, "{}", b),
             Self::Int(n) => write!(f, "{}", n),
             Self::Ratio(r) => write!(f, "{}", r),

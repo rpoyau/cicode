@@ -1,0 +1,2307 @@
+//! Native pure-`num` D.E.C. execution backends:
+//! - `Target::DecPure` (`emit_dec_pure`): executable pure-`num` lowering for arithmetic,
+//!   `when ... otherwise` guards, bounded `for each` loops, `falsify when:` assertions,
+//!   runtime `cli_args()` parameters, and `local::` D.E.C. adapters.
+//! - `run_dec_aot`: static ELF compilation & execution via `AOD_DEC_BIN` (`dec build`).
+//! - `JitSession` (`open`, `admit`, `admit_with_options`, `invoke`, `close`): callable Rust
+//!   library API and CLI engine delegating native machine-code generation & execution to
+//!   `dec jit --evidence`, with content-addressed frontend/backend caching and joined
+//!   `aod.dec.jit.events.v1` + `CICODE_JIT` JSONL witness emission.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+use cicode_core::dag::CiDag;
+use cicode_core::json::{parse_json, JsonValue};
+use cicode_core::lexicon::LexiconRegistry;
+use cicode_core::sha256::sha256_hex;
+use cicode_front::ast::{
+    ActionClause, BinaryOp, Expr, ScopeDecl, Stmt, UnaryOp, scope_semantic_sha256,
+};
+use cicode_front::checker::{CheckResult, check_source_with_base};
+use cicode_front::compact_manual::{CompactCatalog, expand_compact_bytes, is_compact_source};
+
+use crate::dec_markov::MarkovLoweringParams;
+use crate::markov_analysis::atomic_publish_files;
+use crate::{CompileContext, Target, compile_scope_with_context};
+
+pub const JIT_ABI_V1: &str = "dec-num-jit-linux-x86_64-v1";
+pub const JIT_EVENTS_SCHEMA: &str = "aod.dec.jit.events.v1";
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// ============================================================================
+// Pure-`num` Executable D.E.C. Lowering (`Target::DecPure`)
+// ============================================================================
+
+pub fn scope_has_foundation_null(scope: &ScopeDecl) -> bool {
+    for g in &scope.givens {
+        if g.noun_type == "foundation" {
+            return true;
+        }
+        if g.default_expr
+            .as_ref()
+            .is_some_and(Expr::contains_foundation_null)
+            || g.domain_expr
+                .as_ref()
+                .is_some_and(Expr::contains_foundation_null)
+        {
+            return true;
+        }
+    }
+    for st in &scope.steps {
+        if stmts_have_foundation_null(&st.body) {
+            return true;
+        }
+    }
+    for (e, _) in &scope.emits {
+        if e.contains_foundation_null() {
+            return true;
+        }
+    }
+    for (e, _) in &scope.falsifiers {
+        if e.contains_foundation_null() {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmts_have_foundation_null(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Quarantine { body, .. } => {
+                if stmts_have_foundation_null(body) {
+                    return true;
+                }
+            }
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (cond, body, _) in branches {
+                    if cond.contains_foundation_null() || stmts_have_foundation_null(body) {
+                        return true;
+                    }
+                }
+                if let Some(ob) = otherwise {
+                    if stmts_have_foundation_null(ob) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                if iter.contains_foundation_null() || stmts_have_foundation_null(body) {
+                    return true;
+                }
+            }
+            Stmt::WhileLoop { cond, body, .. } => {
+                if cond.contains_foundation_null() || stmts_have_foundation_null(body) {
+                    return true;
+                }
+            }
+            Stmt::Hold { carrying, .. } => {
+                if carrying
+                    .as_ref()
+                    .is_some_and(Expr::contains_foundation_null)
+                {
+                    return true;
+                }
+            }
+            Stmt::ActionChain { clauses, .. } => {
+                for (_, cl) in clauses {
+                    if cl
+                        .direct_object
+                        .as_ref()
+                        .is_some_and(Expr::contains_foundation_null)
+                        || cl
+                            .prepositions
+                            .iter()
+                            .any(|(_, e)| e.contains_foundation_null())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Lowers a converged pure-`num` `ScopeDecl` into a directly executable D.E.C. unit (`dec main() -> ():`).
+pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
+    if scope_has_foundation_null(scope) {
+        return Err(
+            "IllicitNullInfinityCoercion: foundational Null / ∞ cannot be lowered to executable pure-num D.E.C."
+                .to_string(),
+        );
+    }
+
+    let mut adapter_imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut main_lines: Vec<String> = Vec::new();
+    let mut helper_fns: Vec<String> = Vec::new();
+    let mut helper_counter: usize = 0;
+    let mut bound_vars: BTreeSet<String> = BTreeSet::new();
+    let mut cli_arg_slot: usize = 1;
+
+    // 1. Lower `given` premises (supporting `adapter_entry = "local::<mod>::<fn>"` and CLI `-- <args>` overrides).
+    for g in &scope.givens {
+        if g.name == "adapter_entry" {
+            if let Some(Expr::Str(spec)) = &g.default_expr {
+                let parts: Vec<&str> = spec.split("::").collect();
+                if parts.len() == 3 && parts[0] == "local" {
+                    let entry = adapter_imports.entry(parts[1].to_string()).or_default();
+                    let sym = parts[2].to_string();
+                    if !entry.contains(&sym) {
+                        entry.push(sym);
+                    }
+                    continue;
+                } else {
+                    return Err(format!(
+                        "invalid adapter_entry '{}'; expected 'local::<module>::<fn>'",
+                        spec
+                    ));
+                }
+            }
+        }
+        match &g.default_expr {
+            Some(Expr::Str(s)) => {
+                main_lines.push(format!(
+                    "    let {} = \"{}\"",
+                    g.name,
+                    escape_dec_str(s)
+                ));
+                bound_vars.insert(g.name.clone());
+            }
+            Some(Expr::List(items)) => {
+                let elems: Result<Vec<String>, String> =
+                    items.iter().map(lower_pure_expr).collect();
+                let elems = elems?;
+                if elems.is_empty() {
+                    main_lines.push(format!("    let {}: [num] = []", g.name));
+                } else {
+                    main_lines.push(format!("    let {} = [{}]", g.name, elems.join(", ")));
+                }
+                bound_vars.insert(g.name.clone());
+            }
+            Some(def_expr) => {
+                let def_dec = lower_pure_expr(def_expr)?;
+                if matches!(
+                    g.noun_type.as_str(),
+                    "integer" | "rational" | "count" | "ratio" | "value" | "threshold" | "score"
+                ) {
+                    main_lines.push(format!(
+                        "    let {} = select(len(_cli) > {}, parse_printed_rational(_cli[{}], 1), {})",
+                        g.name, cli_arg_slot, cli_arg_slot, def_dec
+                    ));
+                    cli_arg_slot += 1;
+                } else {
+                    main_lines.push(format!("    let {} = {}", g.name, def_dec));
+                }
+                bound_vars.insert(g.name.clone());
+            }
+            None => {
+                main_lines.push(format!("    assert len(_cli) > {}", cli_arg_slot));
+                main_lines.push(format!(
+                    "    let {} = parse_printed_rational(_cli[{}], 1)",
+                    g.name, cli_arg_slot
+                ));
+                cli_arg_slot += 1;
+                bound_vars.insert(g.name.clone());
+            }
+        }
+    }
+
+    // 2. Lower steps in topological order.
+    for st in &scope.steps {
+        lower_pure_step_stmts(
+            &st.body,
+            &mut main_lines,
+            &mut helper_fns,
+            &mut helper_counter,
+            &mut bound_vars,
+        )?;
+    }
+
+    // 3. Lower `falsify when:` guards.
+    for (fexpr, line) in &scope.falsifiers {
+        let lowered = lower_pure_expr(fexpr)
+            .map_err(|e| format!("line {}: {}", line, e))?;
+        main_lines.push(format!("    assert not ({})", lowered));
+    }
+
+    // 4. Lower `emit` outputs via `write_stdout`.
+    for (idx, (e, line)) in scope.emits.iter().enumerate() {
+        let lowered = lower_pure_expr(e)
+            .map_err(|err| format!("line {}: {}", line, err))?;
+        main_lines.push(format!(
+            "    let _emit_{} = write_stdout(concat(num_to_text({}), \"\\n\"))",
+            idx + 1,
+            lowered
+        ));
+    }
+
+    let mut header = String::new();
+    header.push_str(&format!(
+        "# AUTO-GENERATED BY `cicode compile --target dec-pure`\n# Source scope: {}\n# Graph SHA-256: {}\n# AST SHA-256: {}\n",
+        scope.name,
+        dag.graph_sha256,
+        scope_semantic_sha256(scope)
+    ));
+    header.push_str("use aod::sys:\n    cli_args, num_to_text, write_stdout\n");
+    header.push_str("use dec::stdlib::text:\n    parse_printed_rational\n");
+    for (m, syms) in &adapter_imports {
+        header.push_str(&format!("use local::{}:\n    {}\n", m, syms.join(", ")));
+    }
+    header.push('\n');
+
+    for hf in &helper_fns {
+        header.push_str(hf);
+        header.push('\n');
+    }
+
+    header.push_str("dec main() -> ():\n");
+    header.push_str("    let _cli = cli_args()\n");
+    for l in &main_lines {
+        header.push_str(l);
+        header.push('\n');
+    }
+    if main_lines.is_empty() {
+        header.push_str("    let _noop = 0\n");
+    }
+
+    Ok(header)
+}
+
+fn lower_pure_step_stmts(
+    stmts: &[Stmt],
+    main_lines: &mut Vec<String>,
+    helper_fns: &mut Vec<String>,
+    helper_counter: &mut usize,
+    bound_vars: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::ActionChain { clauses, .. } => {
+                for (join, cl) in clauses {
+                    let _ = join;
+                    lower_pure_clause(cl, main_lines, bound_vars)?;
+                }
+            }
+            Stmt::When {
+                branches,
+                otherwise,
+                line,
+            } => {
+                // Collect yielded bindings from branches to form pure `select(...)` assignments!
+                let target_var = find_stmt_yield_var(stmt);
+                if let Some(vname) = target_var {
+                    let else_expr = match otherwise {
+                        Some(ob) => extract_branch_value_expr(ob, &vname)?,
+                        None => "0".to_string(),
+                    };
+                    let mut acc = else_expr;
+                    for (cond, body, _) in branches.iter().rev() {
+                        let cond_s = lower_pure_expr(cond)?;
+                        let br_val = extract_branch_value_expr(body, &vname)?;
+                        acc = format!("select({}, {}, {})", cond_s, br_val, acc);
+                    }
+                    main_lines.push(format!("    let {} = {}", vname, acc));
+                    bound_vars.insert(vname);
+                } else {
+                    // Guard assertion / hold branch
+                    for (cond, body, _) in branches {
+                        let cond_s = lower_pure_expr(cond)?;
+                        if body.iter().any(|b| matches!(b, Stmt::Hold { .. })) {
+                            main_lines.push(format!("    assert not ({})", cond_s));
+                        } else {
+                            let _ = line;
+                            lower_pure_step_stmts(
+                                body,
+                                main_lines,
+                                helper_fns,
+                                helper_counter,
+                                bound_vars,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Stmt::ForEach {
+                var,
+                bounded,
+                iter,
+                max_bound,
+                body,
+                line,
+                ..
+            } => {
+                if !*bounded {
+                    return Err(format!(
+                        "line {}: unbounded loop forbidden in dec-pure lowering",
+                        line
+                    ));
+                }
+                let iter_dec = lower_pure_expr(iter)?;
+                let target_var = find_stmts_yield_var(body)
+                    .unwrap_or_else(|| format!("_loop_acc_{}", *helper_counter + 1));
+                let body_expr = extract_loop_step_expr(body, var, &target_var)?;
+                *helper_counter += 1;
+                let fn_name = format!("fold_foreach_{}", *helper_counter);
+
+                // Pass currently bound scalar numeric premises/variables needed by `body_expr`.
+                let mut needed_idents = BTreeSet::new();
+                collect_body_idents(body, &mut needed_idents);
+                needed_idents.remove(var);
+                needed_idents.remove(&target_var);
+                let extra_vars: Vec<String> = needed_idents
+                    .into_iter()
+                    .filter(|id| bound_vars.contains(id))
+                    .collect();
+
+                let mut sig_params = vec![
+                    "xs: [num]".to_string(),
+                    "idx: num".to_string(),
+                    "n: num".to_string(),
+                    format!("{}: num", target_var),
+                ];
+                let mut rec_args = vec![
+                    "xs".to_string(),
+                    "idx + 1".to_string(),
+                    "n".to_string(),
+                    body_expr,
+                ];
+                let mut call_args = vec![
+                    "_iter_xs".to_string(),
+                    "0".to_string(),
+                    "len(_iter_xs)".to_string(),
+                    if bound_vars.contains(&target_var) {
+                        target_var.clone()
+                    } else {
+                        "0".to_string()
+                    },
+                ];
+                for ev in &extra_vars {
+                    sig_params.push(format!("{}: num", ev));
+                    rec_args.push(ev.clone());
+                    call_args.push(ev.clone());
+                }
+
+                let helper = format!(
+                    "dec {fn_name}({sig}) -> num:\n    select(\n        idx >= n,\n        {acc},\n        {fn_name}_step({fwd}),\n    )\n\ndec {fn_name}_step({sig}) -> num:\n    let {loop_var} = xs[idx]\n    {fn_name}({rec})\n",
+                    fn_name = fn_name,
+                    sig = sig_params.join(", "),
+                    acc = target_var,
+                    fwd = std::iter::once("xs".to_string())
+                        .chain(std::iter::once("idx".to_string()))
+                        .chain(std::iter::once("n".to_string()))
+                        .chain(std::iter::once(target_var.clone()))
+                        .chain(extra_vars.iter().cloned())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    loop_var = var,
+                    rec = rec_args.join(", "),
+                );
+                helper_fns.push(helper);
+
+                main_lines.push(format!("    let _iter_xs = {}", iter_dec));
+                if let Some(mb) = max_bound {
+                    main_lines.push(format!("    assert len(_iter_xs) <= {}", mb));
+                }
+                main_lines.push(format!(
+                    "    let {} = {}({})",
+                    target_var,
+                    fn_name,
+                    call_args.join(", ")
+                ));
+                bound_vars.insert(target_var);
+            }
+            Stmt::Hold { code, .. } => {
+                main_lines.push(format!("    # hold {}", code));
+                main_lines.push("    assert 0 == 1".to_string());
+            }
+            Stmt::Quarantine { body, .. } => {
+                lower_pure_step_stmts(
+                    body,
+                    main_lines,
+                    helper_fns,
+                    helper_counter,
+                    bound_vars,
+                )?;
+            }
+            Stmt::WhileLoop { line, .. } => {
+                return Err(format!(
+                    "line {}: unbounded while loop forbidden in dec-pure",
+                    line
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lower_pure_clause(
+    cl: &ActionClause,
+    main_lines: &mut Vec<String>,
+    bound_vars: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if cl.verb == "verify" || cl.verb == "check" {
+        if let Some(obj) = &cl.direct_object {
+            let cond = lower_pure_expr(obj)?;
+            main_lines.push(format!("    assert {}", cond));
+        }
+        for b in &cl.yields {
+            main_lines.push(format!("    let {} = 1", b.name));
+            bound_vars.insert(b.name.clone());
+        }
+        return Ok(());
+    }
+
+    let val_expr = if let Some((_, e)) = cl
+        .prepositions
+        .iter()
+        .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using" | "on" | "over"))
+    {
+        lower_pure_expr(e)?
+    } else if let Some(obj) = &cl.direct_object {
+        lower_pure_expr(obj)?
+    } else {
+        "0".to_string()
+    };
+
+    if cl.yields.is_empty() {
+        main_lines.push(format!("    let _step_tmp = {}", val_expr));
+    } else {
+        for b in &cl.yields {
+            main_lines.push(format!("    let {} = {}", b.name, val_expr));
+            bound_vars.insert(b.name.clone());
+        }
+    }
+    Ok(())
+}
+
+fn find_stmt_yield_var(stmt: &Stmt) -> Option<String> {
+    match stmt {
+        Stmt::When {
+            branches,
+            otherwise,
+            ..
+        } => {
+            for (_, body, _) in branches {
+                if let Some(v) = find_stmts_yield_var(body) {
+                    return Some(v);
+                }
+            }
+            if let Some(ob) = otherwise {
+                return find_stmts_yield_var(ob);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_stmts_yield_var(stmts: &[Stmt]) -> Option<String> {
+    for s in stmts {
+        if let Stmt::ActionChain { clauses, .. } = s {
+            for (_, cl) in clauses {
+                if let Some(b) = cl.yields.first() {
+                    return Some(b.name.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_branch_value_expr(stmts: &[Stmt], target_var: &str) -> Result<String, String> {
+    for s in stmts {
+        match s {
+            Stmt::ActionChain { clauses, .. } => {
+                for (_, cl) in clauses {
+                    if cl.yields.iter().any(|b| b.name == target_var) || !cl.yields.is_empty() {
+                        if let Some((_, e)) = cl
+                            .prepositions
+                            .iter()
+                            .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using" | "on"))
+                        {
+                            return lower_pure_expr(e);
+                        }
+                        if let Some(obj) = &cl.direct_object {
+                            return lower_pure_expr(obj);
+                        }
+                    }
+                }
+            }
+            Stmt::Hold { .. } => return Ok("0".to_string()),
+            _ => {}
+        }
+    }
+    Ok("0".to_string())
+}
+
+fn extract_loop_step_expr(
+    stmts: &[Stmt],
+    loop_var: &str,
+    acc_var: &str,
+) -> Result<String, String> {
+    for s in stmts {
+        if let Stmt::ActionChain { clauses, .. } = s {
+            for (_, cl) in clauses {
+                if let Some((_, e)) = cl
+                    .prepositions
+                    .iter()
+                    .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using"))
+                {
+                    let rendered = lower_pure_expr(e)?;
+                    if rendered.contains(acc_var) {
+                        return Ok(rendered);
+                    }
+                    return Ok(format!("({} + ({}))", acc_var, rendered));
+                }
+                if let Some(obj) = &cl.direct_object {
+                    let rendered = lower_pure_expr(obj)?;
+                    if rendered == acc_var {
+                        return Ok(format!("({} + {})", acc_var, loop_var));
+                    }
+                    if rendered.contains(acc_var) {
+                        return Ok(rendered);
+                    }
+                    return Ok(format!("({} + ({}))", acc_var, rendered));
+                }
+            }
+        }
+    }
+    Ok(format!("({} + {})", acc_var, loop_var))
+}
+
+fn collect_body_idents(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::ActionChain { clauses, .. } => {
+                for (_, cl) in clauses {
+                    if let Some(d) = &cl.direct_object {
+                        d.collect_root_idents(out);
+                    }
+                    for (_, e) in &cl.prepositions {
+                        e.collect_root_idents(out);
+                    }
+                }
+            }
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (c, b, _) in branches {
+                    c.collect_root_idents(out);
+                    collect_body_idents(b, out);
+                }
+                if let Some(ob) = otherwise {
+                    collect_body_idents(ob, out);
+                }
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                iter.collect_root_idents(out);
+                collect_body_idents(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lower_pure_expr(expr: &Expr) -> Result<String, String> {
+    match expr {
+        Expr::FoundationNull => Err(
+            "IllicitNullInfinityCoercion: Null / ∞ cannot be coerced to num".to_string(),
+        ),
+        Expr::Null => Err("null sentinel cannot be coerced to bare num".to_string()),
+        Expr::Hinge0H => Ok("0_H".to_string()),
+        Expr::Dwell0D => Ok("0_D".to_string()),
+        Expr::Vertex0000 => Ok("0".to_string()),
+        Expr::Anchor00_8 | Expr::ScopeB0 => {
+            Err("OntologicalCategoryMismatch: anchor/scope token is not numeric".to_string())
+        }
+        Expr::Bool(b) => Ok(if *b { "1" } else { "0" }.to_string()),
+        Expr::Int(n) => Ok(n.to_string()),
+        Expr::Str(s) => Ok(format!("\"{}\"", escape_dec_str(s))),
+        Expr::Ident(id) => {
+            if matches!(
+                id.as_str(),
+                "Null" | "null_infinity" | "infinity" | "inf" | "INF" | "Infinity"
+            ) {
+                return Err(
+                    "IllicitNullInfinityCoercion: Null / ∞ cannot be coerced to num".to_string(),
+                );
+            }
+            Ok(id.clone())
+        }
+        Expr::Field { base, field } => Ok(format!("{}.{}", lower_pure_expr(base)?, field)),
+        Expr::Call { callee, args } => {
+            if matches!(callee.as_str(), "inf" | "infinity" | "float_inf") {
+                return Err(
+                    "IllicitNullInfinityCoercion: float/infinite constructor forbidden".to_string(),
+                );
+            }
+            let lowered_args: Result<Vec<String>, String> =
+                args.iter().map(lower_pure_expr).collect();
+            Ok(format!("{}({})", callee, lowered_args?.join(", ")))
+        }
+        Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
+            let lowered: Result<Vec<String>, String> =
+                items.iter().map(lower_pure_expr).collect();
+            Ok(format!("[{}]", lowered?.join(", ")))
+        }
+        Expr::Window { start, end } => Ok(format!(
+            "[{}, {}]",
+            lower_pure_expr(start)?,
+            lower_pure_expr(end)?
+        )),
+        Expr::Unary { op, operand } => {
+            let inner = lower_pure_expr(operand)?;
+            match op {
+                UnaryOp::Neg => Ok(format!("(-({}))", inner)),
+                UnaryOp::Not => Ok(format!("(not ({}))", inner)),
+            }
+        }
+        Expr::Binary { op, left, right } => {
+            let l = lower_pure_expr(left)?;
+            let r = lower_pure_expr(right)?;
+            if *op == BinaryOp::In {
+                return Err("'in' membership expression not supported in bare dec-pure".to_string());
+            }
+            Ok(format!("({} {} {})", l, op.as_str(), r))
+        }
+    }
+}
+
+fn escape_dec_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+// ============================================================================
+// Shared Source Resolution, Adapter Staging, & Transitive `.dec` Closure
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct PreparedUnit {
+    ci_path: PathBuf,
+    raw_source_sha256: String,
+    expanded_ci_sha256: String,
+    graph_sha256: String,
+    ast_sha256: String,
+    scope_name: String,
+    target: Target,
+    dec_source: String,
+    dec_sha256: String,
+    lexicon_pins: BTreeMap<String, String>,
+    imported_decl_digests: BTreeMap<String, String>,
+    local_dec_files: BTreeMap<String, (PathBuf, Vec<u8>, String)>, // fname -> (orig, bytes, sha)
+    transitive_dec_digests: BTreeMap<String, String>,              // logical_path -> sha
+}
+
+pub fn resolve_executable_target(
+    res: &CheckResult,
+    catalog: &CompactCatalog,
+    explicit_target: Option<Target>,
+) -> Result<Target, String> {
+    if let Some(t) = explicit_target {
+        return Ok(t);
+    }
+    let scope = res
+        .program
+        .scopes
+        .first()
+        .ok_or("no executable scope in CICode unit")?;
+    let dag = res.dags.first().ok_or("no converged CiDag in CICode unit")?;
+    if !res.imported_declarations.is_empty() {
+        Ok(Target::DecCadence)
+    } else if dag.lexicon_pins.contains_key("markov") {
+        Ok(Target::DecMarkov)
+    } else if dag.lexicon_pins.contains_key("bip_timeline") {
+        Ok(Target::DecTimeline)
+    } else if catalog
+        .domains
+        .values()
+        .any(|d| d.scope_name == scope.name)
+    {
+        Ok(Target::DecNativeManual)
+    } else {
+        Ok(Target::DecPure)
+    }
+}
+
+fn apply_operand_overrides(scope: &mut ScopeDecl, operands: &BTreeMap<String, String>) -> Result<(), String> {
+    for (k, raw_val) in operands {
+        let g = scope
+            .givens
+            .iter_mut()
+            .find(|g| g.name == *k)
+            .ok_or_else(|| format!("unknown operand '{}' for scope '{}'", k, scope.name))?;
+        let trimmed = raw_val.trim();
+        let expr = if let Ok(n) = trimmed.parse::<i128>() {
+            Expr::Int(n)
+        } else if let Some((ns, ds)) = trimmed.split_once('/') {
+            let num: i128 = ns
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid rational numerator in operand '{}={}'", k, raw_val))?;
+            let den: i128 = ds
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid rational denominator in operand '{}={}'", k, raw_val))?;
+            if den == 0 {
+                return Err(format!("zero denominator in operand '{}={}'", k, raw_val));
+            }
+            Expr::Binary {
+                op: BinaryOp::Div,
+                left: Box::new(Expr::Int(num)),
+                right: Box::new(Expr::Int(den)),
+            }
+        } else if trimmed == "true" {
+            Expr::Bool(true)
+        } else if trimmed == "false" {
+            Expr::Bool(false)
+        } else {
+            Expr::Str(trimmed.trim_matches('"').to_string())
+        };
+        g.default_expr = Some(expr);
+    }
+    Ok(())
+}
+
+fn prepare_unit(
+    ci_path: &Path,
+    lex_dir: Option<&Path>,
+    catalog: &CompactCatalog,
+    explicit_target: Option<Target>,
+    stage_dir: Option<&Path>,
+    aod_root: Option<&Path>,
+    setup_path: Option<&Path>,
+    operands: &BTreeMap<String, String>,
+) -> Result<PreparedUnit, String> {
+    let raw_bytes = fs::read(ci_path)
+        .map_err(|e| format!("failed to read {}: {}", ci_path.display(), e))?;
+    let raw_source_sha256 = sha256_hex(&raw_bytes);
+    let raw_str = std::str::from_utf8(&raw_bytes)
+        .map_err(|_| format!("{}:1:1: invalid UTF-8 input", ci_path.display()))?;
+
+    let effective_source = if is_compact_source(raw_str) {
+        let exp = expand_compact_bytes(&raw_bytes, catalog)
+            .map_err(|e| format!("{}:{}", ci_path.display(), e))?;
+        exp.expanded_source
+    } else {
+        raw_str.to_string()
+    };
+    let expanded_ci_sha256 = sha256_hex(effective_source.as_bytes());
+
+    let mut reg = LexiconRegistry::with_builtins()?;
+    if let Some(ld) = lex_dir {
+        reg.load_dir(ld)?;
+    }
+    let base_dir = ci_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut checked = check_source_with_base(
+        &ci_path.to_string_lossy(),
+        &effective_source,
+        base_dir,
+        &reg,
+        true,
+    );
+    if !checked.rubric.is_converged() {
+        let first = checked
+            .diagnostics
+            .first()
+            .map(|d| format!("{}:{}: [{}] {}", d.file, d.line, d.code, d.message))
+            .unwrap_or_else(|| "CICode unit failed strict convergence".to_string());
+        return Err(first);
+    }
+    if checked.program.scopes.len() != 1 {
+        return Err(format!(
+            "executable D.E.C. backend requires exactly 1 scope, found {}",
+            checked.program.scopes.len()
+        ));
+    }
+
+    if !operands.is_empty() {
+        apply_operand_overrides(&mut checked.program.scopes[0], operands)?;
+        let formatted = cicode_front::fmt::format_program(&checked.program);
+        checked = check_source_with_base(
+            &ci_path.to_string_lossy(),
+            &formatted,
+            base_dir,
+            &reg,
+            true,
+        );
+        if !checked.rubric.is_converged() {
+            return Err("operand specialization produced unconverged scope".to_string());
+        }
+    }
+
+    let scope = &checked.program.scopes[0];
+    let dag = &checked.dags[0];
+    let target = resolve_executable_target(&checked, catalog, explicit_target)?;
+
+    if target == Target::DecNativeManual
+        && (!checked.program.use_scopes.is_empty()
+            || !checked.program.noun_defs.is_empty()
+            || !matches!(checked.program.use_lexicons.as_slice(), [(name, _)] if name == "core"))
+    {
+        return Err("dec-native-manual requires one bound manual scope and one core lexicon".into());
+    }
+
+    let markov_params = if let Some(sp) = setup_path {
+        let st = fs::read_to_string(sp)
+            .map_err(|e| format!("failed to read setup {}: {}", sp.display(), e))?;
+        MarkovLoweringParams::from_setup_json(&st, None)?
+    } else {
+        MarkovLoweringParams::default()
+    };
+
+    let ctx = CompileContext {
+        catalog: Some(catalog),
+        markov_params: Some(&markov_params),
+        imported_declarations: &checked.imported_declarations,
+    };
+    let dec_source = compile_scope_with_context(dag, Some(scope), target, &ctx)?;
+    let dec_sha256 = sha256_hex(dec_source.as_bytes());
+    let ast_sha256 = scope_semantic_sha256(scope);
+
+    let mut imported_decl_digests = BTreeMap::new();
+    for (id, val) in &checked.imported_declarations {
+        if let Some(sha) = val.get("declaration_sha256").and_then(JsonValue::as_str) {
+            imported_decl_digests.insert(id.clone(), sha.to_string());
+        }
+    }
+
+    // Collect local `.dec` adapter files and transitive `use ...:` `.dec` imports.
+    let mut local_dec_files: BTreeMap<String, (PathBuf, Vec<u8>, String)> = BTreeMap::new();
+    let mut transitive_dec_digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(sd) = stage_dir {
+        search_dirs.push(sd.to_path_buf());
+    }
+    if let Some(parent) = ci_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !search_dirs.iter().any(|d| d == parent) {
+            search_dirs.push(parent.to_path_buf());
+        }
+    }
+
+    collect_dec_imports_recursive(
+        &dec_source,
+        &search_dirs,
+        aod_root,
+        &mut local_dec_files,
+        &mut transitive_dec_digests,
+    )?;
+
+    Ok(PreparedUnit {
+        ci_path: ci_path.to_path_buf(),
+        raw_source_sha256,
+        expanded_ci_sha256,
+        graph_sha256: dag.graph_sha256.clone(),
+        ast_sha256,
+        scope_name: scope.name.clone(),
+        target,
+        dec_source,
+        dec_sha256,
+        lexicon_pins: dag.lexicon_pins.clone(),
+        imported_decl_digests,
+        local_dec_files,
+        transitive_dec_digests,
+    })
+}
+
+fn collect_dec_imports_recursive(
+    dec_text: &str,
+    local_dirs: &[PathBuf],
+    aod_root: Option<&Path>,
+    local_files: &mut BTreeMap<String, (PathBuf, Vec<u8>, String)>,
+    transitive_digests: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    for line in dec_text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("use ") else {
+            continue;
+        };
+        let mod_path = rest.trim_end_matches(':').trim();
+        if mod_path.starts_with("aod::") {
+            // Builtin compiler intrinsic namespace (`aod::sys`, `aod::core`).
+            continue;
+        }
+        if let Some(local_mod) = mod_path.strip_prefix("local::") {
+            let fname = format!("{}.dec", local_mod.replace("::", "/"));
+            let logical_key = format!("local/{}", fname);
+            if transitive_digests.contains_key(&logical_key) {
+                continue;
+            }
+            let found = local_dirs
+                .iter()
+                .map(|d| d.join(&fname))
+                .find(|p| p.is_file())
+                .ok_or_else(|| {
+                    format!(
+                        "unresolved local D.E.C. adapter '{}' (searched {:?})",
+                        fname, local_dirs
+                    )
+                })?;
+            let bytes = fs::read(&found)
+                .map_err(|e| format!("failed to read adapter {}: {}", found.display(), e))?;
+            let sha = sha256_hex(&bytes);
+            transitive_digests.insert(logical_key, sha.clone());
+            local_files.insert(fname, (found, bytes.clone(), sha));
+            if let Ok(sub_txt) = std::str::from_utf8(&bytes) {
+                collect_dec_imports_recursive(
+                    sub_txt,
+                    local_dirs,
+                    aod_root,
+                    local_files,
+                    transitive_digests,
+                )?;
+            }
+        } else if let Some(root) = aod_root {
+            let rel = format!("{}.dec", mod_path.replace("::", "/"));
+            if transitive_digests.contains_key(&rel) {
+                continue;
+            }
+            let cand = root.join(&rel);
+            if cand.is_file() {
+                let bytes = fs::read(&cand)
+                    .map_err(|e| format!("failed to read {}: {}", cand.display(), e))?;
+                let sha = sha256_hex(&bytes);
+                transitive_digests.insert(rel, sha);
+                if let Ok(sub_txt) = std::str::from_utf8(&bytes) {
+                    collect_dec_imports_recursive(
+                        sub_txt,
+                        local_dirs,
+                        aod_root,
+                        local_files,
+                        transitive_digests,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_dec_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    std::env::var("AOD_DEC_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn resolve_aod_root(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    std::env::var("AOD_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+// ============================================================================
+// Static AOT Native Execution (`cicode run --backend dec-aot`)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct DecAotRequest {
+    pub ci_path: PathBuf,
+    pub target: Option<Target>,
+    pub dec_bin: Option<PathBuf>,
+    pub aod_root: Option<PathBuf>,
+    pub stage_dir: Option<PathBuf>,
+    pub lex_dir: Option<PathBuf>,
+    pub catalog: CompactCatalog,
+    pub setup_path: Option<PathBuf>,
+    pub args: Vec<String>,
+    pub receipt_out: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecAotRunResult {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+    pub receipt: JsonValue,
+}
+
+pub fn run_dec_aot(req: &DecAotRequest) -> Result<DecAotRunResult, String> {
+    let dec_bin = resolve_dec_bin(req.dec_bin.as_deref())
+        .ok_or("dec-aot backend requires --dec-bin <PATH> or AOD_DEC_BIN")?;
+    if !dec_bin.is_file() {
+        return Err(format!(
+            "configured D.E.C. compiler binary does not exist: {}",
+            dec_bin.display()
+        ));
+    }
+    let compiler_bytes = fs::read(&dec_bin)
+        .map_err(|e| format!("failed to read D.E.C. binary {}: {}", dec_bin.display(), e))?;
+    let compiler_sha256 = sha256_hex(&compiler_bytes);
+
+    let aod_root = resolve_aod_root(req.aod_root.as_deref());
+    let prepared = prepare_unit(
+        &req.ci_path,
+        req.lex_dir.as_deref(),
+        &req.catalog,
+        req.target,
+        req.stage_dir.as_deref(),
+        aod_root.as_deref(),
+        req.setup_path.as_deref(),
+        &BTreeMap::new(),
+    )?;
+
+    let seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let work_dir = std::env::temp_dir().join(format!(
+        "cicode-dec-aot-{}-{}",
+        std::process::id(),
+        seq
+    ));
+    fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("failed to create AOT staging dir: {}", e))?;
+
+    let run_res: Result<DecAotRunResult, String> = (|| {
+        for (rel_name, (_, bytes, _)) in &prepared.local_dec_files {
+            let dst = work_dir.join(rel_name);
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            fs::write(&dst, bytes).map_err(|e| e.to_string())?;
+        }
+        let main_dec_path = work_dir.join("main.dec");
+        fs::write(&main_dec_path, prepared.dec_source.as_bytes())
+            .map_err(|e| format!("failed to write staged main.dec: {}", e))?;
+
+        let bin_out = work_dir.join("aot_program");
+        let mut build_cmd = Command::new(&dec_bin);
+        build_cmd.arg("build");
+        if let Some(root) = &aod_root {
+            build_cmd.arg("-I").arg(root);
+        }
+        build_cmd.arg(&main_dec_path).arg("-o").arg(&bin_out);
+        let build_out = build_cmd
+            .output()
+            .map_err(|e| format!("failed to invoke `{} build`: {}", dec_bin.display(), e))?;
+        if !build_out.status.success() {
+            return Err(format!(
+                "dec build failed (exit {:?}): {}",
+                build_out.status.code(),
+                String::from_utf8_lossy(&build_out.stderr).trim()
+            ));
+        }
+        let bin_bytes = fs::read(&bin_out)
+            .map_err(|e| format!("dec build did not produce ELF binary: {}", e))?;
+        let binary_sha256 = sha256_hex(&bin_bytes);
+
+        let exec_out = Command::new(&bin_out)
+            .args(&req.args)
+            .output()
+            .map_err(|e| format!("failed to execute compiled AOT binary: {}", e))?;
+        let exit_code = exec_out.status.code().unwrap_or(1);
+        let stdout_sha256 = sha256_hex(&exec_out.stdout);
+
+        let receipt = JsonValue::from_entries(vec![
+            (
+                "args",
+                JsonValue::Array(req.args.iter().cloned().map(JsonValue::Str).collect()),
+            ),
+            ("ast_sha256", JsonValue::Str(prepared.ast_sha256)),
+            ("backend", JsonValue::Str("dec-aot".to_string())),
+            ("binary_sha256", JsonValue::Str(binary_sha256)),
+            ("compiler_sha256", JsonValue::Str(compiler_sha256)),
+            ("dec_sha256", JsonValue::Str(prepared.dec_sha256)),
+            ("exit_code", JsonValue::Int(exit_code as i128)),
+            (
+                "expanded_ci_sha256",
+                JsonValue::Str(prepared.expanded_ci_sha256),
+            ),
+            ("graph_sha256", JsonValue::Str(prepared.graph_sha256)),
+            ("schema", JsonValue::Str("cicode.run.dec_aot.v1".to_string())),
+            ("scope", JsonValue::Str(prepared.scope_name)),
+            ("source", JsonValue::Str(prepared.ci_path.to_string_lossy().to_string())),
+            ("source_sha256", JsonValue::Str(prepared.raw_source_sha256)),
+            ("stdout_sha256", JsonValue::Str(stdout_sha256)),
+            ("target", JsonValue::Str(prepared.target.as_str().to_string())),
+        ]);
+
+        if let Some(ro) = &req.receipt_out {
+            atomic_publish_files(
+                Some(&req.ci_path),
+                &[(
+                    ro.clone(),
+                    format!("{}\n", receipt.to_pretty_string()).into_bytes(),
+                )],
+            )?;
+        }
+
+        Ok(DecAotRunResult {
+            stdout: exec_out.stdout,
+            stderr: exec_out.stderr,
+            exit_code,
+            receipt,
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&work_dir);
+    run_res
+}
+
+// ============================================================================
+// Callable Rust Library API & CLI Engine for `CICODE_JIT` (`JitSession`)
+// ============================================================================
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JitError {
+    pub phase: String,
+    pub code: String,
+    pub exit_code: i32,
+    pub message: String,
+}
+
+impl fmt::Display for JitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[{} / {}] (exit {}): {}",
+            self.phase, self.code, self.exit_code, self.message
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct JitConfig {
+    pub dec_bin: Option<PathBuf>,
+    pub aod_root: Option<PathBuf>,
+    pub cache_dir: PathBuf,
+    pub evidence_path: Option<PathBuf>,
+    pub lex_dir: Option<PathBuf>,
+    pub catalog: CompactCatalog,
+    pub default_target: Option<Target>,
+}
+
+impl Default for JitConfig {
+    fn default() -> Self {
+        let seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        Self {
+            dec_bin: None,
+            aod_root: None,
+            cache_dir: std::env::temp_dir()
+                .join(format!("cicode-jit-cache-{}-{}", std::process::id(), seq)),
+            evidence_path: None,
+            lex_dir: None,
+            catalog: CompactCatalog::builtin_manuals(),
+            default_target: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct JitAdmitRequest {
+    pub ci_path: PathBuf,
+    pub target: Option<Target>,
+    pub stage_dir: Option<PathBuf>,
+    pub setup_path: Option<PathBuf>,
+    pub operands: BTreeMap<String, String>,
+}
+
+impl JitAdmitRequest {
+    pub fn new(ci_path: impl Into<PathBuf>) -> Self {
+        Self {
+            ci_path: ci_path.into(),
+            target: None,
+            stage_dir: None,
+            setup_path: None,
+            operands: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JitUnitHandle {
+    session_id: String,
+    unit_id: String,
+    scope_name: String,
+}
+
+impl JitUnitHandle {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn unit_id(&self) -> &str {
+        &self.unit_id
+    }
+
+    pub fn scope_name(&self) -> &str {
+        &self.scope_name
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct JitInvokeResult {
+    pub session_id: String,
+    pub unit_id: String,
+    pub call_id: u64,
+    pub cache_status: String,
+    pub code_sha256: String,
+    pub entry_symbol: String,
+    pub entry_count: u64,
+    pub return_count: u64,
+    pub return_value: JsonValue,
+    pub stdout: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct AdmittedUnitRecord {
+    prepared: PreparedUnit,
+    work_dir: PathBuf,
+    manifest_path: PathBuf,
+    emitted_ready_in_session: bool,
+}
+
+pub struct JitSession {
+    session_id: String,
+    process_id: u32,
+    dec_bin: PathBuf,
+    aod_root: Option<PathBuf>,
+    compiler_sha256: String,
+    runtime_sha256: String,
+    config: JitConfig,
+    units: BTreeMap<String, AdmittedUnitRecord>,
+    mid_events: Vec<JsonValue>,
+    last_call_id: u64,
+    entry_count: u64,
+    return_count: u64,
+    failure_exit: Option<i32>,
+    evidence_flushed: bool,
+    closed: bool,
+}
+
+impl JitSession {
+    pub fn open(config: JitConfig) -> Result<Self, JitError> {
+        let seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let process_id = std::process::id();
+        let session_id = format!("cicode-jit-pid{}-s{}", process_id, seq);
+
+        // 1. Validate `--evidence` destination writability upfront (`evidence / evidence_io`, exit 73).
+        if let Some(ep) = &config.evidence_path {
+            validate_evidence_destination(ep)?;
+        }
+
+        // 2. Resolve and probe live `dec jit` backend capability (never fall back to AOT!).
+        let Some(dec_bin) = resolve_dec_bin(config.dec_bin.as_deref()) else {
+            let err = JitError {
+                phase: "dispatch".to_string(),
+                code: "dispatch_unavailable".to_string(),
+                exit_code: 70,
+                message: "JIT backend unavailable: neither --dec-bin nor AOD_DEC_BIN is set"
+                    .to_string(),
+            };
+            if let Some(ep) = &config.evidence_path {
+                let _ = write_early_failure_stream(
+                    ep,
+                    &session_id,
+                    process_id,
+                    &"0".repeat(64),
+                    &"0".repeat(64),
+                    &err,
+                );
+            }
+            return Err(err);
+        };
+
+        if !dec_bin.is_file() {
+            let err = JitError {
+                phase: "dispatch".to_string(),
+                code: "dispatch_unavailable".to_string(),
+                exit_code: 70,
+                message: format!("JIT backend binary does not exist: {}", dec_bin.display()),
+            };
+            if let Some(ep) = &config.evidence_path {
+                let _ = write_early_failure_stream(
+                    ep,
+                    &session_id,
+                    process_id,
+                    &"0".repeat(64),
+                    &"0".repeat(64),
+                    &err,
+                );
+            }
+            return Err(err);
+        }
+
+        let compiler_bytes = fs::read(&dec_bin).map_err(|e| JitError {
+            phase: "dispatch".to_string(),
+            code: "dispatch_unavailable".to_string(),
+            exit_code: 70,
+            message: format!("cannot read JIT backend {}: {}", dec_bin.display(), e),
+        })?;
+        let compiler_sha256 = sha256_hex(&compiler_bytes);
+
+        let probe = Command::new(&dec_bin).arg("jit").output();
+        let jit_supported = match &probe {
+            Ok(out) => {
+                out.status.code() == Some(64)
+                    && String::from_utf8_lossy(&out.stderr).contains("dec jit")
+            }
+            Err(_) => false,
+        };
+        if !jit_supported {
+            let err = JitError {
+                phase: "dispatch".to_string(),
+                code: "dispatch_unavailable".to_string(),
+                exit_code: 70,
+                message: format!(
+                    "D.E.C. binary {} does not provide live `dec jit` support (refusing static AOT fallback)",
+                    dec_bin.display()
+                ),
+            };
+            if let Some(ep) = &config.evidence_path {
+                let _ = write_early_failure_stream(
+                    ep,
+                    &session_id,
+                    process_id,
+                    &compiler_sha256,
+                    &compiler_sha256,
+                    &err,
+                );
+            }
+            return Err(err);
+        }
+
+        fs::create_dir_all(&config.cache_dir).map_err(|e| JitError {
+            phase: "materialize".to_string(),
+            code: "materialization_failed".to_string(),
+            exit_code: 70,
+            message: format!(
+                "failed to create JIT cache directory {}: {}",
+                config.cache_dir.display(),
+                e
+            ),
+        })?;
+
+        let aod_root = resolve_aod_root(config.aod_root.as_deref());
+        Ok(Self {
+            session_id,
+            process_id,
+            dec_bin,
+            aod_root,
+            runtime_sha256: compiler_sha256.clone(),
+            compiler_sha256,
+            config,
+            units: BTreeMap::new(),
+            mid_events: Vec::new(),
+            last_call_id: 0,
+            entry_count: 0,
+            return_count: 0,
+            failure_exit: None,
+            evidence_flushed: false,
+            closed: false,
+        })
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn admit(&mut self, ci_path: &Path) -> Result<JitUnitHandle, JitError> {
+        let req = JitAdmitRequest::new(ci_path);
+        self.admit_with_options(&req)
+    }
+
+    pub fn admit_with_options(
+        &mut self,
+        req: &JitAdmitRequest,
+    ) -> Result<JitUnitHandle, JitError> {
+        if self.closed {
+            return Err(JitError {
+                phase: "dispatch".to_string(),
+                code: "invalid_handle".to_string(),
+                exit_code: 66,
+                message: format!("cannot admit unit into closed JitSession '{}'", self.session_id),
+            });
+        }
+
+        let effective_target = req.target.or(self.config.default_target);
+        let prepared = match prepare_unit(
+            &req.ci_path,
+            self.config.lex_dir.as_deref(),
+            &self.config.catalog,
+            effective_target,
+            req.stage_dir.as_deref(),
+            self.aod_root.as_deref(),
+            req.setup_path.as_deref(),
+            &req.operands,
+        ) {
+            Ok(p) => p,
+            Err(msg) => {
+                let err = JitError {
+                    phase: "compile".to_string(),
+                    code: "invalid_source".to_string(),
+                    exit_code: 65,
+                    message: msg,
+                };
+                self.record_terminal_failure(&err, None, None);
+                return Err(err);
+            }
+        };
+
+        let unit_id = compute_cache_unit_id(
+            &prepared,
+            &self.compiler_sha256,
+            &self.config.catalog.sha256(),
+            &req.operands,
+        );
+        let unit_dir = self.config.cache_dir.join(&unit_id);
+        let work_dir = unit_dir.join("work");
+        let manifest_path = unit_dir.join("manifest.json");
+
+        // Stage `main.dec` and local `.dec` adapters idempotently inside the content-addressed unit slot.
+        if !work_dir.join("main.dec").is_file() {
+            fs::create_dir_all(&work_dir).map_err(|e| JitError {
+                phase: "materialize".to_string(),
+                code: "materialization_failed".to_string(),
+                exit_code: 70,
+                message: format!("failed to prepare cache slot {}: {}", work_dir.display(), e),
+            })?;
+            for (rel_name, (_, bytes, _)) in &prepared.local_dec_files {
+                let dst = work_dir.join(rel_name);
+                if let Some(p) = dst.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                fs::write(&dst, bytes).map_err(|e| JitError {
+                    phase: "materialize".to_string(),
+                    code: "materialization_failed".to_string(),
+                    exit_code: 70,
+                    message: format!("failed to stage adapter {}: {}", dst.display(), e),
+                })?;
+            }
+            let tmp_dec = work_dir.join(format!(".tmp-main-{}.dec", self.process_id));
+            fs::write(&tmp_dec, prepared.dec_source.as_bytes()).map_err(|e| JitError {
+                phase: "materialize".to_string(),
+                code: "materialization_failed".to_string(),
+                exit_code: 70,
+                message: format!("failed to stage main.dec: {}", e),
+            })?;
+            fs::rename(&tmp_dec, work_dir.join("main.dec")).map_err(|e| JitError {
+                phase: "materialize".to_string(),
+                code: "materialization_failed".to_string(),
+                exit_code: 70,
+                message: format!("failed to publish staged main.dec: {}", e),
+            })?;
+        }
+
+        let scope_name = prepared.scope_name.clone();
+        self.units
+            .entry(unit_id.clone())
+            .or_insert(AdmittedUnitRecord {
+                prepared,
+                work_dir,
+                manifest_path,
+                emitted_ready_in_session: false,
+            });
+
+        Ok(JitUnitHandle {
+            session_id: self.session_id.clone(),
+            unit_id,
+            scope_name,
+        })
+    }
+
+    pub fn invoke(
+        &mut self,
+        handle: &JitUnitHandle,
+        args: &[String],
+    ) -> Result<JitInvokeResult, JitError> {
+        if self.closed {
+            return Err(JitError {
+                phase: "dispatch".to_string(),
+                code: "invalid_handle".to_string(),
+                exit_code: 66,
+                message: format!(
+                    "cannot invoke unit '{}' on closed JitSession '{}'",
+                    handle.unit_id, self.session_id
+                ),
+            });
+        }
+        if handle.session_id != self.session_id || !self.units.contains_key(&handle.unit_id) {
+            let bad_call = self.last_call_id + 1;
+            let err = JitError {
+                phase: "dispatch".to_string(),
+                code: "invalid_handle".to_string(),
+                exit_code: 66,
+                message: format!(
+                    "foreign or unregistered JitUnitHandle (handle session='{}', active session='{}', unit='{}')",
+                    handle.session_id, self.session_id, handle.unit_id
+                ),
+            };
+            self.record_terminal_failure(&err, None, Some(bad_call));
+            return Err(err);
+        }
+
+        let unit_id = handle.unit_id.clone();
+        let cached_manifest = load_cached_manifest(&self.units[&unit_id].manifest_path);
+        let cache_status = if cached_manifest.is_some() {
+            "hit".to_string()
+        } else {
+            "miss".to_string()
+        };
+
+        // Execute real native `dec jit --evidence` on EVERY call (never returning cached stdout!).
+        let sub_seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let sub_ev_path = std::env::temp_dir().join(format!(
+            "cicode-sub-jit-{}-{}.jsonl",
+            self.process_id, sub_seq
+        ));
+        let main_dec_path = self.units[&unit_id].work_dir.join("main.dec");
+
+        let mut cmd = Command::new(&self.dec_bin);
+        cmd.arg("jit");
+        if let Some(root) = &self.aod_root {
+            cmd.arg("-I").arg(root);
+        }
+        cmd.arg("--evidence").arg(&sub_ev_path).arg(&main_dec_path);
+        if !args.is_empty() {
+            cmd.arg("--").args(args);
+        }
+
+        let out = cmd.output().map_err(|e| {
+            let err = JitError {
+                phase: "dispatch".to_string(),
+                code: "dispatch_unavailable".to_string(),
+                exit_code: 70,
+                message: format!("failed to spawn `{} jit`: {}", self.dec_bin.display(), e),
+            };
+            self.record_terminal_failure(&err, Some(&unit_id), None);
+            err
+        })?;
+
+        let sub_ev_text = fs::read_to_string(&sub_ev_path).unwrap_or_default();
+        let _ = fs::remove_file(&sub_ev_path);
+
+        let sub_rows = parse_jsonl_rows(&sub_ev_text).map_err(|e| {
+            let err = JitError {
+                phase: "evidence".to_string(),
+                code: "evidence_io".to_string(),
+                exit_code: 73,
+                message: format!("corrupt sub-witness from `dec jit`: {}", e),
+            };
+            self.record_terminal_failure(&err, Some(&unit_id), None);
+            err
+        })?;
+
+        if let Some(rt_sha) = sub_rows
+            .first()
+            .and_then(|r| r.get("runtime_sha256"))
+            .and_then(JsonValue::as_str)
+        {
+            self.runtime_sha256 = rt_sha.to_string();
+        }
+        let dec_sub_pid = sub_rows
+            .first()
+            .and_then(|r| r.get("process_id"))
+            .and_then(JsonValue::as_int)
+            .unwrap_or(self.process_id as i128);
+
+        // Check if `dec jit` reported a `failure` event.
+        if let Some(fail_row) = sub_rows
+            .iter()
+            .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("failure"))
+        {
+            let phase = fail_row
+                .get("phase")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("execute")
+                .to_string();
+            let code = fail_row
+                .get("code")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("runtime_trap")
+                .to_string();
+            let exit_code = out.status.code().unwrap_or(74);
+
+            // If `dec jit` entered native code before trapping (`phase == "execute"`), record `compiled`/`ready`/`entered` first!
+            if phase == "execute" {
+                if let Some(comp_row) = sub_rows
+                    .iter()
+                    .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("compiled"))
+                {
+                    self.ensure_compiled_and_ready_emitted(&unit_id, comp_row, &cache_status)?;
+                    let call_id = self.last_call_id + 1;
+                    self.last_call_id = call_id;
+                    self.entry_count += 1;
+                    let code_sha = comp_row
+                        .get("code_sha256")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.push_entered_event(&unit_id, call_id, &code_sha, dec_sub_pid, &cache_status);
+                    let err = JitError {
+                        phase,
+                        code,
+                        exit_code,
+                        message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    };
+                    self.record_terminal_failure(&err, Some(&unit_id), Some(call_id));
+                    return Err(err);
+                }
+            }
+            let err = JitError {
+                phase,
+                code,
+                exit_code,
+                message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            };
+            self.record_terminal_failure(&err, Some(&unit_id), None);
+            return Err(err);
+        }
+
+        if !out.status.success() {
+            let err = JitError {
+                phase: "execute".to_string(),
+                code: "runtime_trap".to_string(),
+                exit_code: out.status.code().unwrap_or(74),
+                message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            };
+            self.record_terminal_failure(&err, Some(&unit_id), None);
+            return Err(err);
+        }
+
+        let comp_row = sub_rows
+            .iter()
+            .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("compiled"))
+            .ok_or_else(|| JitError {
+                phase: "materialize".to_string(),
+                code: "materialization_failed".to_string(),
+                exit_code: 70,
+                message: "dec jit omitted compiled event".to_string(),
+            })?;
+        let ent_row = sub_rows
+            .iter()
+            .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("entered"))
+            .ok_or_else(|| JitError {
+                phase: "dispatch".to_string(),
+                code: "dispatch_unavailable".to_string(),
+                exit_code: 70,
+                message: "dec jit omitted native entered event".to_string(),
+            })?;
+        if ent_row.get("actual_backend").and_then(JsonValue::as_str) != Some("jit") {
+            return Err(JitError {
+                phase: "dispatch".to_string(),
+                code: "dispatch_unavailable".to_string(),
+                exit_code: 70,
+                message: "backend did not execute via native jit".to_string(),
+            });
+        }
+        let ret_row = sub_rows
+            .iter()
+            .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("returned"))
+            .ok_or_else(|| JitError {
+                phase: "execute".to_string(),
+                code: "runtime_trap".to_string(),
+                exit_code: 74,
+                message: "dec jit omitted returned event".to_string(),
+            })?;
+
+        let code_sha256 = comp_row
+            .get("code_sha256")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| JitError {
+                phase: "materialize".to_string(),
+                code: "materialization_failed".to_string(),
+                exit_code: 70,
+                message: "missing native code_sha256".to_string(),
+            })?
+            .to_string();
+        let entry_symbol = comp_row
+            .get("entry")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("main")
+            .to_string();
+        let return_value = ret_row.get("value").cloned().unwrap_or(JsonValue::Null);
+
+        // Verify deterministic `code_sha256` on warm cache hit, or persist manifest on cold cache miss!
+        if let Some(prev_manifest) = &cached_manifest {
+            if let Some(prev_code_sha) = prev_manifest
+                .get("code_sha256")
+                .and_then(JsonValue::as_str)
+            {
+                if prev_code_sha != code_sha256 {
+                    return Err(JitError {
+                        phase: "materialize".to_string(),
+                        code: "materialization_failed".to_string(),
+                        exit_code: 70,
+                        message: format!(
+                            "non-deterministic JIT code_sha256 on warm cache hit ({} != {})",
+                            prev_code_sha, code_sha256
+                        ),
+                    });
+                }
+            }
+        } else {
+            let manifest_doc = build_cache_manifest_json(&self.units[&unit_id].prepared, &unit_id, comp_row);
+            let mpath = &self.units[&unit_id].manifest_path;
+            let tmp_m = mpath.with_extension(format!("tmp-{}", self.process_id));
+            if fs::write(&tmp_m, format!("{}\n", manifest_doc.to_pretty_string())).is_ok() {
+                let _ = fs::rename(&tmp_m, mpath);
+            }
+        }
+
+        self.ensure_compiled_and_ready_emitted(&unit_id, comp_row, &cache_status)?;
+
+        let call_id = self.last_call_id + 1;
+        self.last_call_id = call_id;
+        self.entry_count += 1;
+        self.push_entered_event(&unit_id, call_id, &code_sha256, dec_sub_pid, &cache_status);
+
+        self.return_count += 1;
+        self.mid_events.push(JsonValue::from_entries(vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            ("call_id", JsonValue::Int(call_id as i128)),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            ("cicode_cache", JsonValue::Str(cache_status.clone())),
+            ("cicode_call_id", JsonValue::Int(call_id as i128)),
+            (
+                "cicode_session_id",
+                JsonValue::Str(self.session_id.clone()),
+            ),
+            ("cicode_unit_id", JsonValue::Str(unit_id.clone())),
+            ("event", JsonValue::Str("returned".to_string())),
+            ("run_id", JsonValue::Str(self.session_id.clone())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(0)),
+            ("unit_id", JsonValue::Str(unit_id.clone())),
+            ("value", return_value.clone()),
+        ]));
+
+        Ok(JitInvokeResult {
+            session_id: self.session_id.clone(),
+            unit_id,
+            call_id,
+            cache_status,
+            code_sha256,
+            entry_symbol,
+            entry_count: self.entry_count,
+            return_count: self.return_count,
+            return_value,
+            stdout: out.stdout,
+        })
+    }
+
+    pub fn close(&mut self) -> Result<Option<PathBuf>, JitError> {
+        self.closed = true;
+        if let Some(ep) = &self.config.evidence_path {
+            if !self.evidence_flushed {
+                self.flush_evidence_stream(ep)?;
+                self.evidence_flushed = true;
+            }
+            return Ok(Some(ep.clone()));
+        }
+        Ok(None)
+    }
+
+    fn ensure_compiled_and_ready_emitted(
+        &mut self,
+        unit_id: &str,
+        comp_row: &JsonValue,
+        cache_status: &str,
+    ) -> Result<(), JitError> {
+        let already = self.units[unit_id].emitted_ready_in_session;
+        if already {
+            return Ok(());
+        }
+        let prep = &self.units[unit_id].prepared;
+        let code_sha = comp_row
+            .get("code_sha256")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let dec_unit_id = comp_row
+            .get("unit_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(unit_id)
+            .to_string();
+        let entry_sym = comp_row
+            .get("entry")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("main")
+            .to_string();
+        let signature = comp_row.get("signature").cloned().unwrap_or_else(|| {
+            JsonValue::from_entries(vec![
+                ("parameters", JsonValue::Array(Vec::new())),
+                ("result", JsonValue::Str("()".to_string())),
+            ])
+        });
+
+        let mut combined_sources = vec![JsonValue::from_entries(vec![
+            (
+                "path",
+                JsonValue::Str(prep.ci_path.to_string_lossy().to_string()),
+            ),
+            ("sha256", JsonValue::Str(prep.raw_source_sha256.clone())),
+        ])];
+        if let Some(dec_srcs) = comp_row.get("sources").and_then(JsonValue::as_array) {
+            combined_sources.extend(dec_srcs.iter().cloned());
+        }
+
+        let compiled_ev = JsonValue::from_entries(vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            ("cicode_ast_sha256", JsonValue::Str(prep.ast_sha256.clone())),
+            ("cicode_cache", JsonValue::Str(cache_status.to_string())),
+            ("cicode_dec_sha256", JsonValue::Str(prep.dec_sha256.clone())),
+            (
+                "cicode_expanded_ci_sha256",
+                JsonValue::Str(prep.expanded_ci_sha256.clone()),
+            ),
+            (
+                "cicode_graph_sha256",
+                JsonValue::Str(prep.graph_sha256.clone()),
+            ),
+            ("cicode_scope", JsonValue::Str(prep.scope_name.clone())),
+            (
+                "cicode_session_id",
+                JsonValue::Str(self.session_id.clone()),
+            ),
+            (
+                "cicode_source_sha256",
+                JsonValue::Str(prep.raw_source_sha256.clone()),
+            ),
+            (
+                "cicode_target",
+                JsonValue::Str(prep.target.as_str().to_string()),
+            ),
+            ("cicode_unit_id", JsonValue::Str(unit_id.to_string())),
+            ("code_sha256", JsonValue::Str(code_sha.clone())),
+            ("dec_unit_id", JsonValue::Str(dec_unit_id)),
+            ("entry", JsonValue::Str(entry_sym)),
+            ("event", JsonValue::Str("compiled".to_string())),
+            ("run_id", JsonValue::Str(self.session_id.clone())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(0)),
+            ("signature", signature),
+            ("sources", JsonValue::Array(combined_sources)),
+            ("unit_id", JsonValue::Str(unit_id.to_string())),
+        ]);
+
+        let ready_ev = JsonValue::from_entries(vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            ("cicode_cache", JsonValue::Str(cache_status.to_string())),
+            (
+                "cicode_session_id",
+                JsonValue::Str(self.session_id.clone()),
+            ),
+            ("cicode_unit_id", JsonValue::Str(unit_id.to_string())),
+            ("code_sha256", JsonValue::Str(code_sha)),
+            ("event", JsonValue::Str("ready".to_string())),
+            ("process_id", JsonValue::Int(self.process_id as i128)),
+            ("run_id", JsonValue::Str(self.session_id.clone())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(0)),
+            ("target_abi", JsonValue::Str(JIT_ABI_V1.to_string())),
+            ("unit_id", JsonValue::Str(unit_id.to_string())),
+        ]);
+
+        self.mid_events.push(compiled_ev);
+        self.mid_events.push(ready_ev);
+        if let Some(u) = self.units.get_mut(unit_id) {
+            u.emitted_ready_in_session = true;
+        }
+        Ok(())
+    }
+
+    fn push_entered_event(
+        &mut self,
+        unit_id: &str,
+        call_id: u64,
+        code_sha256: &str,
+        dec_sub_pid: i128,
+        cache_status: &str,
+    ) {
+        let prep = &self.units[unit_id].prepared;
+        self.mid_events.push(JsonValue::from_entries(vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            ("actual_backend", JsonValue::Str("jit".to_string())),
+            ("call_id", JsonValue::Int(call_id as i128)),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            ("cicode_ast_sha256", JsonValue::Str(prep.ast_sha256.clone())),
+            ("cicode_cache", JsonValue::Str(cache_status.to_string())),
+            ("cicode_call_id", JsonValue::Int(call_id as i128)),
+            (
+                "cicode_graph_sha256",
+                JsonValue::Str(prep.graph_sha256.clone()),
+            ),
+            (
+                "cicode_session_id",
+                JsonValue::Str(self.session_id.clone()),
+            ),
+            ("cicode_unit_id", JsonValue::Str(unit_id.to_string())),
+            ("code_sha256", JsonValue::Str(code_sha256.to_string())),
+            ("dec_process_id", JsonValue::Int(dec_sub_pid)),
+            ("entry_count", JsonValue::Int(self.entry_count as i128)),
+            ("event", JsonValue::Str("entered".to_string())),
+            ("process_id", JsonValue::Int(self.process_id as i128)),
+            ("run_id", JsonValue::Str(self.session_id.clone())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(0)),
+            ("unit_id", JsonValue::Str(unit_id.to_string())),
+        ]));
+    }
+
+    fn record_terminal_failure(
+        &mut self,
+        err: &JitError,
+        unit_id: Option<&str>,
+        call_id: Option<u64>,
+    ) {
+        self.failure_exit = Some(err.exit_code);
+        let mut fields = vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            (
+                "cicode_session_id",
+                JsonValue::Str(self.session_id.clone()),
+            ),
+            ("code", JsonValue::Str(err.code.clone())),
+            ("event", JsonValue::Str("failure".to_string())),
+            ("message", JsonValue::Str(err.message.clone())),
+            ("phase", JsonValue::Str(err.phase.clone())),
+            ("run_id", JsonValue::Str(self.session_id.clone())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(0)),
+        ];
+        if let Some(uid) = unit_id {
+            fields.push(("unit_id", JsonValue::Str(uid.to_string())));
+        }
+        if let Some(cid) = call_id {
+            fields.push(("call_id", JsonValue::Int(cid as i128)));
+        }
+        self.mid_events.push(JsonValue::from_entries(fields));
+        if let Some(ep) = self.config.evidence_path.clone() {
+            if !self.evidence_flushed {
+                let _ = self.flush_evidence_stream(&ep);
+                self.evidence_flushed = true;
+            }
+        }
+    }
+
+    fn flush_evidence_stream(&self, dest: &Path) -> Result<(), JitError> {
+        let mut all_rows = Vec::with_capacity(self.mid_events.len() + 2);
+        all_rows.push(JsonValue::from_entries(vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            (
+                "cicode_session_id",
+                JsonValue::Str(self.session_id.clone()),
+            ),
+            ("compiler_sha256", JsonValue::Str(self.compiler_sha256.clone())),
+            ("event", JsonValue::Str("start".to_string())),
+            ("process_id", JsonValue::Int(self.process_id as i128)),
+            ("requested_backend", JsonValue::Str("jit".to_string())),
+            ("run_id", JsonValue::Str(self.session_id.clone())),
+            ("runtime_sha256", JsonValue::Str(self.runtime_sha256.clone())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(0)),
+            ("target_abi", JsonValue::Str(JIT_ABI_V1.to_string())),
+        ]));
+        all_rows.extend(self.mid_events.iter().cloned());
+
+        let (status, exit_val) = match self.failure_exit {
+            Some(code) => ("error", code as i128),
+            None => ("ok", 0_i128),
+        };
+        all_rows.push(JsonValue::from_entries(vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            (
+                "cicode_session_id",
+                JsonValue::Str(self.session_id.clone()),
+            ),
+            ("entry_count", JsonValue::Int(self.entry_count as i128)),
+            ("event", JsonValue::Str("end".to_string())),
+            ("exit", JsonValue::Int(exit_val)),
+            ("return_count", JsonValue::Int(self.return_count as i128)),
+            ("run_id", JsonValue::Str(self.session_id.clone())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(0)),
+            ("status", JsonValue::Str(status.to_string())),
+        ]));
+
+        let mut encoded = String::new();
+        for (idx, mut row) in all_rows.into_iter().enumerate() {
+            if let JsonValue::Object(map) = &mut row {
+                map.insert("seq".to_string(), JsonValue::Int(idx as i128));
+            }
+            encoded.push_str(&row.to_canonical_string());
+            encoded.push('\n');
+        }
+
+        atomic_publish_files(None, &[(dest.to_path_buf(), encoded.into_bytes())]).map_err(|e| {
+            JitError {
+                phase: "evidence".to_string(),
+                code: "evidence_io".to_string(),
+                exit_code: 73,
+                message: e,
+            }
+        })
+    }
+}
+
+fn validate_evidence_destination(ep: &Path) -> Result<(), JitError> {
+    if ep.exists() && !ep.is_file() {
+        return Err(JitError {
+            phase: "evidence".to_string(),
+            code: "evidence_io".to_string(),
+            exit_code: 73,
+            message: format!("evidence path {} is not a regular file", ep.display()),
+        });
+    }
+    let parent = ep
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(JitError {
+            phase: "evidence".to_string(),
+            code: "evidence_io".to_string(),
+            exit_code: 73,
+            message: format!(
+                "evidence parent directory does not exist: {}",
+                parent.display()
+            ),
+        });
+    }
+    let seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let probe = parent.join(format!(".cicode-ev-probe-{}-{}", std::process::id(), seq));
+    fs::write(&probe, b"").map_err(|e| JitError {
+        phase: "evidence".to_string(),
+        code: "evidence_io".to_string(),
+        exit_code: 73,
+        message: format!("evidence destination {} is not writable: {}", ep.display(), e),
+    })?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+fn write_early_failure_stream(
+    ep: &Path,
+    session_id: &str,
+    process_id: u32,
+    compiler_sha: &str,
+    runtime_sha: &str,
+    err: &JitError,
+) -> Result<(), String> {
+    let rows = [
+        JsonValue::from_entries(vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            ("cicode_session_id", JsonValue::Str(session_id.to_string())),
+            ("compiler_sha256", JsonValue::Str(compiler_sha.to_string())),
+            ("event", JsonValue::Str("start".to_string())),
+            ("process_id", JsonValue::Int(process_id as i128)),
+            ("requested_backend", JsonValue::Str("jit".to_string())),
+            ("run_id", JsonValue::Str(session_id.to_string())),
+            ("runtime_sha256", JsonValue::Str(runtime_sha.to_string())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(0)),
+            ("target_abi", JsonValue::Str(JIT_ABI_V1.to_string())),
+        ]),
+        JsonValue::from_entries(vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            ("cicode_session_id", JsonValue::Str(session_id.to_string())),
+            ("code", JsonValue::Str(err.code.clone())),
+            ("event", JsonValue::Str("failure".to_string())),
+            ("message", JsonValue::Str(err.message.clone())),
+            ("phase", JsonValue::Str(err.phase.clone())),
+            ("run_id", JsonValue::Str(session_id.to_string())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(1)),
+        ]),
+        JsonValue::from_entries(vec![
+            ("acceptance_id", JsonValue::Str("JIT".to_string())),
+            (
+                "cicode_acceptance_id",
+                JsonValue::Str("CICODE_JIT".to_string()),
+            ),
+            ("cicode_session_id", JsonValue::Str(session_id.to_string())),
+            ("entry_count", JsonValue::Int(0)),
+            ("event", JsonValue::Str("end".to_string())),
+            ("exit", JsonValue::Int(err.exit_code as i128)),
+            ("return_count", JsonValue::Int(0)),
+            ("run_id", JsonValue::Str(session_id.to_string())),
+            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+            ("seq", JsonValue::Int(2)),
+            ("status", JsonValue::Str("error".to_string())),
+        ]),
+    ];
+    let mut out = String::new();
+    for r in &rows {
+        out.push_str(&r.to_canonical_string());
+        out.push('\n');
+    }
+    atomic_publish_files(None, &[(ep.to_path_buf(), out.into_bytes())])
+}
+
+fn compute_cache_unit_id(
+    prep: &PreparedUnit,
+    compiler_sha256: &str,
+    catalog_sha256: &str,
+    operands: &BTreeMap<String, String>,
+) -> String {
+    let lex_obj = JsonValue::Object(
+        prep.lexicon_pins
+            .iter()
+            .map(|(k, v)| (k.clone(), JsonValue::Str(v.clone())))
+            .collect(),
+    );
+    let decl_obj = JsonValue::Object(
+        prep.imported_decl_digests
+            .iter()
+            .map(|(k, v)| (k.clone(), JsonValue::Str(v.clone())))
+            .collect(),
+    );
+    let ops_obj = JsonValue::Object(
+        operands
+            .iter()
+            .map(|(k, v)| (k.clone(), JsonValue::Str(v.clone())))
+            .collect(),
+    );
+    let trans_obj = JsonValue::Object(
+        prep.transitive_dec_digests
+            .iter()
+            .map(|(k, v)| (k.clone(), JsonValue::Str(v.clone())))
+            .collect(),
+    );
+
+    let key_doc = JsonValue::from_entries(vec![
+        ("ast_sha256", JsonValue::Str(prep.ast_sha256.clone())),
+        ("catalog_sha256", JsonValue::Str(catalog_sha256.to_string())),
+        ("compiler_sha256", JsonValue::Str(compiler_sha256.to_string())),
+        ("dec_sha256", JsonValue::Str(prep.dec_sha256.clone())),
+        (
+            "expanded_ci_sha256",
+            JsonValue::Str(prep.expanded_ci_sha256.clone()),
+        ),
+        ("graph_sha256", JsonValue::Str(prep.graph_sha256.clone())),
+        ("imported_declarations", decl_obj),
+        ("lexicon_pins", lex_obj),
+        ("operands", ops_obj),
+        ("schema", JsonValue::Str("cicode.jit.cache_key.v1".to_string())),
+        (
+            "source_sha256",
+            JsonValue::Str(prep.raw_source_sha256.clone()),
+        ),
+        ("target", JsonValue::Str(prep.target.as_str().to_string())),
+        ("target_abi", JsonValue::Str(JIT_ABI_V1.to_string())),
+        ("transitive_dec_sources", trans_obj),
+    ]);
+    sha256_hex(key_doc.to_canonical_string().as_bytes())
+}
+
+fn load_cached_manifest(path: &Path) -> Option<JsonValue> {
+    let txt = fs::read_to_string(path).ok()?;
+    let doc = parse_json(&txt).ok()?;
+    if doc.get("schema").and_then(JsonValue::as_str) != Some("cicode.jit.cache_manifest.v1") {
+        return None;
+    }
+    doc.get("code_sha256").and_then(JsonValue::as_str)?;
+    Some(doc)
+}
+
+fn build_cache_manifest_json(
+    prep: &PreparedUnit,
+    unit_id: &str,
+    comp_row: &JsonValue,
+) -> JsonValue {
+    JsonValue::from_entries(vec![
+        ("ast_sha256", JsonValue::Str(prep.ast_sha256.clone())),
+        (
+            "code_sha256",
+            comp_row
+                .get("code_sha256")
+                .cloned()
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("dec_sha256", JsonValue::Str(prep.dec_sha256.clone())),
+        (
+            "entry",
+            comp_row.get("entry").cloned().unwrap_or(JsonValue::Null),
+        ),
+        ("graph_sha256", JsonValue::Str(prep.graph_sha256.clone())),
+        (
+            "schema",
+            JsonValue::Str("cicode.jit.cache_manifest.v1".to_string()),
+        ),
+        (
+            "signature",
+            comp_row.get("signature").cloned().unwrap_or(JsonValue::Null),
+        ),
+        (
+            "source_sha256",
+            JsonValue::Str(prep.raw_source_sha256.clone()),
+        ),
+        ("unit_id", JsonValue::Str(unit_id.to_string())),
+    ])
+}
+
+fn parse_jsonl_rows(text: &str) -> Result<Vec<JsonValue>, String> {
+    let mut rows = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = parse_json(trimmed).map_err(|e| format!("line {}: {}", idx + 1, e))?;
+        rows.push(val);
+    }
+    if rows.is_empty() {
+        return Err("empty JSONL witness".to_string());
+    }
+    Ok(rows)
+}
