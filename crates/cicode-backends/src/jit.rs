@@ -1354,6 +1354,21 @@ impl JitSession {
             return Err(err);
         };
 
+        if let Some(ep) = &config.evidence_path {
+            if paths_collide(&dec_bin, ep) {
+                return Err(JitError {
+                    phase: "evidence".to_string(),
+                    code: "evidence_io".to_string(),
+                    exit_code: 73,
+                    message: format!(
+                        "evidence path {} collides with configured D.E.C. binary {}",
+                        ep.display(),
+                        dec_bin.display()
+                    ),
+                });
+            }
+        }
+
         if !dec_bin.is_file() {
             let err = JitError {
                 phase: "dispatch".to_string(),
@@ -1490,7 +1505,20 @@ impl JitSession {
             message: message.into(),
         };
         if !self.closed {
-            self.record_terminal_failure(&err, None, Some(bad_call));
+            return self.record_terminal_failure(err, None, Some(bad_call));
+        }
+        err
+    }
+
+    pub fn fail_evidence_io(&mut self, message: impl Into<String>) -> JitError {
+        let err = JitError {
+            phase: "evidence".to_string(),
+            code: "evidence_io".to_string(),
+            exit_code: 73,
+            message: message.into(),
+        };
+        if !self.closed {
+            return self.record_terminal_failure(err, None, None);
         }
         err
     }
@@ -1513,6 +1541,26 @@ impl JitSession {
             });
         }
 
+        if let Some(ep) = &self.config.evidence_path {
+            if paths_collide(&req.ci_path, ep)
+                || req
+                    .setup_path
+                    .as_deref()
+                    .is_some_and(|sp| paths_collide(sp, ep))
+            {
+                self.evidence_flushed = true;
+                return Err(JitError {
+                    phase: "evidence".to_string(),
+                    code: "evidence_io".to_string(),
+                    exit_code: 73,
+                    message: format!(
+                        "evidence path {} collides with admitted unit input file",
+                        ep.display()
+                    ),
+                });
+            }
+        }
+
         let effective_target = req.target.or(self.config.default_target);
         if let Some(t) = effective_target {
             if !t.is_jit_executable() {
@@ -1525,8 +1573,7 @@ impl JitSession {
                         t.as_str()
                     ),
                 };
-                self.record_terminal_failure(&err, None, None);
-                return Err(err);
+                return Err(self.record_terminal_failure(err, None, None));
             }
         }
 
@@ -1548,10 +1595,28 @@ impl JitSession {
                     exit_code: 65,
                     message: msg,
                 };
-                self.record_terminal_failure(&err, None, None);
-                return Err(err);
+                return Err(self.record_terminal_failure(err, None, None));
             }
         };
+
+        if let Some(ep) = &self.config.evidence_path {
+            if prepared
+                .local_dec_files
+                .values()
+                .any(|(orig, _, _)| paths_collide(orig, ep))
+            {
+                self.evidence_flushed = true;
+                return Err(JitError {
+                    phase: "evidence".to_string(),
+                    code: "evidence_io".to_string(),
+                    exit_code: 73,
+                    message: format!(
+                        "evidence path {} collides with local D.E.C. adapter file",
+                        ep.display()
+                    ),
+                });
+            }
+        }
 
         let unit_id = compute_cache_unit_id(
             &prepared,
@@ -1595,8 +1660,7 @@ impl JitSession {
                     exit_code: 70,
                     message: msg,
                 };
-                self.record_terminal_failure(&err, Some(&unit_id), None);
-                return Err(err);
+                return Err(self.record_terminal_failure(err, Some(&unit_id), None));
             }
         }
 
@@ -1644,8 +1708,7 @@ impl JitSession {
                     handle.session_id, self.session_id, handle.unit_id
                 ),
             };
-            self.record_terminal_failure(&err, None, Some(bad_call));
-            return Err(err);
+            return Err(self.record_terminal_failure(err, None, Some(bad_call)));
         }
 
         let unit_id = handle.unit_id.clone();
@@ -1683,8 +1746,7 @@ impl JitSession {
                 exit_code: 70,
                 message: format!("failed to spawn `{} jit`: {}", self.dec_bin.display(), e),
             };
-            self.record_terminal_failure(&err, Some(&unit_id), None);
-            err
+            self.record_terminal_failure(err, Some(&unit_id), None)
         })?;
 
         let sub_ev_text = fs::read_to_string(&sub_ev_path).unwrap_or_default();
@@ -1697,8 +1759,7 @@ impl JitSession {
                 exit_code: 73,
                 message: format!("corrupt sub-witness from `dec jit`: {}", e),
             };
-            self.record_terminal_failure(&err, Some(&unit_id), None);
-            err
+            self.record_terminal_failure(err, Some(&unit_id), None)
         })?;
 
         if let Some(rt_sha) = sub_rows
@@ -1771,8 +1832,11 @@ impl JitSession {
                             exit_code,
                             message,
                         };
-                        self.record_terminal_failure(&err, Some(&unit_id), Some(call_id));
-                        return Err(err);
+                        return Err(self.record_terminal_failure(
+                            err,
+                            Some(&unit_id),
+                            Some(call_id),
+                        ));
                     }
                 }
                 let corrupt_err = JitError {
@@ -1781,8 +1845,7 @@ impl JitSession {
                     exit_code: 73,
                     message: format!("execute failure sub-witness missing valid compiled event: {}", message),
                 };
-                self.record_terminal_failure(&corrupt_err, Some(&unit_id), None);
-                return Err(corrupt_err);
+                return Err(self.record_terminal_failure(corrupt_err, Some(&unit_id), None));
             }
             let err = JitError {
                 phase,
@@ -1790,8 +1853,7 @@ impl JitSession {
                 exit_code,
                 message,
             };
-            self.record_terminal_failure(&err, Some(&unit_id), None);
-            return Err(err);
+            return Err(self.record_terminal_failure(err, Some(&unit_id), None));
         }
 
         if !out.status.success() {
@@ -1828,8 +1890,11 @@ impl JitSession {
                             exit_code: 74,
                             message: stderr_msg,
                         };
-                        self.record_terminal_failure(&err, Some(&unit_id), Some(call_id));
-                        return Err(err);
+                        return Err(self.record_terminal_failure(
+                            err,
+                            Some(&unit_id),
+                            Some(call_id),
+                        ));
                     }
                 }
             }
@@ -1843,8 +1908,7 @@ impl JitSession {
                     stderr_msg
                 },
             };
-            self.record_terminal_failure(&err, Some(&unit_id), None);
-            return Err(err);
+            return Err(self.record_terminal_failure(err, Some(&unit_id), None));
         }
 
         let Some(comp_row) = sub_rows
@@ -1857,8 +1921,7 @@ impl JitSession {
                 exit_code: 70,
                 message: "dec jit omitted compiled event".to_string(),
             };
-            self.record_terminal_failure(&err, Some(&unit_id), None);
-            return Err(err);
+            return Err(self.record_terminal_failure(err, Some(&unit_id), None));
         };
 
         let Some(code_sha256) = comp_row
@@ -1873,8 +1936,7 @@ impl JitSession {
                 exit_code: 70,
                 message: "missing native code_sha256".to_string(),
             };
-            self.record_terminal_failure(&err, Some(&unit_id), None);
-            return Err(err);
+            return Err(self.record_terminal_failure(err, Some(&unit_id), None));
         };
 
         // Verify deterministic `code_sha256` on warm cache hit (both on-disk manifest and in-session record)!
@@ -1895,8 +1957,7 @@ impl JitSession {
                         prev_code_sha, code_sha256
                     ),
                 };
-                self.record_terminal_failure(&err, Some(&unit_id), None);
-                return Err(err);
+                return Err(self.record_terminal_failure(err, Some(&unit_id), None));
             }
         }
 
@@ -1910,8 +1971,7 @@ impl JitSession {
                 exit_code: 70,
                 message: "dec jit omitted native entered event".to_string(),
             };
-            self.record_terminal_failure(&err, Some(&unit_id), None);
-            return Err(err);
+            return Err(self.record_terminal_failure(err, Some(&unit_id), None));
         };
         if ent_row.get("actual_backend").and_then(JsonValue::as_str) != Some("jit") {
             let err = JitError {
@@ -1920,8 +1980,7 @@ impl JitSession {
                 exit_code: 70,
                 message: "backend did not execute via native jit".to_string(),
             };
-            self.record_terminal_failure(&err, Some(&unit_id), None);
-            return Err(err);
+            return Err(self.record_terminal_failure(err, Some(&unit_id), None));
         }
 
         let Some(ret_row) = sub_rows
@@ -1939,8 +1998,7 @@ impl JitSession {
                 exit_code: 74,
                 message: "dec jit omitted returned event".to_string(),
             };
-            self.record_terminal_failure(&err, Some(&unit_id), Some(call_id));
-            return Err(err);
+            return Err(self.record_terminal_failure(err, Some(&unit_id), Some(call_id)));
         };
 
         let entry_symbol = comp_row
@@ -2177,19 +2235,23 @@ impl JitSession {
 
     fn record_terminal_failure(
         &mut self,
-        err: &JitError,
+        err: JitError,
         unit_id: Option<&str>,
         call_id: Option<u64>,
-    ) {
+    ) -> JitError {
         self.failure_exit = Some(err.exit_code);
         self.mid_events
-            .push(build_failure_event(&self.session_id, err, unit_id, call_id));
+            .push(build_failure_event(&self.session_id, &err, unit_id, call_id));
         if let Some(ep) = self.config.evidence_path.clone() {
             if !self.evidence_flushed {
-                let _ = self.flush_evidence_stream(&ep);
+                let flush_res = self.flush_evidence_stream(&ep);
                 self.evidence_flushed = true;
+                if let Err(flush_err) = flush_res {
+                    return flush_err;
+                }
             }
         }
+        err
     }
 
     fn flush_evidence_stream(&self, dest: &Path) -> Result<(), JitError> {
@@ -2295,6 +2357,7 @@ fn publish_evidence_rows(
     return_count: u64,
     failure_exit: Option<i32>,
 ) -> Result<(), JitError> {
+    validate_evidence_destination(dest)?;
     let mut all_rows = Vec::with_capacity(mid_events.len() + 2);
     all_rows.push(JsonValue::from_entries(vec![
         ("acceptance_id", JsonValue::Str("JIT".to_string())),
@@ -2355,40 +2418,110 @@ fn publish_evidence_rows(
     })
 }
 
-fn validate_evidence_destination(ep: &Path) -> Result<(), JitError> {
-    if ep.exists() && !ep.is_file() {
-        return Err(JitError {
-            phase: "evidence".to_string(),
-            code: "evidence_io".to_string(),
-            exit_code: 73,
-            message: format!("evidence path {} is not a regular file", ep.display()),
-        });
+/// Validates that `dest` is a non-empty regular-file path inside an existing writable directory.
+pub fn validate_output_destination(dest: &Path, label: &str) -> Result<(), String> {
+    let raw_os = dest.as_os_str();
+    let raw_lossy = raw_os.to_string_lossy();
+    if raw_os.is_empty() || dest.file_name().is_none() || raw_lossy.ends_with('/') {
+        return Err(format!(
+            "{} path must not be empty and must name a regular file (got {:?})",
+            label, dest
+        ));
     }
-    let parent = ep
+    if dest.exists() && !dest.is_file() {
+        return Err(format!("{} path {} is not a regular file", label, dest.display()));
+    }
+    let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     if !parent.is_dir() {
-        return Err(JitError {
-            phase: "evidence".to_string(),
-            code: "evidence_io".to_string(),
-            exit_code: 73,
-            message: format!(
-                "evidence parent directory does not exist: {}",
-                parent.display()
-            ),
-        });
+        return Err(format!(
+            "{} parent directory does not exist: {}",
+            label,
+            parent.display()
+        ));
     }
     let seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let probe = parent.join(format!(".cicode-ev-probe-{}-{}", std::process::id(), seq));
-    fs::write(&probe, b"").map_err(|e| JitError {
-        phase: "evidence".to_string(),
-        code: "evidence_io".to_string(),
-        exit_code: 73,
-        message: format!("evidence destination {} is not writable: {}", ep.display(), e),
+    fs::write(&probe, b"").map_err(|e| {
+        format!(
+            "{} destination {} is not writable: {}",
+            label,
+            dest.display(),
+            e
+        )
     })?;
     let _ = fs::remove_file(&probe);
     Ok(())
+}
+
+pub fn validate_evidence_destination(ep: &Path) -> Result<(), JitError> {
+    validate_output_destination(ep, "evidence").map_err(|message| JitError {
+        phase: "evidence".to_string(),
+        code: "evidence_io".to_string(),
+        exit_code: 73,
+        message,
+    })
+}
+
+/// Resolves a path to its normalized canonicalparent + filename key for separate-path collision checks,
+/// catching `./victim.ci` vs `victim.ci`, `..` segments, and symlinked parent directories.
+pub fn normalize_path_for_collision(p: &Path) -> Option<PathBuf> {
+    if p.as_os_str().is_empty() || p.file_name().is_none() || p.to_string_lossy().ends_with('/') {
+        return None;
+    }
+    if p.exists() {
+        if let Ok(canon) = fs::canonicalize(p) {
+            return Some(canon);
+        }
+    }
+    let parent = p
+        .parent()
+        .filter(|par| !par.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let (Ok(canon_parent), Some(fname)) = (fs::canonicalize(parent), p.file_name()) {
+        return Some(canon_parent.join(fname));
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(p)
+    };
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(seg) => parts.push(seg.to_os_string()),
+            std::path::Component::Prefix(pref) => parts.push(pref.as_os_str().to_os_string()),
+        }
+    }
+    let mut existing_prefix = PathBuf::from("/");
+    let mut split_idx = 0;
+    for (idx, seg) in parts.iter().enumerate() {
+        let next = existing_prefix.join(seg);
+        if next.exists() {
+            existing_prefix = next;
+            split_idx = idx + 1;
+        } else {
+            break;
+        }
+    }
+    let mut canon_base = fs::canonicalize(&existing_prefix).unwrap_or(existing_prefix);
+    for seg in &parts[split_idx..] {
+        canon_base.push(seg);
+    }
+    Some(canon_base)
+}
+
+pub fn paths_collide(a: &Path, b: &Path) -> bool {
+    match (normalize_path_for_collision(a), normalize_path_for_collision(b)) {
+        (Some(ka), Some(kb)) => ka == kb,
+        _ => false,
+    }
 }
 
 fn write_early_failure_stream(

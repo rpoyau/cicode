@@ -2053,3 +2053,544 @@ exit 0
         );
     }
 }
+
+#[test]
+fn jit_adversarial_cli_and_collision_regression_controls() {
+    let tmp = TempDirGuard::new("jit-adversarial-regressions");
+    let victim_src = concat!(
+        "use lexicon core\n\n",
+        "scope simple_unit frozen:\n",
+        "    given immutable count x = 5\n",
+        "    step s0:\n",
+        "        verify x >= 0 strictly\n",
+        "        otherwise hold with HOLD_NEG_X\n",
+        "    step s1 after s0:\n",
+        "        compute x + 2 from x + 2\n",
+        "        yielding immutable count y\n",
+        "    emit y\n",
+        "    falsify when:\n",
+        "        y < 0\n"
+    );
+    let victim_ci = tmp.path().join("victim.ci");
+    fs::write(&victim_ci, victim_src).unwrap();
+
+    let fake_ok = tmp.path().join("fake_ok_dec.sh");
+    write_executable_script(
+        &fake_ok,
+        r#"#!/bin/sh
+set -eu
+if [ "$#" -eq 1 ] && [ "$1" = "jit" ]; then
+    echo "usage: dec jit [--evidence <path>] <file.dec>" >&2
+    exit 64
+fi
+SUB_EV=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --evidence)
+            shift
+            SUB_EV="$1"
+            ;;
+        --evidence=*)
+            SUB_EV="${1#--evidence=}"
+            ;;
+    esac
+    shift
+done
+SHA_A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+SHA_C="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+cat <<EOF > "$SUB_EV"
+{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":0,"event":"start","requested_backend":"jit","target_abi":"dec-num-jit-linux-x86_64-v1","process_id":4242,"compiler_sha256":"$SHA_C","runtime_sha256":"$SHA_C"}
+{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":1,"event":"compiled","unit_id":"$SHA_C","entry":"main","code_sha256":"$SHA_A","signature":{"parameters":[],"result":"()"},"sources":[{"path":"main.dec","sha256":"$SHA_C"}]}
+{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":2,"event":"ready","unit_id":"$SHA_C","code_sha256":"$SHA_A","process_id":4242,"target_abi":"dec-num-jit-linux-x86_64-v1"}
+{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":3,"event":"entered","unit_id":"$SHA_C","code_sha256":"$SHA_A","call_id":1,"entry_count":1,"actual_backend":"jit","process_id":4242}
+{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":4,"event":"returned","unit_id":"$SHA_C","call_id":1,"value":{"kind":"unit"}}
+{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":5,"event":"end","status":"ok","exit":0,"entry_count":1,"return_count":1}
+EOF
+exit 0
+"#,
+    );
+
+    let ok_plan_src = format!(
+        r#"{{"units":[{{"id":"u1","file":"{}"}}],"calls":[{{"unit":"u1"}}]}}"#,
+        victim_ci.display()
+    );
+    let ok_plan = tmp.path().join("ok_plan.json");
+    fs::write(&ok_plan, &ok_plan_src).unwrap();
+
+    // =========================================================================
+    // Defect 1.1: Empty `--evidence ""` / directory paths & unswallowed flush_evidence_stream error
+    // =========================================================================
+    let clean_cwd = tmp.path().join("clean_cwd");
+    fs::create_dir_all(&clean_cwd).unwrap();
+
+    for empty_arg in ["", ".", "./"] {
+        let out_empty_jit = Command::new(cicode_bin())
+            .current_dir(&clean_cwd)
+            .args(["jit", "--evidence", empty_arg])
+            .arg(&victim_ci)
+            .output()
+            .unwrap();
+        assert_eq!(out_empty_jit.status.code(), Some(73), "arg={:?}", empty_arg);
+        assert!(
+            String::from_utf8_lossy(&out_empty_jit.stderr).contains("evidence_io"),
+            "arg={:?}",
+            empty_arg
+        );
+
+        let out_empty_sess = Command::new(cicode_bin())
+            .current_dir(&clean_cwd)
+            .args(["jit", "session", "--plan"])
+            .arg(&ok_plan)
+            .args(["--evidence", empty_arg])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_empty_sess.status.code(),
+            Some(73),
+            "session arg={:?}",
+            empty_arg
+        );
+        assert!(String::from_utf8_lossy(&out_empty_sess.stderr).contains("evidence_io"));
+    }
+    assert_eq!(
+        fs::read_dir(&clean_cwd).unwrap().count(),
+        0,
+        "clean_cwd must remain untouched (no .cicode-ev-probe-* artifacts)"
+    );
+
+    for bad_ep in [
+        PathBuf::from(""),
+        PathBuf::from("."),
+        PathBuf::from(format!("{}/", clean_cwd.display())),
+    ] {
+        let err = JitSession::open(JitConfig {
+            dec_bin: Some(fake_ok.clone()),
+            cache_dir: tmp.path().join("cache_bad_ep"),
+            evidence_path: Some(bad_ep.clone()),
+            ..JitConfig::default()
+        })
+        .err()
+        .expect("empty or directory evidence_path must fail");
+        assert_eq!(err.phase, "evidence", "{:?}", bad_ep);
+        assert_eq!(err.code, "evidence_io", "{:?}", bad_ep);
+        assert_eq!(err.exit_code, 73, "{:?}", bad_ep);
+    }
+
+    // `record_terminal_failure` MUST NOT swallow `flush_evidence_stream` failure as exit 65/74!
+    {
+        let vanishing_dir = tmp.path().join("vanishing_admit_dir");
+        fs::create_dir_all(&vanishing_dir).unwrap();
+        let mut sess = JitSession::open(JitConfig {
+            dec_bin: Some(fake_ok.clone()),
+            cache_dir: tmp.path().join("cache_vanish_admit"),
+            evidence_path: Some(vanishing_dir.join("ev.jsonl")),
+            ..JitConfig::default()
+        })
+        .unwrap();
+        fs::remove_dir_all(&vanishing_dir).unwrap();
+        let err = sess
+            .admit(&tmp.path().join("does_not_exist.ci"))
+            .expect_err("admit must fail and surface evidence_io when parent dir vanished");
+        assert_eq!(err.phase, "evidence");
+        assert_eq!(err.code, "evidence_io");
+        assert_eq!(
+            err.exit_code, 73,
+            "evidence_io must NOT be masked as compile exit 65"
+        );
+    }
+    {
+        let fake_trap = tmp.path().join("fake_trap_dec.sh");
+        write_executable_script(
+            &fake_trap,
+            "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"jit\" ]; then echo 'usage: dec jit <file.dec>' >&2; exit 64; fi\necho 'runtime boom' >&2\nexit 74\n",
+        );
+        let vanishing_dir2 = tmp.path().join("vanishing_invoke_dir");
+        fs::create_dir_all(&vanishing_dir2).unwrap();
+        let mut sess = JitSession::open(JitConfig {
+            dec_bin: Some(fake_trap),
+            cache_dir: tmp.path().join("cache_vanish_invoke"),
+            evidence_path: Some(vanishing_dir2.join("ev.jsonl")),
+            ..JitConfig::default()
+        })
+        .unwrap();
+        let h = sess.admit(&victim_ci).unwrap();
+        fs::remove_dir_all(&vanishing_dir2).unwrap();
+        let err = sess
+            .invoke(&h, &[])
+            .expect_err("invoke failure with vanished evidence dir must surface exit 73");
+        assert_eq!(err.phase, "evidence");
+        assert_eq!(err.code, "evidence_io");
+        assert_eq!(
+            err.exit_code, 73,
+            "evidence_io must NOT be masked as execute exit 74"
+        );
+    }
+
+    // =========================================================================
+    // Defect 1.2: `--flag=value` syntax, `--evidence=`, and duplicate `--evidence` rejection
+    // =========================================================================
+    let cat_json = tmp.path().join("empty_catalog.json");
+    let cat_src = r#"{"schema":"cicode.compact.catalog.v1","domains":[],"measures":[]}"#;
+    fs::write(&cat_json, cat_src).unwrap();
+    let setup_json = tmp.path().join("dummy_setup.json");
+    let setup_src = r#"{"r05_q4":{"model":"four-bit cube with single-axis flips","axes":[0,1,2,3],"origin_vertex":0,"initial_incoming_axis":null,"window_steps":[0,4],"cases":{"incoming_axis_memory":"exclude immediate reversal","immediate_reversal_control":"allow immediate reversal"},"path_law":"uniform over admissible axes at every step","observable":"Hamming weight of the final vertex","shell_order":[0,1,2,3,4]}}"#;
+    fs::write(&setup_json, setup_src).unwrap();
+    let stage_dir_eq = tmp.path().join("stage_eq");
+    fs::create_dir_all(&stage_dir_eq).unwrap();
+    let lex_dir_eq = tmp.path().join("lex_eq");
+    fs::create_dir_all(&lex_dir_eq).unwrap();
+    let aod_root_eq = tmp.path().join("aod_eq");
+    fs::create_dir_all(&aod_root_eq).unwrap();
+    let cache_dir_eq = tmp.path().join("cache_eq");
+    let ev_eq = tmp.path().join("ok_equals.jsonl");
+
+    let out_eq_jit = Command::new(cicode_bin())
+        .arg("jit")
+        .arg("--target=dec-pure")
+        .arg(format!("--dec-bin={}", fake_ok.display()))
+        .arg(format!("--cache-dir={}", cache_dir_eq.display()))
+        .arg(format!("--aod-root={}", aod_root_eq.display()))
+        .arg(format!("--stage-dir={}", stage_dir_eq.display()))
+        .arg(format!("--catalog={}", cat_json.display()))
+        .arg(format!("--setup={}", setup_json.display()))
+        .arg(format!("--lexicon-dir={}", lex_dir_eq.display()))
+        .arg("--operand=x=9")
+        .arg("--repeat=2")
+        .arg(format!("--evidence={}", ev_eq.display()))
+        .arg(&victim_ci)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_eq_jit.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_eq_jit.stderr)
+    );
+    let eq_rows = assert_valid_jit_witness(&ev_eq, "ok", 0);
+    assert_eq!(
+        eq_rows
+            .last()
+            .unwrap()
+            .get("entry_count")
+            .and_then(JsonValue::as_int),
+        Some(2)
+    );
+
+    let ev_sess_eq = tmp.path().join("ok_sess_equals.jsonl");
+    let rep_sess_eq = tmp.path().join("ok_sess_report.json");
+    let out_eq_sess = Command::new(cicode_bin())
+        .args(["jit", "session"])
+        .arg(format!("--plan={}", ok_plan.display()))
+        .arg(format!("--dec-bin={}", fake_ok.display()))
+        .arg(format!("--cache-dir={}", tmp.path().join("cache_sess_eq").display()))
+        .arg(format!("--aod-root={}", aod_root_eq.display()))
+        .arg(format!("--evidence={}", ev_sess_eq.display()))
+        .arg(format!("--output={}", rep_sess_eq.display()))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_eq_sess.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_eq_sess.stderr)
+    );
+    assert_valid_jit_witness(&ev_sess_eq, "ok", 0);
+    let rep_doc = parse_json(&fs::read_to_string(&rep_sess_eq).unwrap()).unwrap();
+    assert_eq!(
+        rep_doc.get("schema").and_then(JsonValue::as_str),
+        Some("cicode.jit.session_report.v1")
+    );
+
+    // `--evidence=` (empty after `=`) MUST fail closed with exit 73 (`evidence_io`)!
+    for args_slice in [
+        vec![
+            "jit".to_string(),
+            "--evidence=".to_string(),
+            victim_ci.display().to_string(),
+        ],
+        vec![
+            "jit".to_string(),
+            "--evidence=".to_string(),
+            "--unknown-flag".to_string(),
+        ],
+        vec![
+            "jit".to_string(),
+            "session".to_string(),
+            format!("--plan={}", ok_plan.display()),
+            "--evidence=".to_string(),
+        ],
+    ] {
+        let out_eq_empty = Command::new(cicode_bin())
+            .current_dir(&clean_cwd)
+            .args(&args_slice)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_eq_empty.status.code(),
+            Some(73),
+            "args={:?}",
+            args_slice
+        );
+        assert!(String::from_utf8_lossy(&out_eq_empty.stderr).contains("evidence_io"));
+    }
+
+    // Duplicate `--evidence` MUST fail closed with exit 64 (`usage / invalid_arguments`)
+    // WITHOUT creating or writing to either `dup_a.jsonl` or `dup_b.jsonl`!
+    let dup_a = tmp.path().join("dup_a.jsonl");
+    let dup_b = tmp.path().join("dup_b.jsonl");
+    for dup_args in [
+        vec![
+            "jit".to_string(),
+            "--evidence".to_string(),
+            dup_a.display().to_string(),
+            "--evidence".to_string(),
+            dup_b.display().to_string(),
+            victim_ci.display().to_string(),
+        ],
+        vec![
+            "jit".to_string(),
+            format!("--evidence={}", dup_a.display()),
+            format!("--evidence={}", dup_b.display()),
+            victim_ci.display().to_string(),
+        ],
+        vec![
+            "jit".to_string(),
+            "--evidence".to_string(),
+            dup_a.display().to_string(),
+            format!("--evidence={}", dup_b.display()),
+            victim_ci.display().to_string(),
+        ],
+        vec![
+            "jit".to_string(),
+            "--unknown-flag".to_string(),
+            "--evidence".to_string(),
+            dup_a.display().to_string(),
+            "--evidence".to_string(),
+            dup_b.display().to_string(),
+        ],
+        vec![
+            "jit".to_string(),
+            "session".to_string(),
+            format!("--plan={}", ok_plan.display()),
+            "--evidence".to_string(),
+            dup_a.display().to_string(),
+            format!("--evidence={}", dup_b.display()),
+        ],
+    ] {
+        let out_dup = Command::new(cicode_bin()).args(&dup_args).output().unwrap();
+        assert_eq!(out_dup.status.code(), Some(64), "args={:?}", dup_args);
+        assert!(
+            String::from_utf8_lossy(&out_dup.stderr).contains("invalid_arguments"),
+            "args={:?}",
+            dup_args
+        );
+        assert!(
+            !dup_a.exists() && !dup_b.exists(),
+            "duplicate --evidence must NEVER create ambiguous witness files ({:?})",
+            dup_args
+        );
+    }
+
+    // Unknown subcommand-crossed flags (`-o` in `jit`, `-t` in `jit session`) before `--evidence` still emit 3-row witness!
+    let cross_jit_ev = tmp.path().join("cross_jit_o.jsonl");
+    let out_cross_jit = Command::new(cicode_bin())
+        .args(["jit", "-o", "--evidence"])
+        .arg(&cross_jit_ev)
+        .arg(&victim_ci)
+        .output()
+        .unwrap();
+    assert_eq!(out_cross_jit.status.code(), Some(64));
+    assert_eq!(
+        assert_valid_jit_witness(&cross_jit_ev, "error", 64).len(),
+        3
+    );
+
+    let cross_sess_ev = tmp.path().join("cross_sess_t.jsonl");
+    let out_cross_sess = Command::new(cicode_bin())
+        .args(["jit", "session", "-t", "--evidence"])
+        .arg(&cross_sess_ev)
+        .output()
+        .unwrap();
+    assert_eq!(out_cross_sess.status.code(), Some(64));
+    assert_eq!(
+        assert_valid_jit_witness(&cross_sess_ev, "error", 64).len(),
+        3
+    );
+
+    // =========================================================================
+    // Defect 1.3: Separate-path collision guards (protecting inputs & outputs)
+    // =========================================================================
+    for col_args in [
+        vec!["jit", "victim.ci", "--evidence", "victim.ci"],
+        vec!["jit", "victim.ci", "--evidence=./victim.ci"],
+        vec![
+            "jit",
+            "victim.ci",
+            "--evidence",
+            "./victim.ci",
+            "--unknown-flag",
+        ],
+        vec![
+            "jit",
+            "victim.ci",
+            "--catalog",
+            "empty_catalog.json",
+            "--evidence=./empty_catalog.json",
+        ],
+        vec![
+            "jit",
+            "victim.ci",
+            "--setup=dummy_setup.json",
+            "--evidence",
+            "./dummy_setup.json",
+        ],
+        vec![
+            "jit",
+            "session",
+            "--plan",
+            "ok_plan.json",
+            "--evidence",
+            "./ok_plan.json",
+        ],
+        vec![
+            "jit",
+            "session",
+            "--plan=ok_plan.json",
+            "--evidence=./ok_plan.json",
+            "--unknown-flag",
+        ],
+        vec![
+            "jit",
+            "session",
+            "--plan=ok_plan.json",
+            "--evidence=./victim.ci",
+        ],
+    ] {
+        let out_col = Command::new(cicode_bin())
+            .current_dir(tmp.path())
+            .args(&col_args)
+            .output()
+            .unwrap();
+        assert_eq!(out_col.status.code(), Some(73), "col_args={:?}", col_args);
+        assert!(
+            String::from_utf8_lossy(&out_col.stderr).contains("evidence_io"),
+            "col_args={:?}",
+            col_args
+        );
+        assert_eq!(
+            fs::read_to_string(&victim_ci).unwrap(),
+            victim_src,
+            "victim.ci clobbered by {:?}",
+            col_args
+        );
+        assert_eq!(
+            fs::read_to_string(&ok_plan).unwrap(),
+            ok_plan_src,
+            "ok_plan.json clobbered by {:?}",
+            col_args
+        );
+        assert_eq!(fs::read_to_string(&cat_json).unwrap(), cat_src);
+        assert_eq!(fs::read_to_string(&setup_json).unwrap(), setup_src);
+    }
+
+    // Library-level `JitSession::admit` collision guard + `Drop` safety (`victim.ci` untouched even on drop)!
+    {
+        let mut sess = JitSession::open(JitConfig {
+            dec_bin: Some(fake_ok.clone()),
+            cache_dir: tmp.path().join("cache_lib_col"),
+            evidence_path: Some(victim_ci.clone()),
+            ..JitConfig::default()
+        })
+        .unwrap();
+        let err = sess
+            .admit(&victim_ci)
+            .expect_err("admitting ci_path == evidence_path must fail with exit 73");
+        assert_eq!(err.phase, "evidence");
+        assert_eq!(err.code, "evidence_io");
+        assert_eq!(err.exit_code, 73);
+        drop(sess);
+        assert_eq!(
+            fs::read_to_string(&victim_ci).unwrap(),
+            victim_src,
+            "Drop for JitSession must NOT clobber colliding victim.ci"
+        );
+    }
+
+    // `jit session --evidence same.jsonl -o ./same.jsonl` (and `--output=same.jsonl`) -> exit 73 before creating `same.jsonl`!
+    let same_jsonl = tmp.path().join("same.jsonl");
+    for out_flag in [
+        vec!["-o".to_string(), "./same.jsonl".to_string()],
+        vec!["--output=same.jsonl".to_string()],
+    ] {
+        let mut cmd = Command::new(cicode_bin());
+        cmd.current_dir(tmp.path())
+            .args(["jit", "session", "--plan=ok_plan.json"])
+            .arg(format!("--dec-bin={}", fake_ok.display()))
+            .arg("--evidence=same.jsonl")
+            .args(&out_flag);
+        let out_same = cmd.output().unwrap();
+        assert_eq!(out_same.status.code(), Some(73), "out_flag={:?}", out_flag);
+        assert!(String::from_utf8_lossy(&out_same.stderr).contains("evidence_io"));
+        assert!(
+            !same_jsonl.exists(),
+            "colliding same.jsonl must not be written"
+        );
+    }
+
+    // =========================================================================
+    // Defect 1.4: Pre-validated `-o <output_path>` before session open & no post-close `?` exit 2
+    // =========================================================================
+    let bad_out_ev = tmp.path().join("bad_out_ev.jsonl");
+    let bad_out_rep = tmp.path().join("no_such_dir").join("rep.json");
+    let out_bad_rep = Command::new(cicode_bin())
+        .args(["jit", "session", "--plan"])
+        .arg(&ok_plan)
+        .arg("--dec-bin")
+        .arg(&fake_ok)
+        .arg("--evidence")
+        .arg(&bad_out_ev)
+        .arg("-o")
+        .arg(&bad_out_rep)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_bad_rep.status.code(),
+        Some(64),
+        "unwritable -o parent dir must fail cleanly (exit 64), NEVER exit 2 after status:ok"
+    );
+    let bad_out_rows = assert_valid_jit_witness(&bad_out_ev, "error", 64);
+    assert_eq!(bad_out_rows.len(), 3);
+    assert_eq!(
+        bad_out_rows[1].get("phase").and_then(JsonValue::as_str),
+        Some("usage")
+    );
+    assert_eq!(
+        bad_out_rows[1].get("code").and_then(JsonValue::as_str),
+        Some("invalid_arguments")
+    );
+
+    // `-o` colliding with `--plan` or unit input (`./ok_plan.json` / `./victim.ci`) -> exit 64 + error witness, inputs untouched!
+    for (idx, col_out_rel) in ["./ok_plan.json", "./victim.ci", ""].into_iter().enumerate() {
+        let col_out_ev = tmp.path().join(format!("col_out_ev_{}.jsonl", idx));
+        let out_col_rep = Command::new(cicode_bin())
+            .current_dir(tmp.path())
+            .args(["jit", "session", "--plan", "ok_plan.json", "--dec-bin"])
+            .arg(&fake_ok)
+            .arg("--evidence")
+            .arg(&col_out_ev)
+            .arg(format!("--output={}", col_out_rel))
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_col_rep.status.code(),
+            Some(64),
+            "col_out_rel={:?}",
+            col_out_rel
+        );
+        let rows = assert_valid_jit_witness(&col_out_ev, "error", 64);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(fs::read_to_string(&ok_plan).unwrap(), ok_plan_src);
+        assert_eq!(fs::read_to_string(&victim_ci).unwrap(), victim_src);
+    }
+}
+

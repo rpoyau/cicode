@@ -39,8 +39,8 @@ jobs:
           cargo run --release --offline --bin cicode -- compile --target aod-dec examples/02_q4_hinge_walk_audit.ci > /dev/null
       - name: Bootstrap pinned upstream rpoyau/aod dec and run live dec-aot + JitSession conformance
         env:
-          AOD_COMMIT: "72877096dbc1b6758283ce70a4255c2279e4f683"
-          MANUAL2_COMMIT: "506fe6e3ca8a523b6a5db9103cd84ff8f4f6b598"
+          AOD_COMMIT: "39e347812379c99a45f26601a0ec66b73b7fc568"
+          MANUAL2_COMMIT: "dfd24e6f8a4cdf1cc2fd98ea86a2f98fa6e07bba"
           RUSTFLAGS: "-D warnings"
         run: |
           rm -rf /tmp/aod-upstream /tmp/manual2-upstream /tmp/aod-dec-seed /tmp/aod-dec-seed-target /tmp/dec-seed-linux-x86_64 /tmp/dec-bin
