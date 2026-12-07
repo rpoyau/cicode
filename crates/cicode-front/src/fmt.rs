@@ -1,7 +1,8 @@
 use cicode_core::dag::StepMode;
 
 use crate::ast::{
-    ActionClause, BindingDecl, ChainJoin, GivenDecl, NounBody, Program, ScopeDecl, StepDecl, Stmt,
+    ActionClause, BinaryOp, BindingDecl, ChainJoin, Expr, GivenDecl, NounBody, Program, ScopeDecl,
+    StepDecl, Stmt,
 };
 
 /// Canonical idempotent `.ci` formatter (`format_program(parse(format_program(p))) == format_program(p)`).
@@ -33,7 +34,11 @@ pub fn format_program(program: &Program) -> String {
     for nd in &program.noun_defs {
         match &nd.body {
             NounBody::Alias(ex) => {
-                out.push_str(&format!("define noun {} = {}\n\n", nd.name, ex.to_canonical_string()));
+                out.push_str(&format!(
+                    "define noun {} = {}\n\n",
+                    nd.name,
+                    ex.to_canonical_string()
+                ));
             }
             NounBody::Fields(fields) => {
                 out.push_str(&format!("define noun {}:\n", nd.name));
@@ -48,7 +53,10 @@ pub fn format_program(program: &Program) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        out.push_str(&format!("declaration {} version {}:\n", decl.semantic_id, decl.version));
+        out.push_str(&format!(
+            "declaration {} version {}:\n",
+            decl.semantic_id, decl.version
+        ));
         out.push_str(&format!(
             "    owner repository \"{}\" commit \"{}\" tree \"{}\"\n",
             decl.owner.repository, decl.owner.commit, decl.owner.tree
@@ -228,18 +236,36 @@ fn format_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
     }
 }
 
+fn format_clause_slot_expr(expr: &Expr, allow_logic_and_in: bool) -> String {
+    let rendered = expr.to_canonical_string();
+    if !allow_logic_and_in
+        && matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::And | BinaryOp::Or | BinaryOp::In,
+                ..
+            }
+        )
+    {
+        format!("({})", rendered)
+    } else {
+        rendered
+    }
+}
+
 fn format_action_clause(cl: &ActionClause, pad: &str, out: &mut String) {
+    let allow_dobj_logic = matches!(cl.verb.as_str(), "verify" | "require" | "falsify");
     out.push_str(pad);
     out.push_str(&cl.verb);
     if let Some(dobj) = &cl.direct_object {
         out.push(' ');
-        out.push_str(&dobj.to_canonical_string());
+        out.push_str(&format_clause_slot_expr(dobj, allow_dobj_logic));
     }
     for (prep, arg) in &cl.prepositions {
         out.push(' ');
         out.push_str(prep);
         out.push(' ');
-        out.push_str(&arg.to_canonical_string());
+        out.push_str(&format_clause_slot_expr(arg, false));
     }
     for adv in &cl.adverbs {
         out.push(' ');
@@ -249,7 +275,7 @@ fn format_action_clause(cl: &ActionClause, pad: &str, out: &mut String) {
     if let Some((code, carrying)) = &cl.otherwise_hold {
         out.push_str(&format!("{}otherwise hold with {}", pad, code));
         if let Some(c) = carrying {
-            out.push_str(&format!(" carrying {}", c.to_canonical_string()));
+            out.push_str(&format!(" carrying {}", format_clause_slot_expr(c, false)));
         }
         out.push('\n');
     }
@@ -269,4 +295,88 @@ fn format_binding(b: &BindingDecl) -> String {
     s.push(' ');
     s.push_str(&b.name);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use cicode_core::lexicon::LexiconRegistry;
+
+    use crate::ast::scope_semantic_sha256;
+    use crate::checker::check_source;
+    use crate::fmt::format_program;
+
+    #[test]
+    fn precedence_distinct_hashes_and_idempotent_clause_logic_roundtrip() {
+        let reg = LexiconRegistry::with_builtins().unwrap();
+
+        let src_neg_group = concat!(
+            "use lexicon core\n",
+            "scope s frozen:\n",
+            "    given immutable count k = 1\n",
+            "    step s1:\n",
+            "        verify k == 1 strictly\n",
+            "        otherwise hold with HOLD_BAD_K\n",
+            "        then\n",
+            "        derive from -(3 + 4)\n",
+            "        yielding immutable count y\n",
+            "    emit y\n",
+            "    falsify when:\n",
+            "        k != 1\n"
+        );
+        let src_neg_lit = src_neg_group.replace("-(3 + 4)", "(-3) + 4");
+        let c1 = check_source("a.ci", src_neg_group, &reg, true);
+        let c2 = check_source("b.ci", &src_neg_lit, &reg, true);
+        assert!(c1.rubric.is_converged(), "{:?}", c1.diagnostics);
+        assert!(c2.rubric.is_converged(), "{:?}", c2.diagnostics);
+        assert_ne!(
+            scope_semantic_sha256(&c1.program.scopes[0]),
+            scope_semantic_sha256(&c2.program.scopes[0])
+        );
+        assert_ne!(c1.dags[0].graph_sha256, c2.dags[0].graph_sha256);
+
+        let complex_src = concat!(
+            "use lexicon core\n",
+            "define noun box_pair:\n",
+            "    f: count\n\n",
+            "scope roundtrip frozen:\n",
+            "    given immutable count k = 1\n",
+            "    given immutable box_pair a\n",
+            "    given immutable box_pair b\n",
+            "    step s1:\n",
+            "        derive from (k == 1 and k == 1)\n",
+            "        yielding immutable verdict v1\n",
+            "        then\n",
+            "        derive from (k == 1 or k == 2)\n",
+            "        yielding immutable verdict v2\n",
+            "        then\n",
+            "        compute from -(3 + 4) - (5 - 2)\n",
+            "        yielding immutable count v3\n",
+            "        then\n",
+            "        compute from (a + b).f + (-a).f\n",
+            "        yielding immutable count v4\n",
+            "        then\n",
+            "        verify not (k == 1 and k == 2) strictly\n",
+            "        otherwise hold with HOLD_LOGIC carrying (k == 1 and k == 1)\n",
+            "    emit v1, v2, v3, v4\n",
+            "    falsify when:\n",
+            "        not (k == 1)\n"
+        );
+        let r1 = check_source("rt.ci", complex_src, &reg, true);
+        assert!(r1.rubric.is_converged(), "{:?}", r1.diagnostics);
+        let fmt1 = format_program(&r1.program);
+        let r2 = check_source("rt_fmt.ci", &fmt1, &reg, true);
+        assert!(
+            r2.rubric.is_converged(),
+            "formatted failed check: {:?}\n{}",
+            r2.diagnostics,
+            fmt1
+        );
+        let fmt2 = format_program(&r2.program);
+        assert_eq!(fmt1, fmt2);
+        assert_eq!(
+            scope_semantic_sha256(&r1.program.scopes[0]),
+            scope_semantic_sha256(&r2.program.scopes[0])
+        );
+        assert_eq!(r1.dags[0].graph_sha256, r2.dags[0].graph_sha256);
+    }
 }

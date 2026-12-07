@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use cicode_core::json::{parse_json, JsonValue};
+use cicode_core::json::{JsonValue, parse_json};
 use cicode_core::sha256::sha256_hex;
 
 pub const MANUAL_SOURCE_MAP_SCHEMA: &str = "cicode.manual.source-map.v1";
@@ -26,7 +26,11 @@ pub struct CompactCompileError {
 
 impl fmt::Display for CompactCompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}: {}: {}", self.line, self.column, self.code, self.message)
+        write!(
+            f,
+            "{}:{}: {}: {}",
+            self.line, self.column, self.code, self.message
+        )
     }
 }
 
@@ -236,7 +240,10 @@ impl CompactCatalog {
                 });
             }
             if setups.is_empty() {
-                return Err(format!("domain '{}' must declare at least one setup binding", name));
+                return Err(format!(
+                    "domain '{}' must declare at least one setup binding",
+                    name
+                ));
             }
             if domains.contains_key(&name) {
                 return Err(format!("duplicate domain '{}' in compact catalog", name));
@@ -477,7 +484,9 @@ impl SourceIndex {
     }
 
     fn location(&self, char_offset: usize) -> (usize, usize) {
-        let line = self.line_starts.partition_point(|&start| start <= char_offset);
+        let line = self
+            .line_starts
+            .partition_point(|&start| start <= char_offset);
         let col = char_offset - self.line_starts[line - 1] + 1;
         (line, col)
     }
@@ -527,10 +536,24 @@ pub fn expand_compact_bytes(
 }
 
 fn starts_with_use_timeline(source: &str) -> bool {
-    let mut it = source.split_whitespace();
-    let first = it.next().map(|s| s.to_ascii_lowercase());
-    let second = it.next().map(|s| s.trim_end_matches('.').to_ascii_lowercase());
-    matches!((first.as_deref(), second.as_deref()), (Some("use"), Some("timeline")))
+    let mut words = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for tok in trimmed.split_whitespace() {
+            let clean = tok.trim_end_matches('.');
+            if !clean.is_empty() {
+                words.push(clean.to_ascii_lowercase());
+                if words.len() >= 2 {
+                    return words[0] == "use" && words[1] == "timeline";
+                }
+            }
+        }
+        break;
+    }
+    false
 }
 
 fn tokenize_manual(
@@ -592,7 +615,10 @@ struct ManualParser<'a> {
 }
 
 impl<'a> ManualParser<'a> {
-    fn phrase(&mut self, alternatives: &[String]) -> Result<(String, (usize, usize)), CompactCompileError> {
+    fn phrase(
+        &mut self,
+        alternatives: &[String],
+    ) -> Result<(String, (usize, usize)), CompactCompileError> {
         let start = self.tokens[self.pos].start;
         let mut candidates: Vec<(&String, Vec<&str>)> = alternatives
             .iter()
@@ -625,17 +651,26 @@ impl<'a> ManualParser<'a> {
             self.pos += 1;
 
             // Check if any longer candidate can continue matching lookahead tokens.
-            let next_tok_val = self.tokens.get(self.pos).map(|t| t.value.as_str()).unwrap_or("");
-            let longer_matches = candidates
-                .iter()
-                .any(|(_, words)| words.len() > depth + 1 && words.get(depth + 1) == Some(&next_tok_val));
+            let next_tok_val = self
+                .tokens
+                .get(self.pos)
+                .map(|t| t.value.as_str())
+                .unwrap_or("");
+            let longer_matches = candidates.iter().any(|(_, words)| {
+                words.len() > depth + 1 && words.get(depth + 1) == Some(&next_tok_val)
+            });
             if !longer_matches {
-                if let Some((phrase, _)) = candidates.iter().find(|(_, words)| words.len() == depth + 1) {
+                if let Some((phrase, _)) = candidates
+                    .iter()
+                    .find(|(_, words)| words.len() == depth + 1)
+                {
                     return Ok(((*phrase).clone(), (start, tok_end)));
                 }
             }
         }
-        Err(self.index.error("syntax", start, "grammar table is inconsistent".to_string()))
+        Err(self
+            .index
+            .error("syntax", start, "grammar table is inconsistent".to_string()))
     }
 }
 
@@ -716,7 +751,11 @@ fn expand_manual_source(
             ));
         }
 
-        let Some(matched_setup) = matching_subject.iter().copied().find(|s| s.interval == interval) else {
+        let Some(matched_setup) = matching_subject
+            .iter()
+            .copied()
+            .find(|s| s.interval == interval)
+        else {
             let expected_int = &matching_subject[0].interval;
             return Err(index.error(
                 "binding",
@@ -782,12 +821,18 @@ fn expand_manual_source(
         let number = idx + 1;
         let m_entry = catalog.measures.get(&obs.measure).expect("measure");
         let node = format!("observation_{}", number);
-        lines.push(format!("    step {} passively after {}:", node, predecessor));
+        lines.push(format!(
+            "    step {} passively after {}:",
+            node, predecessor
+        ));
         lines.push(format!(
             "        observe setup on \"{}\" passively without-back-reaction",
             m_entry.metric_id
         ));
-        lines.push(format!("        yielding immutable report result_{}", number));
+        lines.push(format!(
+            "        yielding immutable report result_{}",
+            number
+        ));
         lines.push(String::new());
         let expanded_ci_line = lines.len() - 2;
         predecessor = node.clone();
@@ -817,7 +862,10 @@ fn expand_manual_source(
             ("operand_spans", operand_spans),
             (
                 "operation",
-                JsonValue::Str(format!("local::{}::{}", chosen_setup.module, m_entry.operation)),
+                JsonValue::Str(format!(
+                    "local::{}::{}",
+                    chosen_setup.module, m_entry.operation
+                )),
             ),
             ("source_span", span_json((obs.start, obs.end))),
             ("subject", JsonValue::Str(obs.subject.clone())),
@@ -825,7 +873,9 @@ fn expand_manual_source(
         ]));
     }
 
-    let emit_list: Vec<String> = (1..=entries.len()).map(|n| format!("result_{}", n)).collect();
+    let emit_list: Vec<String> = (1..=entries.len())
+        .map(|n| format!("result_{}", n))
+        .collect();
     lines.push(format!("    emit {}", emit_list.join(", ")));
     lines.push(String::new());
     lines.push("    falsify when:".to_string());
@@ -838,7 +888,10 @@ fn expand_manual_source(
         ("expanded_ci_sha256", JsonValue::Str(expanded_sha)),
         ("manual", JsonValue::Str(manual_name.clone())),
         ("observations", JsonValue::Array(entries)),
-        ("schema", JsonValue::Str(MANUAL_SOURCE_MAP_SCHEMA.to_string())),
+        (
+            "schema",
+            JsonValue::Str(MANUAL_SOURCE_MAP_SCHEMA.to_string()),
+        ),
         ("source_sha256", JsonValue::Str(source_sha256.to_string())),
         (
             "span_convention",
@@ -847,7 +900,9 @@ fn expand_manual_source(
     ]);
 
     Ok(CompactExpansion {
-        kind: CompactProfileKind::Manual { manual: manual_name },
+        kind: CompactProfileKind::Manual {
+            manual: manual_name,
+        },
         expanded_source,
         source_map,
     })
@@ -867,8 +922,14 @@ pub fn attach_manual_backend_provenance(
     let Some(JsonValue::Object(root)) = Some(source_map) else {
         return Err("source_map must be a JSON object".to_string());
     };
-    root.insert("graph_sha256".to_string(), JsonValue::Str(graph_sha256.to_string()));
-    root.insert("dag_sha256".to_string(), JsonValue::Str(sha256_hex(dag_bytes)));
+    root.insert(
+        "graph_sha256".to_string(),
+        JsonValue::Str(graph_sha256.to_string()),
+    );
+    root.insert(
+        "dag_sha256".to_string(),
+        JsonValue::Str(sha256_hex(dag_bytes)),
+    );
     root.insert(
         "dec_sha256".to_string(),
         JsonValue::Str(sha256_hex(dec_source.as_bytes())),
@@ -887,7 +948,10 @@ pub fn attach_manual_backend_provenance(
                 .find(|&i| dec_lines[i].trim_end().ends_with(&target_suffix))
                 .ok_or_else(|| format!("missing expected native call: {}", symbol))?;
             if let JsonValue::Object(obj) = item {
-                obj.insert("generated_line".to_string(), JsonValue::Int((found + 1) as i128));
+                obj.insert(
+                    "generated_line".to_string(),
+                    JsonValue::Int((found + 1) as i128),
+                );
             }
             prior = found + 1;
         }
@@ -995,40 +1059,52 @@ fn expand_timeline_source(
     let tokens = tokenize_timeline(&index)?;
     let mut pos = 0usize;
 
-    let expect_word = |pos: &mut usize, expected: &str| -> Result<(usize, usize), CompactCompileError> {
-        let tok = &tokens[*pos];
-        if tok.value == expected {
-            *pos += 1;
-            Ok((tok.start, tok.end))
-        } else {
-            let got = if tok.value.is_empty() {
-                "end of input"
-            } else {
-                tok.value.as_str()
-            };
-            Err(index.error("syntax", tok.start, format!("expected {}, got {}", expected, got)))
-        }
-    };
-
-    let expect_ident = |pos: &mut usize, role: &str| -> Result<(String, (usize, usize)), CompactCompileError> {
-        let tok = &tokens[*pos];
-        if !tok.value.is_empty()
-            && tok.value != "."
-            && tok.value != ","
-            && tok.value.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        {
-            *pos += 1;
-            Ok((tok.value.clone(), (tok.start, tok.end)))
-        } else {
-            Err(index.error("syntax", tok.start, format!("expected {} identifier", role)))
-        }
-    };
-
-    let parse_whole_nonneg =
-        |pos: &mut usize, role: &str, min_val: i128| -> Result<(i128, (usize, usize)), CompactCompileError> {
+    let expect_word =
+        |pos: &mut usize, expected: &str| -> Result<(usize, usize), CompactCompileError> {
             let tok = &tokens[*pos];
-            if tok.value.contains('/') || tok.value.contains('.') {
-                return Err(index.error(
+            if tok.value == expected {
+                *pos += 1;
+                Ok((tok.start, tok.end))
+            } else {
+                let got = if tok.value.is_empty() {
+                    "end of input"
+                } else {
+                    tok.value.as_str()
+                };
+                Err(index.error(
+                    "syntax",
+                    tok.start,
+                    format!("expected {}, got {}", expected, got),
+                ))
+            }
+        };
+
+    let expect_ident =
+        |pos: &mut usize, role: &str| -> Result<(String, (usize, usize)), CompactCompileError> {
+            let tok = &tokens[*pos];
+            if !tok.value.is_empty()
+                && tok.value != "."
+                && tok.value != ","
+                && tok
+                    .value
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                *pos += 1;
+                Ok((tok.value.clone(), (tok.start, tok.end)))
+            } else {
+                Err(index.error("syntax", tok.start, format!("expected {} identifier", role)))
+            }
+        };
+
+    let parse_whole_nonneg = |pos: &mut usize,
+                              role: &str,
+                              min_val: i128|
+     -> Result<(i128, (usize, usize)), CompactCompileError> {
+        let tok = &tokens[*pos];
+        if tok.value.contains('/') || tok.value.contains('.') {
+            return Err(index.error(
                     "FractionalRecurrenceForbidden",
                     tok.start,
                     format!(
@@ -1036,25 +1112,25 @@ fn expand_timeline_source(
                         tok.value, role
                     ),
                 ));
-            }
-            let val: i128 = tok.value.parse().map_err(|_| {
-                index.error(
-                    "syntax",
-                    tok.start,
-                    format!("expected whole integer for {}, got {:?}", role, tok.value),
-                )
-            })?;
-            if val < min_val {
-                return Err(index.error(
-                    "binding",
-                    tok.start,
-                    format!("{} must be >= {}, got {}", role, min_val, val),
-                ));
-            }
-            let span = (tok.start, tok.end);
-            *pos += 1;
-            Ok((val, span))
-        };
+        }
+        let val: i128 = tok.value.parse().map_err(|_| {
+            index.error(
+                "syntax",
+                tok.start,
+                format!("expected whole integer for {}, got {:?}", role, tok.value),
+            )
+        })?;
+        if val < min_val {
+            return Err(index.error(
+                "binding",
+                tok.start,
+                format!("{} must be >= {}, got {}", role, min_val, val),
+            ));
+        }
+        let span = (tok.start, tok.end);
+        *pos += 1;
+        Ok((val, span))
+    };
 
     // Header: `use timeline <context>.`
     expect_word(&mut pos, "use")?;
@@ -1103,7 +1179,10 @@ fn expand_timeline_source(
                         return Err(index.error(
                             "syntax",
                             tokens[pos].start,
-                            format!("expected 'reference' or 'event' after 'bind', got {:?}", other),
+                            format!(
+                                "expected 'reference' or 'event' after 'bind', got {:?}",
+                                other
+                            ),
                         ));
                     }
                 }
@@ -1117,7 +1196,10 @@ fn expand_timeline_source(
                     return Err(index.error(
                         "UnresolvedReference",
                         ev_span.0,
-                        format!("event {} is not bound in timeline context '{}'", ev_id, context_name),
+                        format!(
+                            "event {} is not bound in timeline context '{}'",
+                            ev_id, context_name
+                        ),
                     ));
                 }
                 expect_word(&mut pos, "every")?;
@@ -1228,11 +1310,20 @@ fn expand_timeline_source(
         (
             "repeat_span",
             JsonValue::Array(vec![
-                JsonValue::Array(vec![JsonValue::Int(rl1 as i128), JsonValue::Int(rc1 as i128)]),
-                JsonValue::Array(vec![JsonValue::Int(rl2 as i128), JsonValue::Int(rc2 as i128)]),
+                JsonValue::Array(vec![
+                    JsonValue::Int(rl1 as i128),
+                    JsonValue::Int(rc1 as i128),
+                ]),
+                JsonValue::Array(vec![
+                    JsonValue::Int(rl2 as i128),
+                    JsonValue::Int(rc2 as i128),
+                ]),
             ]),
         ),
-        ("schema", JsonValue::Str(TIMELINE_SOURCE_MAP_SCHEMA.to_string())),
+        (
+            "schema",
+            JsonValue::Str(TIMELINE_SOURCE_MAP_SCHEMA.to_string()),
+        ),
         ("source_sha256", JsonValue::Str(source_sha256.to_string())),
         ("stride_bips", JsonValue::Int(stride)),
     ]);
@@ -1248,9 +1339,7 @@ fn expand_timeline_source(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CompactCatalog, CompactProfileKind, decode_utf8_located, expand_compact_bytes,
-    };
+    use super::{CompactCatalog, CompactProfileKind, decode_utf8_located, expand_compact_bytes};
 
     #[test]
     fn manual_expansion_matches_all_14_frontend_controls_and_exact_hashes() {
@@ -1258,17 +1347,35 @@ mod tests {
 
         let m1_src = b"use manual one.\nshow exposed perimeter of adjacent squares before and after fold.\nshow occupied area of adjacent squares before and after fold.\n";
         let exp1 = expand_compact_bytes(m1_src, &cat).unwrap();
-        assert_eq!(exp1.kind, CompactProfileKind::Manual { manual: "one".into() });
         assert_eq!(
-            exp1.source_map.get("expanded_ci_sha256").unwrap().as_str().unwrap(),
+            exp1.kind,
+            CompactProfileKind::Manual {
+                manual: "one".into()
+            }
+        );
+        assert_eq!(
+            exp1.source_map
+                .get("expanded_ci_sha256")
+                .unwrap()
+                .as_str()
+                .unwrap(),
             "0eb2074c0f28fc4168fedcf8d04173ed8ec4e7267c6262965d7e478fc7e607cd"
         );
 
         let m2_src = b"use manual two.\nshow signed contact current of prepared neutral hydrogen isotopes over the first coupled round.\nshow absolute contact burden of prepared neutral hydrogen isotopes over the first coupled round.\n";
         let exp2 = expand_compact_bytes(m2_src, &cat).unwrap();
-        assert_eq!(exp2.kind, CompactProfileKind::Manual { manual: "two".into() });
         assert_eq!(
-            exp2.source_map.get("expanded_ci_sha256").unwrap().as_str().unwrap(),
+            exp2.kind,
+            CompactProfileKind::Manual {
+                manual: "two".into()
+            }
+        );
+        assert_eq!(
+            exp2.source_map
+                .get("expanded_ci_sha256")
+                .unwrap()
+                .as_str()
+                .unwrap(),
             "25f3cf9985ee1efca045ebd27272b98c93192f7dc7377452a87595134a43787f"
         );
 
@@ -1281,7 +1388,9 @@ mod tests {
         assert_eq!(exp_var.expanded_source, exp1.expanded_source);
 
         // All 14 negative controls from check_frontend.py with exact code & (line, col)!
-        let one = "use manual one.\nshow exposed perimeter of adjacent squares before and after fold.\n".to_string();
+        let one =
+            "use manual one.\nshow exposed perimeter of adjacent squares before and after fold.\n"
+                .to_string();
         let two = "use manual two.\nshow signed contact current of prepared neutral hydrogen isotopes over the first coupled round.\n".to_string();
         let bad_cases: Vec<(String, &str, (usize, usize))> = vec![
             (String::new(), "syntax", (1, 1)),
@@ -1304,17 +1413,55 @@ mod tests {
             (format!("{}use manual one.\n", one), "syntax", (3, 1)),
             (one.replace("squares", "squares!"), "lex", (2, 43)),
             (one.replace("perimeter", "periméter"), "lex", (2, 19)),
-            (format!("{}show exposed perimeter.\n", one), "syntax", (3, 23)),
+            (
+                format!("{}show exposed perimeter.\n", one),
+                "syntax",
+                (3, 23),
+            ),
         ];
         for (src, code, pos) in bad_cases {
             let err = expand_compact_bytes(src.as_bytes(), &cat).expect_err(&src);
             assert_eq!(err.code, code, "wrong code for {:?}: {}", src, err);
-            assert_eq!((err.line, err.column), pos, "wrong span for {:?}: {}", src, err);
+            assert_eq!(
+                (err.line, err.column),
+                pos,
+                "wrong span for {:?}: {}",
+                src,
+                err
+            );
         }
 
         // Control 14: non-UTF8 byte at (2, 6)
         let enc_err = decode_utf8_located(b"use manual one.\nshow \xff").unwrap_err();
         assert_eq!(enc_err.code, "encoding");
         assert_eq!((enc_err.line, enc_err.column), (2, 6));
+    }
+
+    #[test]
+    fn leading_comments_before_use_timeline_expand_cleanly() {
+        let cat = CompactCatalog::builtin_manuals();
+        let src = concat!(
+            "   \n",
+            "# header comment\n",
+            "  # second comment line\n",
+            "use timeline\n",
+            "primary_schedule.\n",
+            "bind reference ref_clock.\n",
+            "bind event 901 at due 100 on ref_clock.\n",
+            "repeat event 901 every 14 bips.\n",
+            "observe ref_clock at 100, 114.\n",
+        );
+        assert!(super::is_compact_source(src));
+        let exp = expand_compact_bytes(src.as_bytes(), &cat).unwrap();
+        assert_eq!(
+            exp.kind,
+            CompactProfileKind::Timeline {
+                context: "primary_schedule".to_string()
+            }
+        );
+        assert!(
+            exp.expanded_source
+                .contains("scope timeline_primary_schedule frozen:")
+        );
     }
 }

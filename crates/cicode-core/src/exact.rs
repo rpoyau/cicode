@@ -24,18 +24,72 @@ impl Rational {
         if num == 0 {
             return Ok(Self::ZERO);
         }
-        let (n, d) = if den < 0 {
-            let n = num.checked_neg().ok_or("rational numerator overflow")?;
-            let d = den.checked_neg().ok_or("rational denominator overflow")?;
-            (n, d)
+        let neg = (num < 0) ^ (den < 0);
+        let n_abs = num.unsigned_abs();
+        let d_abs = den.unsigned_abs();
+        let g = gcd_u128(n_abs, d_abs);
+        Self::from_reduced_parts(neg, n_abs / g, d_abs / g)
+    }
+
+    fn from_reduced_parts(neg: bool, rn: u128, rd: u128) -> Result<Self, String> {
+        if rn == 0 {
+            return Ok(Self::ZERO);
+        }
+        let den = i128::try_from(rd).map_err(|_| "rational denominator overflow".to_string())?;
+        let min_abs = (i128::MAX as u128) + 1;
+        let num = if neg {
+            if rn == min_abs {
+                i128::MIN
+            } else if rn <= i128::MAX as u128 {
+                -(rn as i128)
+            } else {
+                return Err("rational numerator overflow".to_string());
+            }
         } else {
-            (num, den)
+            i128::try_from(rn).map_err(|_| "rational numerator overflow".to_string())?
         };
-        let g = gcd_u128(n.unsigned_abs(), d.unsigned_abs()) as i128;
-        Ok(Self {
-            num: n / g,
-            den: d / g,
-        })
+        Ok(Self { num, den })
+    }
+
+    fn add_signed(
+        self,
+        rhs_neg: bool,
+        rhs_mag: u128,
+        rhs_den: u128,
+        op_err: &'static str,
+    ) -> Result<Self, String> {
+        if rhs_mag == 0 {
+            return Ok(self);
+        }
+        if self.num == 0 {
+            let g = gcd_u128(rhs_mag, rhs_den);
+            return Self::from_reduced_parts(rhs_neg, rhs_mag / g, rhs_den / g);
+        }
+        let lhs_neg = self.num < 0;
+        let lhs_mag = self.num.unsigned_abs();
+        let lhs_den = self.den.unsigned_abs();
+
+        let g = gcd_u128(lhs_den, rhs_den);
+        let d1_g = lhs_den / g;
+        let d2_g = rhs_den / g;
+        let lcm_den = d1_g.checked_mul(rhs_den).ok_or(op_err)?;
+
+        let term1 = lhs_mag.checked_mul(d2_g).ok_or(op_err)?;
+        let term2 = rhs_mag.checked_mul(d1_g).ok_or(op_err)?;
+
+        let (res_neg, res_mag) = if lhs_neg == rhs_neg {
+            (lhs_neg, term1.checked_add(term2).ok_or(op_err)?)
+        } else if term1 >= term2 {
+            (lhs_neg, term1 - term2)
+        } else {
+            (rhs_neg, term2 - term1)
+        };
+
+        if res_mag == 0 {
+            return Ok(Self::ZERO);
+        }
+        let g2 = gcd_u128(res_mag, lcm_den);
+        Self::from_reduced_parts(res_neg, res_mag / g2, lcm_den / g2)
     }
 
     pub fn num(self) -> i128 {
@@ -51,46 +105,91 @@ impl Rational {
     }
 
     pub fn checked_add(self, rhs: Self) -> Result<Self, String> {
-        let a = self.num.checked_mul(rhs.den).ok_or("rational add overflow")?;
-        let b = rhs.num.checked_mul(self.den).ok_or("rational add overflow")?;
-        let n = a.checked_add(b).ok_or("rational add overflow")?;
-        let d = self.den.checked_mul(rhs.den).ok_or("rational add overflow")?;
-        Self::new(n, d)
+        self.add_signed(
+            rhs.num < 0,
+            rhs.num.unsigned_abs(),
+            rhs.den.unsigned_abs(),
+            "rational add overflow",
+        )
     }
 
     pub fn checked_sub(self, rhs: Self) -> Result<Self, String> {
-        let neg = rhs.checked_neg()?;
-        self.checked_add(neg)
+        self.add_signed(
+            rhs.num > 0,
+            rhs.num.unsigned_abs(),
+            rhs.den.unsigned_abs(),
+            "rational sub overflow",
+        )
     }
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self, String> {
-        let n = self.num.checked_mul(rhs.num).ok_or("rational mul overflow")?;
-        let d = self.den.checked_mul(rhs.den).ok_or("rational mul overflow")?;
-        Self::new(n, d)
+        if self.num == 0 || rhs.num == 0 {
+            return Ok(Self::ZERO);
+        }
+        let neg = (self.num < 0) ^ (rhs.num < 0);
+        let a = self.num.unsigned_abs();
+        let b = self.den.unsigned_abs();
+        let c = rhs.num.unsigned_abs();
+        let d = rhs.den.unsigned_abs();
+        let g1 = gcd_u128(a, d);
+        let g2 = gcd_u128(c, b);
+        let rn = (a / g1)
+            .checked_mul(c / g2)
+            .ok_or("rational mul overflow")?;
+        let rd = (b / g2)
+            .checked_mul(d / g1)
+            .ok_or("rational mul overflow")?;
+        Self::from_reduced_parts(neg, rn, rd)
     }
 
     pub fn checked_div(self, rhs: Self) -> Result<Self, String> {
         if rhs.num == 0 {
             return Err("division by zero in exact rational".to_string());
         }
-        let n = self.num.checked_mul(rhs.den).ok_or("rational div overflow")?;
-        let d = self.den.checked_mul(rhs.num).ok_or("rational div overflow")?;
-        Self::new(n, d)
+        if self.num == 0 {
+            return Ok(Self::ZERO);
+        }
+        let neg = (self.num < 0) ^ (rhs.num < 0);
+        let a = self.num.unsigned_abs();
+        let b = self.den.unsigned_abs();
+        let c = rhs.den.unsigned_abs();
+        let d = rhs.num.unsigned_abs();
+        let g1 = gcd_u128(a, d);
+        let g2 = gcd_u128(c, b);
+        let rn = (a / g1)
+            .checked_mul(c / g2)
+            .ok_or("rational div overflow")?;
+        let rd = (b / g2)
+            .checked_mul(d / g1)
+            .ok_or("rational div overflow")?;
+        Self::from_reduced_parts(neg, rn, rd)
     }
 
     pub fn checked_neg(self) -> Result<Self, String> {
         let n = self.num.checked_neg().ok_or("rational neg overflow")?;
-        Ok(Self { num: n, den: self.den })
+        Ok(Self {
+            num: n,
+            den: self.den,
+        })
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let trimmed = text.trim();
         if trimmed.contains('.') || trimmed.contains('e') || trimmed.contains('E') {
-            return Err(format!("floating-point literal '{}' is forbidden in core cicode", trimmed));
+            return Err(format!(
+                "floating-point literal '{}' is forbidden in core cicode",
+                trimmed
+            ));
         }
         if let Some((a, b)) = trimmed.split_once('/') {
-            let n: i128 = a.trim().parse().map_err(|_| format!("invalid integer '{}'", a))?;
-            let d: i128 = b.trim().parse().map_err(|_| format!("invalid integer '{}'", b))?;
+            let n: i128 = a
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid integer '{}'", a))?;
+            let d: i128 = b
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid integer '{}'", b))?;
             Self::new(n, d)
         } else {
             let n: i128 = trimmed
@@ -145,8 +244,20 @@ fn cmp_pos_u128(mut a_n: u128, mut a_d: u128, mut b_n: u128, mut b_d: u128) -> O
         let b_r = b_n % b_d;
         match (a_r == 0, b_r == 0) {
             (true, true) => return Ordering::Equal,
-            (true, false) => return if flip { Ordering::Greater } else { Ordering::Less },
-            (false, true) => return if flip { Ordering::Less } else { Ordering::Greater },
+            (true, false) => {
+                return if flip {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            (false, true) => {
+                return if flip {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
             (false, false) => {
                 // a = a_q + 1 / (a_d / a_r), b = b_q + 1 / (b_d / b_r).
                 // Reciprocal inversion on positive remainders reverses strict inequality.
@@ -220,11 +331,7 @@ mod tests {
         }
         let lhs = mul_u128_wide(a.num().unsigned_abs(), b.den().unsigned_abs());
         let rhs = mul_u128_wide(b.num().unsigned_abs(), a.den().unsigned_abs());
-        if sa > 0 {
-            lhs.cmp(&rhs)
-        } else {
-            rhs.cmp(&lhs)
-        }
+        if sa > 0 { lhs.cmp(&rhs) } else { rhs.cmp(&lhs) }
     }
 
     #[test]
@@ -315,5 +422,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn i128_min_prereduction_and_horizon_42_lcm_no_overflow() {
+        // Reducible i128::MIN numerators and denominators reduce in u128 before signed conversion!
+        let half_min = Rational::new(i128::MIN, 2).unwrap();
+        assert_eq!(half_min.num(), -(1_i128 << 126));
+        assert_eq!(half_min.den(), 1);
+
+        let recip_half_min = Rational::new(2, i128::MIN).unwrap();
+        assert_eq!(recip_half_min.num(), -1);
+        assert_eq!(recip_half_min.den(), 1_i128 << 126);
+
+        let pos_half_min = Rational::new(i128::MIN, -2).unwrap();
+        assert_eq!(pos_half_min.num(), 1_i128 << 126);
+        assert_eq!(pos_half_min.den(), 1);
+
+        let both_min = Rational::new(i128::MIN, i128::MIN).unwrap();
+        assert_eq!(both_min, Rational::ONE);
+
+        // Irreducible i128::MIN denominator or +|i128::MIN| numerator returns clean Err without panic.
+        assert!(Rational::new(1, i128::MIN).is_err());
+        assert!(Rational::new(i128::MIN, -1).is_err());
+
+        // checked_div and checked_sub handle i128::MIN via u128 reduction cleanly.
+        assert_eq!(
+            Rational::from_int(2)
+                .checked_div(Rational::from_int(i128::MIN))
+                .unwrap(),
+            recip_half_min
+        );
+        assert_eq!(
+            Rational::from_int(i128::MIN)
+                .checked_sub(Rational::from_int(i128::MIN))
+                .unwrap(),
+            Rational::ZERO
+        );
+
+        // 3^42 denominator addition, subtraction, and cross-reduced multiplication do not overflow i128.
+        let mut pow3_42: i128 = 1;
+        for _ in 0..42 {
+            pow3_42 *= 3;
+        }
+        let x = Rational::new(1, pow3_42).unwrap();
+        let y = Rational::new(2, pow3_42).unwrap();
+        let sum = x.checked_add(y).unwrap();
+        assert_eq!(sum, Rational::new(1, pow3_42 / 3).unwrap());
+        assert_eq!(sum.checked_sub(x).unwrap(), y);
+        assert_eq!(
+            x.checked_mul(Rational::from_int(pow3_42)).unwrap(),
+            Rational::ONE
+        );
     }
 }

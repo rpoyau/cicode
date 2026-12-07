@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cicode_core::dag::{CiDag, StepMode};
 use cicode_core::exact::Rational;
@@ -173,6 +173,7 @@ fn execute_scope(
     opts: &RunOptions,
 ) -> Result<RunTrace, String> {
     let mut env: BTreeMap<String, RuntimeValue> = BTreeMap::new();
+    let mut placeholder_givens: BTreeSet<String> = BTreeSet::new();
 
     // 1. Bind `given` premises from explicit inputs or default expressions.
     for g in &scope.givens {
@@ -190,14 +191,12 @@ fn execute_scope(
             rec.insert("failed".to_string(), RuntimeValue::Int(0));
             rec.insert("count".to_string(), RuntimeValue::Int(1));
             env.insert(g.name.clone(), RuntimeValue::Record(rec));
+            placeholder_givens.insert(g.name.clone());
         }
     }
 
-    let step_ast_map: BTreeMap<&str, &StepDecl> = scope
-        .steps
-        .iter()
-        .map(|s| (s.name.as_str(), s))
-        .collect();
+    let step_ast_map: BTreeMap<&str, &StepDecl> =
+        scope.steps.iter().map(|s| (s.name.as_str(), s)).collect();
 
     let mut events = Vec::new();
     let mut hold_code: Option<String> = None;
@@ -222,6 +221,7 @@ fn execute_scope(
             &step_ast.name,
             active,
             opts,
+            &placeholder_givens,
             &mut env,
             &mut step_outputs,
             &mut actions_executed,
@@ -309,6 +309,7 @@ fn exec_stmts(
     step_name: &str,
     active: &cicode_core::lexicon::ActiveLexicon,
     opts: &RunOptions,
+    placeholder_givens: &BTreeSet<String>,
     env: &mut BTreeMap<String, RuntimeValue>,
     step_outputs: &mut BTreeMap<String, RuntimeValue>,
     actions_executed: &mut Vec<String>,
@@ -320,7 +321,17 @@ fn exec_stmts(
         }
         match st {
             Stmt::Quarantine { body, .. } => {
-                exec_stmts(body, step_name, active, opts, env, step_outputs, actions_executed, step_hold)?;
+                exec_stmts(
+                    body,
+                    step_name,
+                    active,
+                    opts,
+                    placeholder_givens,
+                    env,
+                    step_outputs,
+                    actions_executed,
+                    step_hold,
+                )?;
             }
             Stmt::Hold { code, carrying, .. } => {
                 let payload = match carrying {
@@ -339,14 +350,34 @@ fn exec_stmts(
                 let mut matched = false;
                 for (cond, body, _) in branches {
                     if eval_expr(cond, env)?.as_bool().unwrap_or(false) {
-                        exec_stmts(body, step_name, active, opts, env, step_outputs, actions_executed, step_hold)?;
+                        exec_stmts(
+                            body,
+                            step_name,
+                            active,
+                            opts,
+                            placeholder_givens,
+                            env,
+                            step_outputs,
+                            actions_executed,
+                            step_hold,
+                        )?;
                         matched = true;
                         break;
                     }
                 }
                 if !matched {
                     if let Some(ob) = otherwise {
-                        exec_stmts(ob, step_name, active, opts, env, step_outputs, actions_executed, step_hold)?;
+                        exec_stmts(
+                            ob,
+                            step_name,
+                            active,
+                            opts,
+                            placeholder_givens,
+                            env,
+                            step_outputs,
+                            actions_executed,
+                            step_hold,
+                        )?;
                     }
                 }
             }
@@ -376,7 +407,17 @@ fn exec_stmts(
                 let prev = env.get(var).cloned();
                 for item in items {
                     env.insert(var.clone(), item);
-                    exec_stmts(body, step_name, active, opts, env, step_outputs, actions_executed, step_hold)?;
+                    exec_stmts(
+                        body,
+                        step_name,
+                        active,
+                        opts,
+                        placeholder_givens,
+                        env,
+                        step_outputs,
+                        actions_executed,
+                        step_hold,
+                    )?;
                     if step_hold.is_some() {
                         break;
                     }
@@ -398,12 +439,33 @@ fn exec_stmts(
                     if step_hold.is_some() {
                         return Ok(());
                     }
-                    exec_action(cl, step_name, active, opts, env, step_outputs, actions_executed, step_hold)?;
+                    exec_action(
+                        cl,
+                        step_name,
+                        active,
+                        opts,
+                        placeholder_givens,
+                        env,
+                        step_outputs,
+                        actions_executed,
+                        step_hold,
+                    )?;
                 }
             }
         }
     }
     Ok(())
+}
+
+fn expr_all_idents_bound(
+    expr: &Expr,
+    env: &BTreeMap<String, RuntimeValue>,
+    placeholder_givens: &BTreeSet<String>,
+) -> bool {
+    let mut ids = BTreeSet::new();
+    expr.collect_root_idents(&mut ids);
+    ids.iter()
+        .all(|id| env.contains_key(id) && !placeholder_givens.contains(id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -412,6 +474,7 @@ fn exec_action(
     step_name: &str,
     active: &cicode_core::lexicon::ActiveLexicon,
     opts: &RunOptions,
+    placeholder_givens: &BTreeSet<String>,
     env: &mut BTreeMap<String, RuntimeValue>,
     step_outputs: &mut BTreeMap<String, RuntimeValue>,
     actions_executed: &mut Vec<String>,
@@ -458,9 +521,9 @@ fn exec_action(
         }
         for b in &cl.yields {
             let val = if let Some(RuntimeValue::Record(rec)) = supplied {
-                rec.get(&b.name)
-                    .cloned()
-                    .unwrap_or_else(|| default_value_for_binding(&cl.verb, &b.noun_type, &b.name, env))
+                rec.get(&b.name).cloned().unwrap_or_else(|| {
+                    default_value_for_binding(&cl.verb, &b.noun_type, &b.name, env)
+                })
             } else if let Some(s) = supplied {
                 s.clone()
             } else {
@@ -476,7 +539,10 @@ fn exec_action(
     if cl.verb == "remove" {
         let mut rec = BTreeMap::new();
         rec.insert("structural_state".to_string(), RuntimeValue::Removed);
-        rec.insert("inserted_numeric_zero".to_string(), RuntimeValue::Bool(false));
+        rec.insert(
+            "inserted_numeric_zero".to_string(),
+            RuntimeValue::Bool(false),
+        );
         if let Some((_, from_expr)) = cl.prepositions.iter().find(|(p, _)| p == "from") {
             if let Ok(RuntimeValue::Record(base)) = eval_expr(from_expr, env) {
                 for (k, v) in base {
@@ -485,7 +551,10 @@ fn exec_action(
             }
         }
         if let Some(dobj) = &cl.direct_object {
-            rec.insert("removed_target".to_string(), RuntimeValue::Str(dobj.to_canonical_string()));
+            rec.insert(
+                "removed_target".to_string(),
+                RuntimeValue::Str(dobj.to_canonical_string()),
+            );
         }
         for b in &cl.yields {
             let val = RuntimeValue::Record(rec.clone());
@@ -506,7 +575,9 @@ fn exec_action(
             prep_vals.insert(p.clone(), v);
         }
     }
-    if let Some(domain_val) = crate::schedule::eval_schedule_verb(&cl.verb, dobj_val.as_ref(), &prep_vals) {
+    if let Some(domain_val) =
+        crate::schedule::eval_schedule_verb(&cl.verb, dobj_val.as_ref(), &prep_vals)
+    {
         for b in &cl.yields {
             env.insert(b.name.clone(), domain_val.clone());
             step_outputs.insert(b.name.clone(), domain_val.clone());
@@ -541,11 +612,49 @@ fn exec_action(
         };
         if let Some(src_val) = carried_source {
             for b in &cl.yields {
-                let val = opts.inputs.get(&b.name).cloned().unwrap_or_else(|| src_val.clone());
+                let val = opts
+                    .inputs
+                    .get(&b.name)
+                    .cloned()
+                    .unwrap_or_else(|| src_val.clone());
                 env.insert(b.name.clone(), val.clone());
                 step_outputs.insert(b.name.clone(), val);
             }
             return Ok(());
+        }
+    }
+
+    // Evaluate exact pure scalar expressions (`Int`, `Ratio`, `Bool`, `Str`) for `derive` / `compute`
+    // when all referenced identifiers are bound non-placeholder values in `env`.
+    if matches!(cl.verb.as_str(), "derive" | "compute") {
+        let scalar_candidate = cl
+            .prepositions
+            .iter()
+            .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using"))
+            .map(|(_, e)| e)
+            .or(cl.direct_object.as_ref());
+        if let Some(cand_expr) = scalar_candidate {
+            if expr_all_idents_bound(cand_expr, env, placeholder_givens) {
+                let evaled = eval_expr(cand_expr, env)?;
+                if matches!(
+                    evaled,
+                    RuntimeValue::Int(_)
+                        | RuntimeValue::Ratio(_)
+                        | RuntimeValue::Bool(_)
+                        | RuntimeValue::Str(_)
+                ) {
+                    for b in &cl.yields {
+                        let val = opts
+                            .inputs
+                            .get(&b.name)
+                            .cloned()
+                            .unwrap_or_else(|| evaled.clone());
+                        env.insert(b.name.clone(), val.clone());
+                        step_outputs.insert(b.name.clone(), val);
+                    }
+                    return Ok(());
+                }
+            }
         }
     }
 
@@ -741,8 +850,14 @@ fn eval_markov_propagate(
         },
     );
     out.insert("horizon".to_string(), RuntimeValue::Int(steps as i128));
-    out.insert("origin_vertex".to_string(), RuntimeValue::Int(origin_vertex as i128));
-    out.insert("exclude_reversal".to_string(), RuntimeValue::Bool(exclude_reversal));
+    out.insert(
+        "origin_vertex".to_string(),
+        RuntimeValue::Int(origin_vertex as i128),
+    );
+    out.insert(
+        "exclude_reversal".to_string(),
+        RuntimeValue::Bool(exclude_reversal),
+    );
     out.insert("states".to_string(), RuntimeValue::List(states_list));
     out.insert("shells".to_string(), RuntimeValue::List(shells_list));
     Ok(RuntimeValue::Record(out))
@@ -801,10 +916,16 @@ fn eval_bip_timeline_repeat(
         };
         let mut row = BTreeMap::new();
         row.insert("event_id".to_string(), RuntimeValue::Int(event_id));
-        row.insert("reference".to_string(), RuntimeValue::Str(reference.clone()));
+        row.insert(
+            "reference".to_string(),
+            RuntimeValue::Str(reference.clone()),
+        );
         row.insert("held_observation".to_string(), RuntimeValue::Int(obs));
         row.insert("due_before".to_string(), RuntimeValue::Int(due_before));
-        row.insert("successor_due".to_string(), RuntimeValue::Int(successor_due));
+        row.insert(
+            "successor_due".to_string(),
+            RuntimeValue::Int(successor_due),
+        );
         row.insert("status".to_string(), RuntimeValue::Str(status.to_string()));
         events.push(RuntimeValue::Record(row));
     }
@@ -827,7 +948,10 @@ fn default_value_for_binding(
 ) -> RuntimeValue {
     let mut rec = BTreeMap::new();
     rec.insert("verb".to_string(), RuntimeValue::Str(verb.to_string()));
-    rec.insert("noun_type".to_string(), RuntimeValue::Str(noun_type.to_string()));
+    rec.insert(
+        "noun_type".to_string(),
+        RuntimeValue::Str(noun_type.to_string()),
+    );
     rec.insert("name".to_string(), RuntimeValue::Str(name.to_string()));
     match noun_type {
         "report" => {
@@ -854,8 +978,14 @@ fn default_value_for_binding(
             rec.insert("back_reaction".to_string(), RuntimeValue::Int(0));
         }
         "state" => {
-            rec.insert("law_digest".to_string(), RuntimeValue::Str("law_u_v1".into()));
-            rec.insert("value".to_string(), RuntimeValue::Int(if name.contains("cf") { 3 } else { 4 }));
+            rec.insert(
+                "law_digest".to_string(),
+                RuntimeValue::Str("law_u_v1".into()),
+            );
+            rec.insert(
+                "value".to_string(),
+                RuntimeValue::Int(if name.contains("cf") { 3 } else { 4 }),
+            );
         }
         "value" => {
             if name.contains("without") {
@@ -870,7 +1000,10 @@ fn default_value_for_binding(
             rec.insert("count".to_string(), RuntimeValue::Int(1));
         }
         "record" => {
-            rec.insert("mutated_during_recall".to_string(), RuntimeValue::Bool(false));
+            rec.insert(
+                "mutated_during_recall".to_string(),
+                RuntimeValue::Bool(false),
+            );
         }
         "verdict" => {
             rec.insert("certified".to_string(), RuntimeValue::Bool(true));
@@ -907,7 +1040,9 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, RuntimeValue>) -> Result<Runtim
         Expr::Field { base, field } => {
             let bval = eval_expr(base, env)?;
             match bval {
-                RuntimeValue::Record(map) => Ok(map.get(field).cloned().unwrap_or(RuntimeValue::Null)),
+                RuntimeValue::Record(map) => {
+                    Ok(map.get(field).cloned().unwrap_or(RuntimeValue::Null))
+                }
                 RuntimeValue::Window(u, v) => match field.as_str() {
                     "start" => Ok(RuntimeValue::Int(u)),
                     "end" => Ok(RuntimeValue::Int(v)),
@@ -938,7 +1073,10 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, RuntimeValue>) -> Result<Runtim
                     Ok(RuntimeValue::Int((a ^ b).count_ones() as i128))
                 }
                 "indicator" => {
-                    let cond = evaled.first().and_then(RuntimeValue::as_bool).unwrap_or(false);
+                    let cond = evaled
+                        .first()
+                        .and_then(RuntimeValue::as_bool)
+                        .unwrap_or(false);
                     Ok(RuntimeValue::Int(if cond { 1 } else { 0 }))
                 }
                 _ => {
@@ -968,10 +1106,17 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, RuntimeValue>) -> Result<Runtim
                 .collect::<Result<Vec<_>, _>>()?,
         )),
         Expr::Window { start, end } => {
-            let s = eval_expr(start, env)?.as_int().ok_or("window start must be integer")?;
-            let e = eval_expr(end, env)?.as_int().ok_or("window end must be integer")?;
+            let s = eval_expr(start, env)?
+                .as_int()
+                .ok_or("window start must be integer")?;
+            let e = eval_expr(end, env)?
+                .as_int()
+                .ok_or("window end must be integer")?;
             if s > e {
-                return Err(format!("invalid window ({}, {}]: start must be <= end", s, e));
+                return Err(format!(
+                    "invalid window ({}, {}]: start must be <= end",
+                    s, e
+                ));
             }
             Ok(RuntimeValue::Window(s, e))
         }
@@ -1013,8 +1158,12 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, RuntimeValue>) -> Result<Runtim
                     Ok(RuntimeValue::Bool(found))
                 }
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                    let lr = l.as_rational().ok_or("arithmetic requires exact numeric lhs")?;
-                    let rr = r.as_rational().ok_or("arithmetic requires exact numeric rhs")?;
+                    let lr = l
+                        .as_rational()
+                        .ok_or("arithmetic requires exact numeric lhs")?;
+                    let rr = r
+                        .as_rational()
+                        .ok_or("arithmetic requires exact numeric rhs")?;
                     let res = match op {
                         BinaryOp::Add => lr.checked_add(rr)?,
                         BinaryOp::Sub => lr.checked_sub(rr)?,
@@ -1029,8 +1178,12 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, RuntimeValue>) -> Result<Runtim
                     })
                 }
                 BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-                    let lr = l.as_rational().ok_or("comparison requires exact numeric lhs")?;
-                    let rr = r.as_rational().ok_or("comparison requires exact numeric rhs")?;
+                    let lr = l
+                        .as_rational()
+                        .ok_or("comparison requires exact numeric lhs")?;
+                    let rr = r
+                        .as_rational()
+                        .ok_or("comparison requires exact numeric rhs")?;
                     let b = match op {
                         BinaryOp::Lt => lr < rr,
                         BinaryOp::LtEq => lr <= rr,

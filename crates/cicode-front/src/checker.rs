@@ -2,9 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use cicode_core::dag::{
-    ActionIr, BindingIr, CiDag, NodeIr, PremiseIr, QuarantineZoneIr, StepMode,
-};
+use cicode_core::dag::{ActionIr, BindingIr, CiDag, NodeIr, PremiseIr, QuarantineZoneIr, StepMode};
 use cicode_core::diagnostics::{Diagnostic, RuleAnchor, Severity};
 use cicode_core::json::JsonValue;
 use cicode_core::lexicon::{ActiveLexicon, BannedKind, EffectClass, LexiconRegistry};
@@ -93,8 +91,29 @@ pub fn check_source_with_base(
     }
 
     let effective_source = effective_source_owned.as_deref().unwrap_or(source);
-    let (program, mut diagnostics) = parse_source(file, effective_source, registry);
+    let (program, diagnostics) = parse_source(file, effective_source, registry);
     let source_sha256 = sha256_hex(effective_source.as_bytes());
+    check_program_with_base(
+        file,
+        program,
+        &source_sha256,
+        diagnostics,
+        base_dir,
+        registry,
+        strict,
+    )
+}
+
+pub fn check_program_with_base(
+    file: &str,
+    program: Program,
+    source_sha256: &str,
+    mut diagnostics: Vec<Diagnostic>,
+    base_dir: Option<&Path>,
+    registry: &LexiconRegistry,
+    strict: bool,
+) -> CheckResult {
+    let source_sha256 = source_sha256.to_string();
 
     let mut requested_lex = Vec::new();
     for (name, line) in &program.use_lexicons {
@@ -134,7 +153,10 @@ pub fn check_source_with_base(
             line: 1,
             column: 1,
             message: "Program declares zero scopes.".to_string(),
-            suggested_fix: Some("Declare at least one 'scope <name>:' or 'declaration <id> version <n>:' block.".to_string()),
+            suggested_fix: Some(
+                "Declare at least one 'scope <name>:' or 'declaration <id> version <n>:' block."
+                    .to_string(),
+            ),
             hoisted: false,
         });
     }
@@ -476,7 +498,11 @@ fn check_scope(
     // Firewall 2 (CI1 / AF4): Midstream premise smuggling is forbidden.
     for mg in &sc.midstream_givens {
         diags.push(Diagnostic {
-            severity: if strict { Severity::Error } else { Severity::Warning },
+            severity: if strict {
+                Severity::Error
+            } else {
+                Severity::Warning
+            },
             code: "MidstreamPremiseForbidden".to_string(),
             rule: RuleAnchor::Af4NoMidstreamImports,
             file: file.to_string(),
@@ -486,7 +512,10 @@ fn check_scope(
                 "Midstream premise 'given {} {}' declared after steps have begun.",
                 mg.noun_type, mg.name
             ),
-            suggested_fix: Some("Hoist all 'given' premises to the top of the scope before the first 'step'.".to_string()),
+            suggested_fix: Some(
+                "Hoist all 'given' premises to the top of the scope before the first 'step'."
+                    .to_string(),
+            ),
             hoisted: !strict,
         });
     }
@@ -497,12 +526,32 @@ fn check_scope(
         check_adjectives_and_noun(file, &g.adjectives, &g.noun_type, g.line, active, diags);
         if let Some(dom) = &g.domain_expr {
             check_expr_ontology(file, dom, g.line, &env, diags);
-            check_expr_refs(file, dom, g.line, &env, active, None, None, &BTreeSet::new(), diags);
+            check_expr_refs(
+                file,
+                dom,
+                g.line,
+                &env,
+                active,
+                None,
+                None,
+                &BTreeSet::new(),
+                diags,
+            );
         }
         let mut is_foundation_null = false;
         if let Some(def) = &g.default_expr {
             check_expr_ontology(file, def, g.line, &env, diags);
-            check_expr_refs(file, def, g.line, &env, active, None, None, &BTreeSet::new(), diags);
+            check_expr_refs(
+                file,
+                def,
+                g.line,
+                &env,
+                active,
+                None,
+                None,
+                &BTreeSet::new(),
+                diags,
+            );
             if def.contains_foundation_null() {
                 is_foundation_null = true;
                 if g.noun_type != "foundation_identity" {
@@ -592,7 +641,9 @@ fn check_scope(
                 line: st.line,
                 column: 5,
                 message: format!("Duplicate step identifier '{}'.", st.name),
-                suggested_fix: Some("Rename one of the steps so every DAG node ID is unique.".to_string()),
+                suggested_fix: Some(
+                    "Rename one of the steps so every DAG node ID is unique.".to_string(),
+                ),
                 hoisted: false,
             });
         } else {
@@ -606,7 +657,9 @@ fn check_scope(
         let mut names = Vec::new();
         collect_yield_names(&st.body, &mut names);
         for n in names {
-            all_future_bindings.entry(n).or_insert_with(|| st.name.clone());
+            all_future_bindings
+                .entry(n)
+                .or_insert_with(|| st.name.clone());
         }
     }
 
@@ -625,8 +678,13 @@ fn check_scope(
                     file: file.to_string(),
                     line: st.line,
                     column: 5,
-                    message: format!("Step '{}' declares 'after {}', but step '{}' does not exist.", st.name, dep, dep),
-                    suggested_fix: Some("Reference an existing declared step ID in 'after'.".to_string()),
+                    message: format!(
+                        "Step '{}' declares 'after {}', but step '{}' does not exist.",
+                        st.name, dep, dep
+                    ),
+                    suggested_fix: Some(
+                        "Reference an existing declared step ID in 'after'.".to_string(),
+                    ),
                     hoisted: false,
                 });
             }
@@ -698,7 +756,17 @@ fn check_scope(
             }
         }
         check_expr_ontology(file, ex, *line, &env, diags);
-        check_expr_refs(file, ex, *line, &env, active, Some(&all_future_bindings), None, &BTreeSet::new(), diags);
+        check_expr_refs(
+            file,
+            ex,
+            *line,
+            &env,
+            active,
+            Some(&all_future_bindings),
+            None,
+            &BTreeSet::new(),
+            diags,
+        );
         emit_strs.push(ex.to_canonical_string());
     }
 
@@ -706,15 +774,25 @@ fn check_scope(
     let mut falsifier_strs = Vec::new();
     for (ex, line) in &sc.falsifiers {
         check_expr_ontology(file, ex, *line, &env, diags);
-        check_expr_refs(file, ex, *line, &env, active, Some(&all_future_bindings), None, &BTreeSet::new(), diags);
+        check_expr_refs(
+            file,
+            ex,
+            *line,
+            &env,
+            active,
+            Some(&all_future_bindings),
+            None,
+            &BTreeSet::new(),
+            diags,
+        );
         falsifier_strs.push(ex.to_canonical_string());
     }
 
     // Pure exact analytical `markov` scopes using `propagate` with an explicit `falsify when:`
     // check bind `HOLD_FALSIFIER_TRIGGERED` without requiring imperative step-level HOLD branches.
-    let uses_pure_propagate = raw_nodes.iter().any(|n| {
-        n.actions.iter().any(|a| a.verb == "propagate")
-    });
+    let uses_pure_propagate = raw_nodes
+        .iter()
+        .any(|n| n.actions.iter().any(|a| a.verb == "propagate"));
     if uses_pure_propagate && !sc.falsifiers.is_empty() {
         has_hold_gate = true;
     }
@@ -722,8 +800,12 @@ fn check_scope(
     // Firewall 6 (CI6): Concrete verification/falsification hook & typed HOLD gate required in strict mode.
     if strict && (!has_verification_hook || !has_hold_gate) {
         let missing = match (has_verification_hook, has_hold_gate) {
-            (false, false) => "both a verification/falsification hook ('verify'/'require'/'falsify when') and a typed 'HOLD_*' gate",
-            (false, true) => "a concrete verification/falsification hook ('verify'/'require'/'falsify when')",
+            (false, false) => {
+                "both a verification/falsification hook ('verify'/'require'/'falsify when') and a typed 'HOLD_*' gate"
+            }
+            (false, true) => {
+                "a concrete verification/falsification hook ('verify'/'require'/'falsify when')"
+            }
             (true, false) => "at least one typed 'HOLD_*' failure path",
             (true, true) => unreachable!(),
         };
@@ -894,7 +976,14 @@ impl<'a> StepCheckCtx<'a> {
                         });
                     }
                     if let Some(nt) = noun_type {
-                        check_adjectives_and_noun(self.file, &[], nt, *line, self.active, self.diags);
+                        check_adjectives_and_noun(
+                            self.file,
+                            &[],
+                            nt,
+                            *line,
+                            self.active,
+                            self.diags,
+                        );
                     }
                     check_banned_word(self.file, var, *line, self.active, self.diags);
                     check_expr_ontology(self.file, iter, *line, self.env, self.diags);
@@ -906,7 +995,8 @@ impl<'a> StepCheckCtx<'a> {
                             file: self.file.to_string(),
                             line: *line,
                             column: 9,
-                            message: "Cannot iterate over foundational Null/∞ or infinite stream.".to_string(),
+                            message: "Cannot iterate over foundational Null/∞ or infinite stream."
+                                .to_string(),
                             suggested_fix: None,
                             hoisted: false,
                         });
@@ -1032,7 +1122,10 @@ impl<'a> StepCheckCtx<'a> {
                 file: self.file.to_string(),
                 line: cl.line,
                 column: 9,
-                message: format!("Wishy-washy verb '{}' is forbidden in strict cicode.", cl.verb),
+                message: format!(
+                    "Wishy-washy verb '{}' is forbidden in strict cicode.",
+                    cl.verb
+                ),
                 suggested_fix: Some(banned.hint.clone()),
                 hoisted: false,
             });
@@ -1051,20 +1144,29 @@ impl<'a> StepCheckCtx<'a> {
                     "Unknown verb '{}' in step '{}'. Import its domain lexicon or use a core verb.",
                     cl.verb, self.step.name
                 ),
-                suggested_fix: Some("Import the appropriate 'use lexicon <pack>' or replace with a declared verb.".to_string()),
+                suggested_fix: Some(
+                    "Import the appropriate 'use lexicon <pack>' or replace with a declared verb."
+                        .to_string(),
+                ),
                 hoisted: false,
             });
             return;
         };
 
         self.effects.insert(vspec.effect);
-        if matches!(cl.verb.as_str(), "verify" | "require" | "falsify" | "fence_check") {
+        if matches!(
+            cl.verb.as_str(),
+            "verify" | "require" | "falsify" | "fence_check"
+        ) {
             *self.has_verification_hook = true;
         }
 
         // 2. Effect firewalls: Passive zero-back-reaction & Quarantine containment.
         if self.step.mode == StepMode::Passive
-            && matches!(vspec.effect, EffectClass::Transition | EffectClass::Quarantined)
+            && matches!(
+                vspec.effect,
+                EffectClass::Transition | EffectClass::Quarantined
+            )
         {
             self.diags.push(Diagnostic {
                 severity: Severity::Error,
@@ -1111,7 +1213,10 @@ impl<'a> StepCheckCtx<'a> {
                     file: self.file.to_string(),
                     line: cl.line,
                     column: 9,
-                    message: format!("Wishy-washy adverb '{}' is forbidden in strict cicode.", adv),
+                    message: format!(
+                        "Wishy-washy adverb '{}' is forbidden in strict cicode.",
+                        adv
+                    ),
                     suggested_fix: Some(b.hint.clone()),
                     hoisted: false,
                 });
@@ -1133,7 +1238,10 @@ impl<'a> StepCheckCtx<'a> {
                                 cl.verb,
                                 vspec.effect.as_str()
                             ),
-                            suggested_fix: Some("Use an adverb compatible with the verb's effect class.".to_string()),
+                            suggested_fix: Some(
+                                "Use an adverb compatible with the verb's effect class."
+                                    .to_string(),
+                            ),
                             hoisted: false,
                         });
                     }
@@ -1167,7 +1275,10 @@ impl<'a> StepCheckCtx<'a> {
                     line: cl.line,
                     column: 9,
                     message: format!("Duplicate preposition '{}' on verb '{}'.", prep, cl.verb),
-                    suggested_fix: Some("Combine multiple values into a tuple or remove the duplicate role slot.".to_string()),
+                    suggested_fix: Some(
+                        "Combine multiple values into a tuple or remove the duplicate role slot."
+                            .to_string(),
+                    ),
                     hoisted: false,
                 });
             }
@@ -1239,7 +1350,8 @@ impl<'a> StepCheckCtx<'a> {
                         file: self.file.to_string(),
                         line: cl.line,
                         column: 9,
-                        message: "'propagate' requires exactly one direct 'finite_model' operand.".to_string(),
+                        message: "'propagate' requires exactly one direct 'finite_model' operand."
+                            .to_string(),
                         suggested_fix: Some("Use 'propagate <model> over <window>'.".to_string()),
                         hoisted: false,
                     });
@@ -1262,7 +1374,8 @@ impl<'a> StepCheckCtx<'a> {
                         file: self.file.to_string(),
                         line: cl.line,
                         column: 9,
-                        message: "'propagate ... over <slot>' requires a 'window' operand.".to_string(),
+                        message: "'propagate ... over <slot>' requires a 'window' operand."
+                            .to_string(),
                         suggested_fix: None,
                         hoisted: false,
                     });
@@ -1325,7 +1438,8 @@ impl<'a> StepCheckCtx<'a> {
                 });
             }
             // Allow symbolic exclusion tags after `without` (e.g., `without motif_labels`, `without inserting_zero`).
-            let is_exclusion_tag = prep == "without" && matches!(arg, Expr::Ident(w) if !self.active.banned.contains_key(w));
+            let is_exclusion_tag = prep == "without"
+                && matches!(arg, Expr::Ident(w) if !self.active.banned.contains_key(w));
             if !is_exclusion_tag {
                 arg.collect_root_idents(&mut referenced_inputs);
                 check_expr_refs(
@@ -1431,8 +1545,14 @@ impl<'a> StepCheckCtx<'a> {
                 self.active,
                 self.diags,
             );
-            let explicit_taint = b.adjectives.iter().any(|a| self.active.is_tainting_adjective(a));
-            let explicit_admit = b.adjectives.iter().any(|a| self.active.is_admitting_adjective(a));
+            let explicit_taint = b
+                .adjectives
+                .iter()
+                .any(|a| self.active.is_tainting_adjective(a));
+            let explicit_admit = b
+                .adjectives
+                .iter()
+                .any(|a| self.active.is_admitting_adjective(a));
             let tainted = if vspec.effect == EffectClass::Gate && !explicit_taint {
                 false
             } else if explicit_taint {
@@ -1508,7 +1628,11 @@ fn check_banned_word(
             file: file.to_string(),
             line,
             column: 1,
-            message: format!("Banned {} '{}' is forbidden in strict cicode.", b.kind.as_str(), word),
+            message: format!(
+                "Banned {} '{}' is forbidden in strict cicode.",
+                b.kind.as_str(),
+                word
+            ),
             suggested_fix: Some(b.hint.clone()),
             hoisted: false,
         });
@@ -1532,7 +1656,10 @@ fn check_adjectives_and_noun(
                 file: file.to_string(),
                 line,
                 column: 1,
-                message: format!("Wishy-washy adjective '{}' is forbidden in strict cicode.", adj),
+                message: format!(
+                    "Wishy-washy adjective '{}' is forbidden in strict cicode.",
+                    adj
+                ),
                 suggested_fix: Some(b.hint.clone()),
                 hoisted: false,
             });
@@ -1545,7 +1672,9 @@ fn check_adjectives_and_noun(
                 line,
                 column: 1,
                 message: format!("Unknown adjective '{}' (not in imported lexicons).", adj),
-                suggested_fix: Some("Use a declared adjective from 'core' or an imported lexicon pack.".to_string()),
+                suggested_fix: Some(
+                    "Use a declared adjective from 'core' or an imported lexicon pack.".to_string(),
+                ),
                 hoisted: false,
             });
         }
@@ -1570,8 +1699,14 @@ fn check_adjectives_and_noun(
             file: file.to_string(),
             line,
             column: 1,
-            message: format!("Unknown noun type '{}'. Declare it via 'define noun' or import its lexicon pack.", noun_type),
-            suggested_fix: Some(format!("Add 'define noun {}:' or import the domain lexicon defining '{}'.", noun_type, noun_type)),
+            message: format!(
+                "Unknown noun type '{}'. Declare it via 'define noun' or import its lexicon pack.",
+                noun_type
+            ),
+            suggested_fix: Some(format!(
+                "Add 'define noun {}:' or import the domain lexicon defining '{}'.",
+                noun_type, noun_type
+            )),
             hoisted: false,
         });
     }
@@ -1604,7 +1739,11 @@ fn check_expr_refs(
                 file: file.to_string(),
                 line,
                 column: 1,
-                message: format!("Banned {} '{}' referenced in expression.", b.kind.as_str(), id),
+                message: format!(
+                    "Banned {} '{}' referenced in expression.",
+                    b.kind.as_str(),
+                    id
+                ),
                 suggested_fix: Some(b.hint.clone()),
                 hoisted: false,
             });
@@ -1645,8 +1784,14 @@ fn check_expr_refs(
             file: file.to_string(),
             line,
             column: 1,
-            message: format!("Unbound identifier '{}' (RF2 closure: no undeclared free variables).", id),
-            suggested_fix: Some(format!("Declare '{}' in a 'given' premise or yield it from an upstream step.", id)),
+            message: format!(
+                "Unbound identifier '{}' (RF2 closure: no undeclared free variables).",
+                id
+            ),
+            suggested_fix: Some(format!(
+                "Declare '{}' in a 'given' premise or yield it from an upstream step.",
+                id
+            )),
             hoisted: false,
         });
     }
@@ -1663,7 +1808,9 @@ fn collect_yield_names(stmts: &[Stmt], out: &mut Vec<String>) {
 fn collect_yield_bindings(stmts: &[Stmt], out: &mut Vec<(String, String)>) {
     for st in stmts {
         match st {
-            Stmt::Quarantine { body, .. } | Stmt::WhileLoop { body, .. } | Stmt::ForEach { body, .. } => {
+            Stmt::Quarantine { body, .. }
+            | Stmt::WhileLoop { body, .. }
+            | Stmt::ForEach { body, .. } => {
                 collect_yield_bindings(body, out);
             }
             Stmt::When {
@@ -1838,13 +1985,18 @@ fn check_expr_ontology(
                         file: file.to_string(),
                         line,
                         column: 5,
-                        message: "Cannot negate foundational Null/∞ or absent null as a number.".to_string(),
+                        message: "Cannot negate foundational Null/∞ or absent null as a number."
+                            .to_string(),
                         suggested_fix: None,
                         hoisted: false,
                     });
                 } else if matches!(
                     operand.as_ref(),
-                    Expr::Hinge0H | Expr::Dwell0D | Expr::Vertex0000 | Expr::Anchor00_8 | Expr::ScopeB0
+                    Expr::Hinge0H
+                        | Expr::Dwell0D
+                        | Expr::Vertex0000
+                        | Expr::Anchor00_8
+                        | Expr::ScopeB0
                 ) {
                     diags.push(Diagnostic {
                         severity: Severity::Error,
@@ -1893,10 +2045,18 @@ fn check_expr_ontology(
                         });
                     } else if matches!(
                         left.as_ref(),
-                        Expr::Hinge0H | Expr::Dwell0D | Expr::Vertex0000 | Expr::Anchor00_8 | Expr::ScopeB0
+                        Expr::Hinge0H
+                            | Expr::Dwell0D
+                            | Expr::Vertex0000
+                            | Expr::Anchor00_8
+                            | Expr::ScopeB0
                     ) || matches!(
                         right.as_ref(),
-                        Expr::Hinge0H | Expr::Dwell0D | Expr::Vertex0000 | Expr::Anchor00_8 | Expr::ScopeB0
+                        Expr::Hinge0H
+                            | Expr::Dwell0D
+                            | Expr::Vertex0000
+                            | Expr::Anchor00_8
+                            | Expr::ScopeB0
                     ) {
                         diags.push(Diagnostic {
                             severity: Severity::Error,
@@ -1991,11 +2151,7 @@ fn check_expr_ontology(
     }
 }
 
-fn topo_sort_nodes(
-    file: &str,
-    nodes: Vec<NodeIr>,
-    diags: &mut Vec<Diagnostic>,
-) -> Vec<NodeIr> {
+fn topo_sort_nodes(file: &str, nodes: Vec<NodeIr>, diags: &mut Vec<Diagnostic>) -> Vec<NodeIr> {
     let mut by_id: BTreeMap<String, NodeIr> = BTreeMap::new();
     for n in nodes {
         by_id.insert(n.id.clone(), n);
@@ -2077,7 +2233,9 @@ fn topo_sort_nodes(
                 "Dependency cycle detected among steps: [{}]. Instructions must form a strict DAG.",
                 cycle_members.join(", ")
             ),
-            suggested_fix: Some("Break the cycle so every step depends strictly on earlier steps.".to_string()),
+            suggested_fix: Some(
+                "Break the cycle so every step depends strictly on earlier steps.".to_string(),
+            ),
             hoisted: false,
         });
         for (_, n) in by_id {

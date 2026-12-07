@@ -13,9 +13,9 @@ pub fn emit_dec_cadence(
     scope: &ScopeDecl,
     imported_declarations: &BTreeMap<String, JsonValue>,
 ) -> Result<String, String> {
-    let decl = imported_declarations
-        .get("aod.main.cadence_ratio")
-        .ok_or("dec-cadence requires an admitted 'use declaration aod.main.cadence_ratio ...' import")?;
+    let decl = imported_declarations.get("aod.main.cadence_ratio").ok_or(
+        "dec-cadence requires an admitted 'use declaration aod.main.cadence_ratio ...' import",
+    )?;
 
     let decl_sha = decl
         .get("declaration_sha256")
@@ -74,7 +74,10 @@ pub fn emit_dec_cadence(
     }
 
     if compared_id == reference_id {
-        return Err("HOLD_ALIASED_LINEAGE: compared_lineage and reference_lineage must be distinct".to_string());
+        return Err(
+            "HOLD_ALIASED_LINEAGE: compared_lineage and reference_lineage must be distinct"
+                .to_string(),
+        );
     }
     if win_lo >= win_hi {
         return Err(format!(
@@ -120,13 +123,15 @@ dec main() -> ():
     let win_hi = {win_hi}
     assert compared_lineage != reference_lineage
     assert win_lo < win_hi
-    let _hdr = write_stdout(join_text([\"declaration aod.main.cadence_ratio sha256 {decl_sha} scope {scope_name} profile {profile_str}\\n\"]))
-    let _ok = {entry_fn}(\"{decl_sha}\", compared_lineage, reference_lineage, win_lo, win_hi)
+    let _hdr = write_stdout(join_text([\"declaration aod.main.cadence_ratio sha256 {decl_sha_esc} scope {scope_name_esc} profile {profile_str}\\n\"]))
+    let _ok = {entry_fn}(\"{decl_sha_esc}\", compared_lineage, reference_lineage, win_lo, win_hi)
     assert _ok == 1
 ",
         scope_name = scope.name,
+        scope_name_esc = escape_dec_str(&scope.name),
         graph_sha = dag.graph_sha256,
         decl_sha = decl_sha,
+        decl_sha_esc = escape_dec_str(decl_sha),
         unit_path = unit_path,
         premises = premises.join(", "),
         module = module,
@@ -135,7 +140,7 @@ dec main() -> ():
         reference_id = reference_id,
         win_lo = win_lo,
         win_hi = win_hi,
-        profile_str = profile_str,
+        profile_str = escape_dec_str(&profile_str),
     ))
 }
 
@@ -168,7 +173,10 @@ pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, Strin
     }
 
     if stride_bips < 1 || initial_due < 0 {
-        return Err("HOLD_INVALID_BIP_RECURRENCE: stride_bips >= 1 and initial_due >= 0 required".to_string());
+        return Err(
+            "HOLD_INVALID_BIP_RECURRENCE: stride_bips >= 1 and initial_due >= 0 required"
+                .to_string(),
+        );
     }
 
     let obs_lits: Vec<String> = observations.iter().map(ToString::to_string).collect();
@@ -207,10 +215,31 @@ dec main() -> ():
 ",
         scope_name = scope.name,
         graph_sha = dag.graph_sha256,
-        reference_clock = reference_clock,
+        reference_clock = escape_dec_str(&reference_clock),
         event_id = event_id,
         initial_due = initial_due,
         stride_bips = stride_bips,
         obs_joined = obs_lits.join(", "),
     ))
+}
+
+fn escape_dec_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_dec_str;
+
+    #[test]
+    fn escapes_dec_string_special_chars() {
+        assert_eq!(
+            escape_dec_str("a\\b\"c\nd\re\tf"),
+            "a\\\\b\\\"c\\nd\\re\\tf"
+        );
+    }
 }

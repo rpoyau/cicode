@@ -80,7 +80,9 @@ impl DeclarationExport {
                 JsonValue::from_entries(vec![
                     (
                         "adjectives",
-                        JsonValue::Array(g.adjectives.iter().cloned().map(JsonValue::Str).collect()),
+                        JsonValue::Array(
+                            g.adjectives.iter().cloned().map(JsonValue::Str).collect(),
+                        ),
                     ),
                     (
                         "default_expr",
@@ -122,7 +124,10 @@ impl DeclarationExport {
                 JsonValue::Array(self.premises.iter().cloned().map(JsonValue::Str).collect()),
             ),
             ("roles", JsonValue::Array(roles.clone())),
-            ("schema", JsonValue::Str("cicode.declaration.v1".to_string())),
+            (
+                "schema",
+                JsonValue::Str("cicode.declaration.v1".to_string()),
+            ),
             ("scope_ast", scope_ast_json.clone()),
             ("semantic_id", JsonValue::Str(self.semantic_id.clone())),
             ("source", source_json.clone()),
@@ -138,7 +143,10 @@ impl DeclarationExport {
                 JsonValue::Array(self.premises.iter().cloned().map(JsonValue::Str).collect()),
             ),
             ("roles", JsonValue::Array(roles)),
-            ("schema", JsonValue::Str("cicode.declaration.v1".to_string())),
+            (
+                "schema",
+                JsonValue::Str("cicode.declaration.v1".to_string()),
+            ),
             ("scope_ast", scope_ast_json),
             ("semantic_id", JsonValue::Str(self.semantic_id.clone())),
             ("source", source_json),
@@ -368,9 +376,25 @@ impl Expr {
             Self::ScopeB0 => "B_0".to_string(),
             Self::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             Self::Int(n) => n.to_string(),
-            Self::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+            Self::Str(s) => format!(
+                "\"{}\"",
+                s.replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t")
+            ),
             Self::Ident(name) => name.clone(),
-            Self::Field { base, field } => format!("{}.{}", base.to_canonical_string(), field),
+            Self::Field { base, field } => {
+                let b = match base.as_ref() {
+                    Self::Binary { .. } | Self::Unary { .. } => {
+                        format!("({})", base.to_canonical_string())
+                    }
+                    Self::Int(n) if *n < 0 => format!("({})", base.to_canonical_string()),
+                    _ => base.to_canonical_string(),
+                };
+                format!("{}.{}", b, field)
+            }
             Self::Call { callee, args } => {
                 let joined: Vec<String> = args.iter().map(Expr::to_canonical_string).collect();
                 format!("{}({})", callee, joined.join(", "))
@@ -388,11 +412,24 @@ impl Expr {
                 format!("{{{}}}", joined.join(", "))
             }
             Self::Window { start, end } => {
-                format!("({}, {}]", start.to_canonical_string(), end.to_canonical_string())
+                format!(
+                    "({}, {}]",
+                    start.to_canonical_string(),
+                    end.to_canonical_string()
+                )
             }
             Self::Unary { op, operand } => match op {
-                UnaryOp::Neg => format!("-{}", operand.to_canonical_string()),
-                UnaryOp::Not => format!("not {}", operand.to_canonical_string()),
+                UnaryOp::Neg => match operand.as_ref() {
+                    Self::Binary { .. } | Self::Unary { .. } => {
+                        format!("-({})", operand.to_canonical_string())
+                    }
+                    Self::Int(n) if *n < 0 => format!("-({})", operand.to_canonical_string()),
+                    _ => format!("-{}", operand.to_canonical_string()),
+                },
+                UnaryOp::Not => match operand.as_ref() {
+                    Self::Binary { .. } => format!("not ({})", operand.to_canonical_string()),
+                    _ => format!("not {}", operand.to_canonical_string()),
+                },
             },
             Self::Binary { op, left, right } => {
                 let l = match left.as_ref() {
@@ -401,6 +438,7 @@ impl Expr {
                 };
                 let r = match right.as_ref() {
                     Self::Binary { .. } => format!("({})", right.to_canonical_string()),
+                    Self::Int(n) if *n < 0 => format!("({})", right.to_canonical_string()),
                     _ => right.to_canonical_string(),
                 };
                 format!("{} {} {}", l, op.as_str(), r)
@@ -521,7 +559,10 @@ pub fn scope_semantic_json(sc: &ScopeDecl) -> JsonValue {
                     "after",
                     JsonValue::Array(st.after.iter().cloned().map(JsonValue::Str).collect()),
                 ),
-                ("body", JsonValue::Array(st.body.iter().map(stmt_semantic_json).collect())),
+                (
+                    "body",
+                    JsonValue::Array(st.body.iter().map(stmt_semantic_json).collect()),
+                ),
                 ("mode", JsonValue::Str(st.mode.as_str().to_string())),
                 ("name", JsonValue::Str(st.name.clone())),
             ])
@@ -554,7 +595,10 @@ pub fn scope_semantic_sha256(sc: &ScopeDecl) -> String {
 fn stmt_semantic_json(st: &Stmt) -> JsonValue {
     match st {
         Stmt::Quarantine { zone, body, .. } => JsonValue::from_entries(vec![
-            ("body", JsonValue::Array(body.iter().map(stmt_semantic_json).collect())),
+            (
+                "body",
+                JsonValue::Array(body.iter().map(stmt_semantic_json).collect()),
+            ),
             ("kind", JsonValue::Str("quarantine".to_string())),
             ("zone", JsonValue::Str(zone.clone())),
         ]),
@@ -567,7 +611,10 @@ fn stmt_semantic_json(st: &Stmt) -> JsonValue {
                 .iter()
                 .map(|(cond, body, _)| {
                     JsonValue::from_entries(vec![
-                        ("body", JsonValue::Array(body.iter().map(stmt_semantic_json).collect())),
+                        (
+                            "body",
+                            JsonValue::Array(body.iter().map(stmt_semantic_json).collect()),
+                        ),
                         ("cond", JsonValue::Str(cond.to_canonical_string())),
                     ])
                 })
@@ -594,7 +641,10 @@ fn stmt_semantic_json(st: &Stmt) -> JsonValue {
             otherwise_hold,
             ..
         } => JsonValue::from_entries(vec![
-            ("body", JsonValue::Array(body.iter().map(stmt_semantic_json).collect())),
+            (
+                "body",
+                JsonValue::Array(body.iter().map(stmt_semantic_json).collect()),
+            ),
             ("bounded", JsonValue::Bool(*bounded)),
             ("iter", JsonValue::Str(iter.to_canonical_string())),
             ("kind", JsonValue::Str("for_each".to_string())),
@@ -631,7 +681,10 @@ fn stmt_semantic_json(st: &Stmt) -> JsonValue {
             ("var", JsonValue::Str(var.clone())),
         ]),
         Stmt::WhileLoop { cond, body, .. } => JsonValue::from_entries(vec![
-            ("body", JsonValue::Array(body.iter().map(stmt_semantic_json).collect())),
+            (
+                "body",
+                JsonValue::Array(body.iter().map(stmt_semantic_json).collect()),
+            ),
             ("cond", JsonValue::Str(cond.to_canonical_string())),
             ("kind", JsonValue::Str("while".to_string())),
         ]),
@@ -679,7 +732,9 @@ fn stmt_semantic_json(st: &Stmt) -> JsonValue {
                     JsonValue::from_entries(vec![
                         (
                             "adverbs",
-                            JsonValue::Array(cl.adverbs.iter().cloned().map(JsonValue::Str).collect()),
+                            JsonValue::Array(
+                                cl.adverbs.iter().cloned().map(JsonValue::Str).collect(),
+                            ),
                         ),
                         (
                             "direct_object",

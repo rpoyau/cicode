@@ -222,7 +222,10 @@ impl<'a> Parser<'a> {
             Some(b'[') => self.parse_array(),
             Some(b'{') => self.parse_object(),
             Some(b'-') | Some(b'0'..=b'9') => self.parse_int(),
-            Some(other) => Err(format!("unexpected byte '{}' at {}", other as char, self.pos)),
+            Some(other) => Err(format!(
+                "unexpected byte '{}' at {}",
+                other as char, self.pos
+            )),
             None => Err("unexpected EOF in JSON".to_string()),
         }
     }
@@ -269,12 +272,52 @@ impl<'a> Parser<'a> {
                             }
                             let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                                 .map_err(|_| "invalid utf8 in \\u escape".to_string())?;
+                            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return Err(format!("invalid hex '{}'", hex));
+                            }
                             let code = u32::from_str_radix(hex, 16)
                                 .map_err(|_| format!("invalid hex '{}'", hex))?;
                             self.pos += 4;
-                            let ch = char::from_u32(code)
-                                .ok_or_else(|| format!("invalid unicode scalar 0x{:x}", code))?;
-                            out.push(ch);
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.pos + 6 > self.bytes.len()
+                                    || &self.bytes[self.pos..self.pos + 2] != b"\\u"
+                                {
+                                    return Err(format!(
+                                        "lone high UTF-16 surrogate 0x{:04x} in JSON string",
+                                        code
+                                    ));
+                                }
+                                let hex2 =
+                                    std::str::from_utf8(&self.bytes[self.pos + 2..self.pos + 6])
+                                        .map_err(|_| "invalid utf8 in \\u escape".to_string())?;
+                                if !hex2.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                    return Err(format!("invalid hex '{}'", hex2));
+                                }
+                                let code2 = u32::from_str_radix(hex2, 16)
+                                    .map_err(|_| format!("invalid hex '{}'", hex2))?;
+                                if !(0xDC00..=0xDFFF).contains(&code2) {
+                                    return Err(format!(
+                                        "high UTF-16 surrogate 0x{:04x} not followed by low surrogate (got 0x{:04x})",
+                                        code, code2
+                                    ));
+                                }
+                                self.pos += 6;
+                                let scalar = 0x10000 + ((code - 0xD800) << 10) + (code2 - 0xDC00);
+                                let ch = char::from_u32(scalar).ok_or_else(|| {
+                                    format!("invalid unicode scalar 0x{:x}", scalar)
+                                })?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(format!(
+                                    "lone low UTF-16 surrogate 0x{:04x} in JSON string",
+                                    code
+                                ));
+                            } else {
+                                let ch = char::from_u32(code).ok_or_else(|| {
+                                    format!("invalid unicode scalar 0x{:x}", code)
+                                })?;
+                                out.push(ch);
+                            }
                         }
                         other => return Err(format!("invalid JSON escape '\\{}'", other as char)),
                     }
@@ -307,6 +350,12 @@ impl<'a> Parser<'a> {
         }
         if self.pos == digit_start {
             return Err(format!("invalid integer at byte {}", start));
+        }
+        if self.bytes[digit_start] == b'0' && (self.pos - digit_start) > 1 {
+            return Err(format!(
+                "leading zeros in JSON number are forbidden per RFC 8259 (byte {})",
+                start
+            ));
         }
         if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
             return Err(format!(
@@ -380,18 +429,62 @@ impl<'a> Parser<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_json, JsonValue};
+    use super::{JsonValue, parse_json};
 
     #[test]
     fn canonical_json_roundtrip_and_float_rejection() {
         let v = JsonValue::from_entries(vec![
             ("z", JsonValue::Int(-42)),
             ("a", JsonValue::Str("hello\n\"world\"".to_string())),
-            ("b", JsonValue::Array(vec![JsonValue::Bool(true), JsonValue::Null])),
+            (
+                "b",
+                JsonValue::Array(vec![JsonValue::Bool(true), JsonValue::Null]),
+            ),
         ]);
         let canon = v.to_canonical_string();
-        assert_eq!(canon, "{\"a\":\"hello\\n\\\"world\\\"\",\"b\":[true,null],\"z\":-42}");
+        assert_eq!(
+            canon,
+            "{\"a\":\"hello\\n\\\"world\\\"\",\"b\":[true,null],\"z\":-42}"
+        );
         assert_eq!(parse_json(&canon).unwrap(), v);
         assert!(parse_json("{\"x\": 1.5}").is_err());
+    }
+
+    #[test]
+    fn rfc8259_leading_zeros_and_utf16_surrogate_pairs() {
+        assert_eq!(parse_json("0").unwrap(), JsonValue::Int(0));
+        assert_eq!(parse_json("-0").unwrap(), JsonValue::Int(0));
+        for bad_num in ["00", "01", "-01", "-00", "{\"k\": 01}", "[00]"] {
+            assert!(
+                parse_json(bad_num).is_err(),
+                "expected leading-zero JSON number '{}' to be rejected",
+                bad_num
+            );
+        }
+
+        // Valid UTF-16 surrogate pair `\uD83D\uDE00` -> `😀`
+        assert_eq!(
+            parse_json("\"\\uD83D\\uDE00\"").unwrap(),
+            JsonValue::Str("😀".to_string())
+        );
+        assert_eq!(
+            parse_json("\"a\\ud83d\\ude00b\"").unwrap(),
+            JsonValue::Str("a😀b".to_string())
+        );
+
+        // Lone surrogates and malformed surrogate sequences must fail closed.
+        for bad_str in [
+            "\"\\uD83D\"",
+            "\"\\uD83Dx\"",
+            "\"\\uD83D\\u0041\"",
+            "\"\\uDE00\"",
+            "\"\\u+123\"",
+        ] {
+            assert!(
+                parse_json(bad_str).is_err(),
+                "expected malformed surrogate JSON string {} to be rejected",
+                bad_str
+            );
+        }
     }
 }

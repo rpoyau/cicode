@@ -16,13 +16,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use cicode_core::dag::CiDag;
-use cicode_core::json::{parse_json, JsonValue};
+use cicode_core::json::{JsonValue, parse_json};
 use cicode_core::lexicon::LexiconRegistry;
 use cicode_core::sha256::sha256_hex;
 use cicode_front::ast::{
     ActionClause, BinaryOp, Expr, ScopeDecl, Stmt, UnaryOp, scope_semantic_sha256,
 };
-use cicode_front::checker::{CheckResult, check_source_with_base};
+use cicode_front::checker::{CheckResult, check_program_with_base, check_source_with_base};
 use cicode_front::compact_manual::{CompactCatalog, expand_compact_bytes, is_compact_source};
 
 use crate::dec_markov::MarkovLoweringParams;
@@ -133,6 +133,192 @@ fn stmts_have_foundation_null(stmts: &[Stmt]) -> bool {
     false
 }
 
+fn is_reserved_cicode_ident(name: &str) -> bool {
+    name.starts_with("__cicode_") || name == "_cicode_parse_cli_arg"
+}
+
+fn check_no_reserved_ident(name: &str) -> Result<(), String> {
+    if is_reserved_cicode_ident(name) {
+        return Err(format!(
+            "reserved internal identifier '{}' starting with '__cicode_' is forbidden in dec-pure lowering",
+            name
+        ));
+    }
+    Ok(())
+}
+
+fn check_expr_no_reserved_idents(expr: &Expr) -> Result<(), String> {
+    match expr {
+        Expr::Ident(id) => check_no_reserved_ident(id),
+        Expr::Field { base, field } => {
+            check_no_reserved_ident(field)?;
+            check_expr_no_reserved_idents(base)
+        }
+        Expr::Call { callee, args } => {
+            check_no_reserved_ident(callee)?;
+            for a in args {
+                check_expr_no_reserved_idents(a)?;
+            }
+            Ok(())
+        }
+        Expr::Tuple(xs) | Expr::List(xs) | Expr::Set(xs) => {
+            for x in xs {
+                check_expr_no_reserved_idents(x)?;
+            }
+            Ok(())
+        }
+        Expr::Window { start, end } => {
+            check_expr_no_reserved_idents(start)?;
+            check_expr_no_reserved_idents(end)
+        }
+        Expr::Unary { operand, .. } => check_expr_no_reserved_idents(operand),
+        Expr::Binary { left, right, .. } => {
+            check_expr_no_reserved_idents(left)?;
+            check_expr_no_reserved_idents(right)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_stmts_no_reserved_idents(stmts: &[Stmt]) -> Result<(), String> {
+    for s in stmts {
+        match s {
+            Stmt::Quarantine { body, .. } => check_stmts_no_reserved_idents(body)?,
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (cond, body, _) in branches {
+                    check_expr_no_reserved_idents(cond)?;
+                    check_stmts_no_reserved_idents(body)?;
+                }
+                if let Some(ob) = otherwise {
+                    check_stmts_no_reserved_idents(ob)?;
+                }
+            }
+            Stmt::ForEach {
+                var,
+                iter,
+                body,
+                otherwise_hold,
+                ..
+            } => {
+                check_no_reserved_ident(var)?;
+                check_expr_no_reserved_idents(iter)?;
+                check_stmts_no_reserved_idents(body)?;
+                if let Some((_, Some(c))) = otherwise_hold {
+                    check_expr_no_reserved_idents(c)?;
+                }
+            }
+            Stmt::WhileLoop { cond, body, .. } => {
+                check_expr_no_reserved_idents(cond)?;
+                check_stmts_no_reserved_idents(body)?;
+            }
+            Stmt::Hold { carrying, .. } => {
+                if let Some(c) = carrying {
+                    check_expr_no_reserved_idents(c)?;
+                }
+            }
+            Stmt::ActionChain { clauses, .. } => {
+                for (_, cl) in clauses {
+                    if let Some(d) = &cl.direct_object {
+                        check_expr_no_reserved_idents(d)?;
+                    }
+                    for (_, e) in &cl.prepositions {
+                        check_expr_no_reserved_idents(e)?;
+                    }
+                    if let Some((_, Some(c))) = &cl.otherwise_hold {
+                        check_expr_no_reserved_idents(c)?;
+                    }
+                    for b in &cl.yields {
+                        check_no_reserved_ident(&b.name)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_scope_no_reserved_idents(scope: &ScopeDecl) -> Result<(), String> {
+    check_no_reserved_ident(&scope.name)?;
+    for g in scope.givens.iter().chain(scope.midstream_givens.iter()) {
+        check_no_reserved_ident(&g.name)?;
+        if let Some(d) = &g.domain_expr {
+            check_expr_no_reserved_idents(d)?;
+        }
+        if let Some(e) = &g.default_expr {
+            check_expr_no_reserved_idents(e)?;
+        }
+    }
+    for st in &scope.steps {
+        check_no_reserved_ident(&st.name)?;
+        check_stmts_no_reserved_idents(&st.body)?;
+    }
+    for (e, _) in &scope.emits {
+        check_expr_no_reserved_idents(e)?;
+    }
+    for (e, _) in &scope.falsifiers {
+        check_expr_no_reserved_idents(e)?;
+    }
+    Ok(())
+}
+
+const DEC_CLI_ARG_PARSER_HELPERS: &str = "\
+dec __cicode_trap_num() -> num:
+    assert 0 == 1
+    0
+
+dec __cicode_find_slash(s: [num], pos: num, n: num) -> num:
+    select(
+        pos >= n,
+        -1,
+        select(s[pos] == 47, pos, __cicode_find_slash(s, pos + 1, n)),
+    )
+
+dec __cicode_parse_uint_range(s: [num], pos: num, hi: num, acc: num) -> num:
+    select(
+        pos >= hi,
+        acc,
+        __cicode_parse_uint_step(s, pos, hi, acc),
+    )
+
+dec __cicode_parse_uint_step(s: [num], pos: num, hi: num, acc: num) -> num:
+    let c = s[pos]
+    assert c >= 48 and c <= 57
+    __cicode_parse_uint_range(s, pos + 1, hi, acc * 10 + (c - 48))
+
+dec __cicode_parse_cli_slash(s: [num], start: num, slash_p: num, n: num, sign_v: num) -> num:
+    assert slash_p > start and (slash_p + 1) < n
+    let neg_den = s[slash_p + 1] == 45
+    let den_start = select(neg_den, slash_p + 2, slash_p + 1)
+    let den_sign = select(neg_den, -1, 1)
+    assert den_start < n
+    let np = __cicode_parse_uint_range(s, start, slash_p, 0)
+    let dp = __cicode_parse_uint_range(s, den_start, n, 0)
+    assert dp > 0
+    (sign_v * np) / (den_sign * dp)
+
+dec _cicode_parse_cli_arg(s: [num], is_int: num) -> num:
+    let n = len(s)
+    assert n >= 1
+    let is_neg = s[0] == 45
+    let start = select(is_neg, 1, 0)
+    assert start < n
+    let sign_v = select(is_neg, -1, 1)
+    let slash_p = __cicode_find_slash(s, start, n)
+    select(
+        slash_p < 0,
+        sign_v * __cicode_parse_uint_range(s, start, n, 0),
+        select(
+            is_int == 1,
+            __cicode_trap_num(),
+            __cicode_parse_cli_slash(s, start, slash_p, n, sign_v),
+        ),
+    )
+";
+
 /// Lowers a converged pure-`num` `ScopeDecl` into a directly executable D.E.C. unit (`dec main() -> ():`).
 pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     if scope_has_foundation_null(scope) {
@@ -141,12 +327,13 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
                 .to_string(),
         );
     }
+    check_scope_no_reserved_idents(scope)?;
 
     let mut adapter_imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut main_lines: Vec<String> = Vec::new();
     let mut helper_fns: Vec<String> = Vec::new();
     let mut helper_counter: usize = 0;
-    let mut bound_vars: BTreeSet<String> = BTreeSet::new();
+    let mut bound_vars: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut cli_arg_slot: usize = 1;
 
     // 1. Lower `given` premises (supporting `adapter_entry = "local::<mod>::<fn>"` and CLI `-- <args>` overrides).
@@ -169,14 +356,21 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
                 }
             }
         }
+        let is_int_type = matches!(
+            g.noun_type.as_str(),
+            "int" | "integer" | "count" | "lineage" | "event"
+        );
+        let is_num_cli_type = is_int_type
+            || matches!(
+                g.noun_type.as_str(),
+                "num" | "rational" | "fraction" | "ratio" | "value" | "threshold" | "score"
+            );
+        let is_int_flag = if is_int_type { 1 } else { 0 };
+
         match &g.default_expr {
             Some(Expr::Str(s)) => {
-                main_lines.push(format!(
-                    "    let {} = \"{}\"",
-                    g.name,
-                    escape_dec_str(s)
-                ));
-                bound_vars.insert(g.name.clone());
+                main_lines.push(format!("    let {} = \"{}\"", g.name, escape_dec_str(s)));
+                bound_vars.insert(g.name.clone(), "[num]");
             }
             Some(Expr::List(items)) => {
                 let elems: Result<Vec<String>, String> =
@@ -187,32 +381,29 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
                 } else {
                     main_lines.push(format!("    let {} = [{}]", g.name, elems.join(", ")));
                 }
-                bound_vars.insert(g.name.clone());
+                bound_vars.insert(g.name.clone(), "[num]");
             }
             Some(def_expr) => {
                 let def_dec = lower_pure_expr(def_expr)?;
-                if matches!(
-                    g.noun_type.as_str(),
-                    "integer" | "rational" | "count" | "ratio" | "value" | "threshold" | "score"
-                ) {
+                if is_num_cli_type && !matches!(def_expr, Expr::Bool(_)) {
                     main_lines.push(format!(
-                        "    let {} = select(len(_cli) > {}, parse_printed_rational(_cli[{}], 1), {})",
-                        g.name, cli_arg_slot, cli_arg_slot, def_dec
+                        "    let {} = select(len(__cicode_cli) > {}, _cicode_parse_cli_arg(__cicode_cli[{}], {}), {})",
+                        g.name, cli_arg_slot, cli_arg_slot, is_int_flag, def_dec
                     ));
                     cli_arg_slot += 1;
                 } else {
                     main_lines.push(format!("    let {} = {}", g.name, def_dec));
                 }
-                bound_vars.insert(g.name.clone());
+                bound_vars.insert(g.name.clone(), "num");
             }
             None => {
-                main_lines.push(format!("    assert len(_cli) > {}", cli_arg_slot));
+                main_lines.push(format!("    assert len(__cicode_cli) > {}", cli_arg_slot));
                 main_lines.push(format!(
-                    "    let {} = parse_printed_rational(_cli[{}], 1)",
-                    g.name, cli_arg_slot
+                    "    let {} = _cicode_parse_cli_arg(__cicode_cli[{}], {})",
+                    g.name, cli_arg_slot, is_int_flag
                 ));
                 cli_arg_slot += 1;
-                bound_vars.insert(g.name.clone());
+                bound_vars.insert(g.name.clone(), "num");
             }
         }
     }
@@ -230,17 +421,15 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
 
     // 3. Lower `falsify when:` guards.
     for (fexpr, line) in &scope.falsifiers {
-        let lowered = lower_pure_expr(fexpr)
-            .map_err(|e| format!("line {}: {}", line, e))?;
+        let lowered = lower_pure_expr(fexpr).map_err(|e| format!("line {}: {}", line, e))?;
         main_lines.push(format!("    assert not ({})", lowered));
     }
 
     // 4. Lower `emit` outputs via `write_stdout`.
     for (idx, (e, line)) in scope.emits.iter().enumerate() {
-        let lowered = lower_pure_expr(e)
-            .map_err(|err| format!("line {}: {}", line, err))?;
+        let lowered = lower_pure_expr(e).map_err(|err| format!("line {}: {}", line, err))?;
         main_lines.push(format!(
-            "    let _emit_{} = write_stdout(concat(num_to_text({}), \"\\n\"))",
+            "    let __cicode_emit_{} = write_stdout(concat(num_to_text({}), \"\\n\"))",
             idx + 1,
             lowered
         ));
@@ -254,11 +443,15 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
         scope_semantic_sha256(scope)
     ));
     header.push_str("use aod::sys:\n    cli_args, num_to_text, write_stdout\n");
-    header.push_str("use dec::stdlib::text:\n    parse_printed_rational\n");
     for (m, syms) in &adapter_imports {
         header.push_str(&format!("use local::{}:\n    {}\n", m, syms.join(", ")));
     }
     header.push('\n');
+
+    if cli_arg_slot > 1 {
+        header.push_str(DEC_CLI_ARG_PARSER_HELPERS);
+        header.push('\n');
+    }
 
     for hf in &helper_fns {
         header.push_str(hf);
@@ -266,16 +459,79 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     }
 
     header.push_str("dec main() -> ():\n");
-    header.push_str("    let _cli = cli_args()\n");
+    header.push_str("    let __cicode_cli = cli_args()\n");
     for l in &main_lines {
         header.push_str(l);
         header.push('\n');
     }
     if main_lines.is_empty() {
-        header.push_str("    let _noop = 0\n");
+        header.push_str("    let __cicode_noop = 0\n");
     }
 
     Ok(header)
+}
+
+fn lower_when_branch_helper(
+    body: &[Stmt],
+    target_var: Option<&str>,
+    helper_fns: &mut Vec<String>,
+    helper_counter: &mut usize,
+    bound_vars: &BTreeMap<String, &'static str>,
+) -> Result<String, String> {
+    let mut needed = BTreeSet::new();
+    collect_body_idents(body, &mut needed);
+    if let Some(vname) = target_var {
+        if bound_vars.contains_key(vname) {
+            needed.insert(vname.to_string());
+        }
+    }
+    let params: Vec<(String, &'static str)> = needed
+        .into_iter()
+        .filter_map(|id| bound_vars.get(&id).map(|&ty| (id, ty)))
+        .collect();
+
+    *helper_counter += 1;
+    let fn_name = format!("__cicode_when_br_{}", *helper_counter);
+
+    let mut branch_bound: BTreeMap<String, &'static str> = params.iter().cloned().collect();
+    let mut branch_lines: Vec<String> = Vec::new();
+    lower_pure_step_stmts(
+        body,
+        &mut branch_lines,
+        helper_fns,
+        helper_counter,
+        &mut branch_bound,
+    )?;
+
+    if let Some(vname) = target_var {
+        if branch_bound.contains_key(vname) {
+            branch_lines.push(format!("    {}", vname));
+        } else {
+            branch_lines.push("    0".to_string());
+        }
+    } else {
+        branch_lines.push("    0".to_string());
+    }
+
+    let sig = params
+        .iter()
+        .map(|(id, ty)| format!("{}: {}", id, ty))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let call_args = params
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let helper = format!(
+        "dec {}({}) -> num:\n{}\n",
+        fn_name,
+        sig,
+        branch_lines.join("\n")
+    );
+    helper_fns.push(helper);
+    Ok(format!("{}({})", fn_name, call_args))
 }
 
 fn lower_pure_step_stmts(
@@ -283,53 +539,54 @@ fn lower_pure_step_stmts(
     main_lines: &mut Vec<String>,
     helper_fns: &mut Vec<String>,
     helper_counter: &mut usize,
-    bound_vars: &mut BTreeSet<String>,
+    bound_vars: &mut BTreeMap<String, &'static str>,
 ) -> Result<(), String> {
     for stmt in stmts {
         match stmt {
             Stmt::ActionChain { clauses, .. } => {
                 for (join, cl) in clauses {
                     let _ = join;
-                    lower_pure_clause(cl, main_lines, bound_vars)?;
+                    lower_pure_clause(cl, main_lines, helper_counter, bound_vars)?;
                 }
             }
             Stmt::When {
                 branches,
                 otherwise,
-                line,
+                ..
             } => {
-                // Collect yielded bindings from branches to form pure `select(...)` assignments!
+                // Lazy branch-helper lowering for BOTH yielding and non-yielding `Stmt::When`:
+                // only the first matching `when` branch (or `otherwise`) executes at runtime!
                 let target_var = find_stmt_yield_var(stmt);
+                let mut acc = match otherwise {
+                    Some(ob) => lower_when_branch_helper(
+                        ob,
+                        target_var.as_deref(),
+                        helper_fns,
+                        helper_counter,
+                        bound_vars,
+                    )?,
+                    None => "0".to_string(),
+                };
+                for (cond, body, _) in branches.iter().rev() {
+                    let cond_s = lower_pure_expr(cond)?;
+                    let br_call = lower_when_branch_helper(
+                        body,
+                        target_var.as_deref(),
+                        helper_fns,
+                        helper_counter,
+                        bound_vars,
+                    )?;
+                    acc = format!("select({}, {}, {})", cond_s, br_call, acc);
+                }
                 if let Some(vname) = target_var {
-                    let else_expr = match otherwise {
-                        Some(ob) => extract_branch_value_expr(ob, &vname)?,
-                        None => "0".to_string(),
-                    };
-                    let mut acc = else_expr;
-                    for (cond, body, _) in branches.iter().rev() {
-                        let cond_s = lower_pure_expr(cond)?;
-                        let br_val = extract_branch_value_expr(body, &vname)?;
-                        acc = format!("select({}, {}, {})", cond_s, br_val, acc);
-                    }
                     main_lines.push(format!("    let {} = {}", vname, acc));
-                    bound_vars.insert(vname);
+                    bound_vars.insert(vname, "num");
                 } else {
-                    // Guard assertion / hold branch
-                    for (cond, body, _) in branches {
-                        let cond_s = lower_pure_expr(cond)?;
-                        if body.iter().any(|b| matches!(b, Stmt::Hold { .. })) {
-                            main_lines.push(format!("    assert not ({})", cond_s));
-                        } else {
-                            let _ = line;
-                            lower_pure_step_stmts(
-                                body,
-                                main_lines,
-                                helper_fns,
-                                helper_counter,
-                                bound_vars,
-                            )?;
-                        }
-                    }
+                    *helper_counter += 1;
+                    main_lines.push(format!(
+                        "    let __cicode_guard_{} = {}",
+                        *helper_counter, acc
+                    ));
                 }
             }
             Stmt::ForEach {
@@ -348,70 +605,83 @@ fn lower_pure_step_stmts(
                     ));
                 }
                 let iter_dec = lower_pure_expr(iter)?;
-                let target_var = find_stmts_yield_var(body)
-                    .unwrap_or_else(|| format!("_loop_acc_{}", *helper_counter + 1));
-                let body_expr = extract_loop_step_expr(body, var, &target_var)?;
                 *helper_counter += 1;
-                let fn_name = format!("fold_foreach_{}", *helper_counter);
+                let loop_id = *helper_counter;
+                let user_target_var = find_stmts_yield_var(body);
+                let target_var = user_target_var
+                    .clone()
+                    .unwrap_or_else(|| format!("__cicode_loop_acc_{}", loop_id));
+                let (body_expr, mentions_acc) =
+                    extract_loop_step_expr(body, var, user_target_var.as_deref())?;
+                let fn_name = format!("fold_foreach_{}", loop_id);
+                let iter_var = format!("__cicode_iter_{}", loop_id);
 
-                // Pass currently bound scalar numeric premises/variables needed by `body_expr`.
+                // Pass currently bound variables needed by `body` without colliding with `__cicode_*` parameters.
                 let mut needed_idents = BTreeSet::new();
                 collect_body_idents(body, &mut needed_idents);
                 needed_idents.remove(var);
-                needed_idents.remove(&target_var);
-                let extra_vars: Vec<String> = needed_idents
+                if let Some(utv) = &user_target_var {
+                    needed_idents.remove(utv);
+                }
+                let extra_vars: Vec<(String, &'static str)> = needed_idents
                     .into_iter()
-                    .filter(|id| bound_vars.contains(id))
+                    .filter_map(|id| bound_vars.get(&id).map(|&ty| (id, ty)))
                     .collect();
 
                 let mut sig_params = vec![
-                    "xs: [num]".to_string(),
-                    "idx: num".to_string(),
-                    "n: num".to_string(),
-                    format!("{}: num", target_var),
+                    "__cicode_xs: [num]".to_string(),
+                    "__cicode_idx: num".to_string(),
+                    "__cicode_n: num".to_string(),
+                    "__cicode_acc: num".to_string(),
+                ];
+                let mut fwd_args = vec![
+                    "__cicode_xs".to_string(),
+                    "__cicode_idx".to_string(),
+                    "__cicode_n".to_string(),
+                    "__cicode_acc".to_string(),
                 ];
                 let mut rec_args = vec![
-                    "xs".to_string(),
-                    "idx + 1".to_string(),
-                    "n".to_string(),
+                    "__cicode_xs".to_string(),
+                    "__cicode_idx + 1".to_string(),
+                    "__cicode_n".to_string(),
                     body_expr,
                 ];
+                let init_acc = match &user_target_var {
+                    Some(utv) if bound_vars.contains_key(utv) => utv.clone(),
+                    _ => "0".to_string(),
+                };
                 let mut call_args = vec![
-                    "_iter_xs".to_string(),
+                    iter_var.clone(),
                     "0".to_string(),
-                    "len(_iter_xs)".to_string(),
-                    if bound_vars.contains(&target_var) {
-                        target_var.clone()
-                    } else {
-                        "0".to_string()
-                    },
+                    format!("len({})", iter_var),
+                    init_acc,
                 ];
-                for ev in &extra_vars {
-                    sig_params.push(format!("{}: num", ev));
+                for (ev, ty) in &extra_vars {
+                    sig_params.push(format!("{}: {}", ev, ty));
+                    fwd_args.push(ev.clone());
                     rec_args.push(ev.clone());
                     call_args.push(ev.clone());
                 }
 
+                let bind_acc_line = match (&user_target_var, mentions_acc) {
+                    (Some(utv), true) if utv != var => format!("    let {} = __cicode_acc\n", utv),
+                    _ => String::new(),
+                };
+
                 let helper = format!(
-                    "dec {fn_name}({sig}) -> num:\n    select(\n        idx >= n,\n        {acc},\n        {fn_name}_step({fwd}),\n    )\n\ndec {fn_name}_step({sig}) -> num:\n    let {loop_var} = xs[idx]\n    {fn_name}({rec})\n",
+                    "dec {fn_name}({sig}) -> num:\n    select(\n        __cicode_idx >= __cicode_n,\n        __cicode_acc,\n        {fn_name}_step({fwd}),\n    )\n\ndec {fn_name}_step({sig}) -> num:\n    let {loop_var} = __cicode_xs[__cicode_idx]\n{bind_acc_line}    {fn_name}({rec})\n",
                     fn_name = fn_name,
                     sig = sig_params.join(", "),
-                    acc = target_var,
-                    fwd = std::iter::once("xs".to_string())
-                        .chain(std::iter::once("idx".to_string()))
-                        .chain(std::iter::once("n".to_string()))
-                        .chain(std::iter::once(target_var.clone()))
-                        .chain(extra_vars.iter().cloned())
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    fwd = fwd_args.join(", "),
                     loop_var = var,
+                    bind_acc_line = bind_acc_line,
                     rec = rec_args.join(", "),
                 );
                 helper_fns.push(helper);
 
-                main_lines.push(format!("    let _iter_xs = {}", iter_dec));
+                main_lines.push(format!("    let {} = {}", iter_var, iter_dec));
                 if let Some(mb) = max_bound {
-                    main_lines.push(format!("    assert len(_iter_xs) <= {}", mb));
+                    main_lines.push(format!("    assert len({}) <= {}", iter_var, mb));
                 }
                 main_lines.push(format!(
                     "    let {} = {}({})",
@@ -419,20 +689,16 @@ fn lower_pure_step_stmts(
                     fn_name,
                     call_args.join(", ")
                 ));
-                bound_vars.insert(target_var);
+                if user_target_var.is_some() {
+                    bound_vars.insert(target_var, "num");
+                }
             }
             Stmt::Hold { code, .. } => {
                 main_lines.push(format!("    # hold {}", code));
                 main_lines.push("    assert 0 == 1".to_string());
             }
             Stmt::Quarantine { body, .. } => {
-                lower_pure_step_stmts(
-                    body,
-                    main_lines,
-                    helper_fns,
-                    helper_counter,
-                    bound_vars,
-                )?;
+                lower_pure_step_stmts(body, main_lines, helper_fns, helper_counter, bound_vars)?;
             }
             Stmt::WhileLoop { line, .. } => {
                 return Err(format!(
@@ -448,16 +714,17 @@ fn lower_pure_step_stmts(
 fn lower_pure_clause(
     cl: &ActionClause,
     main_lines: &mut Vec<String>,
-    bound_vars: &mut BTreeSet<String>,
+    helper_counter: &mut usize,
+    bound_vars: &mut BTreeMap<String, &'static str>,
 ) -> Result<(), String> {
-    if cl.verb == "verify" || cl.verb == "check" {
+    if cl.verb == "verify" || cl.verb == "check" || cl.verb == "require" {
         if let Some(obj) = &cl.direct_object {
             let cond = lower_pure_expr(obj)?;
             main_lines.push(format!("    assert {}", cond));
         }
         for b in &cl.yields {
             main_lines.push(format!("    let {} = 1", b.name));
-            bound_vars.insert(b.name.clone());
+            bound_vars.insert(b.name.clone(), "num");
         }
         return Ok(());
     }
@@ -475,11 +742,15 @@ fn lower_pure_clause(
     };
 
     if cl.yields.is_empty() {
-        main_lines.push(format!("    let _step_tmp = {}", val_expr));
+        *helper_counter += 1;
+        main_lines.push(format!(
+            "    let __cicode_tmp_{} = {}",
+            *helper_counter, val_expr
+        ));
     } else {
         for b in &cl.yields {
             main_lines.push(format!("    let {} = {}", b.name, val_expr));
-            bound_vars.insert(b.name.clone());
+            bound_vars.insert(b.name.clone(), "num");
         }
     }
     Ok(())
@@ -502,54 +773,41 @@ fn find_stmt_yield_var(stmt: &Stmt) -> Option<String> {
             }
             None
         }
+        Stmt::ForEach { body, .. } | Stmt::Quarantine { body, .. } => find_stmts_yield_var(body),
+        Stmt::ActionChain { clauses, .. } => {
+            let mut last = None;
+            for (_, cl) in clauses {
+                if let Some(b) = cl.yields.last() {
+                    last = Some(b.name.clone());
+                }
+            }
+            last
+        }
         _ => None,
     }
 }
 
 fn find_stmts_yield_var(stmts: &[Stmt]) -> Option<String> {
+    let mut last = None;
     for s in stmts {
-        if let Stmt::ActionChain { clauses, .. } = s {
-            for (_, cl) in clauses {
-                if let Some(b) = cl.yields.first() {
-                    return Some(b.name.clone());
-                }
-            }
+        if let Some(v) = find_stmt_yield_var(s) {
+            last = Some(v);
         }
     }
-    None
+    last
 }
 
-fn extract_branch_value_expr(stmts: &[Stmt], target_var: &str) -> Result<String, String> {
-    for s in stmts {
-        match s {
-            Stmt::ActionChain { clauses, .. } => {
-                for (_, cl) in clauses {
-                    if cl.yields.iter().any(|b| b.name == target_var) || !cl.yields.is_empty() {
-                        if let Some((_, e)) = cl
-                            .prepositions
-                            .iter()
-                            .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using" | "on"))
-                        {
-                            return lower_pure_expr(e);
-                        }
-                        if let Some(obj) = &cl.direct_object {
-                            return lower_pure_expr(obj);
-                        }
-                    }
-                }
-            }
-            Stmt::Hold { .. } => return Ok("0".to_string()),
-            _ => {}
-        }
-    }
-    Ok("0".to_string())
+fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
+    let mut ids = BTreeSet::new();
+    expr.collect_root_idents(&mut ids);
+    ids.contains(target)
 }
 
 fn extract_loop_step_expr(
     stmts: &[Stmt],
     loop_var: &str,
-    acc_var: &str,
-) -> Result<String, String> {
+    acc_var: Option<&str>,
+) -> Result<(String, bool), String> {
     for s in stmts {
         if let Stmt::ActionChain { clauses, .. } = s {
             for (_, cl) in clauses {
@@ -559,25 +817,25 @@ fn extract_loop_step_expr(
                     .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using"))
                 {
                     let rendered = lower_pure_expr(e)?;
-                    if rendered.contains(acc_var) {
-                        return Ok(rendered);
+                    if acc_var.is_some_and(|av| expr_mentions_ident(e, av)) {
+                        return Ok((rendered, true));
                     }
-                    return Ok(format!("({} + ({}))", acc_var, rendered));
+                    return Ok((format!("(__cicode_acc + ({}))", rendered), false));
                 }
                 if let Some(obj) = &cl.direct_object {
+                    if acc_var.is_some_and(|av| matches!(obj, Expr::Ident(id) if id == av)) {
+                        return Ok((format!("(__cicode_acc + {})", loop_var), false));
+                    }
                     let rendered = lower_pure_expr(obj)?;
-                    if rendered == acc_var {
-                        return Ok(format!("({} + {})", acc_var, loop_var));
+                    if acc_var.is_some_and(|av| expr_mentions_ident(obj, av)) {
+                        return Ok((rendered, true));
                     }
-                    if rendered.contains(acc_var) {
-                        return Ok(rendered);
-                    }
-                    return Ok(format!("({} + ({}))", acc_var, rendered));
+                    return Ok((format!("(__cicode_acc + ({}))", rendered), false));
                 }
             }
         }
     }
-    Ok(format!("({} + {})", acc_var, loop_var))
+    Ok((format!("(__cicode_acc + {})", loop_var), false))
 }
 
 fn collect_body_idents(stmts: &[Stmt], out: &mut BTreeSet<String>) {
@@ -590,6 +848,9 @@ fn collect_body_idents(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                     }
                     for (_, e) in &cl.prepositions {
                         e.collect_root_idents(out);
+                    }
+                    if let Some((_, Some(c))) = &cl.otherwise_hold {
+                        c.collect_root_idents(out);
                     }
                 }
             }
@@ -606,20 +867,43 @@ fn collect_body_idents(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                     collect_body_idents(ob, out);
                 }
             }
-            Stmt::ForEach { iter, body, .. } => {
+            Stmt::ForEach {
+                var,
+                iter,
+                body,
+                otherwise_hold,
+                ..
+            } => {
                 iter.collect_root_idents(out);
+                let mut sub = BTreeSet::new();
+                collect_body_idents(body, &mut sub);
+                sub.remove(var);
+                out.extend(sub);
+                if let Some((_, Some(c))) = otherwise_hold {
+                    c.collect_root_idents(out);
+                }
+            }
+            Stmt::Quarantine { body, .. } => {
                 collect_body_idents(body, out);
             }
-            _ => {}
+            Stmt::Hold { carrying, .. } => {
+                if let Some(c) = carrying {
+                    c.collect_root_idents(out);
+                }
+            }
+            Stmt::WhileLoop { cond, body, .. } => {
+                cond.collect_root_idents(out);
+                collect_body_idents(body, out);
+            }
         }
     }
 }
 
 fn lower_pure_expr(expr: &Expr) -> Result<String, String> {
     match expr {
-        Expr::FoundationNull => Err(
-            "IllicitNullInfinityCoercion: Null / ∞ cannot be coerced to num".to_string(),
-        ),
+        Expr::FoundationNull => {
+            Err("IllicitNullInfinityCoercion: Null / ∞ cannot be coerced to num".to_string())
+        }
         Expr::Null => Err("null sentinel cannot be coerced to bare num".to_string()),
         Expr::Hinge0H => Ok("0_H".to_string()),
         Expr::Dwell0D => Ok("0_D".to_string()),
@@ -631,6 +915,7 @@ fn lower_pure_expr(expr: &Expr) -> Result<String, String> {
         Expr::Int(n) => Ok(n.to_string()),
         Expr::Str(s) => Ok(format!("\"{}\"", escape_dec_str(s))),
         Expr::Ident(id) => {
+            check_no_reserved_ident(id)?;
             if matches!(
                 id.as_str(),
                 "Null" | "null_infinity" | "infinity" | "inf" | "INF" | "Infinity"
@@ -643,6 +928,7 @@ fn lower_pure_expr(expr: &Expr) -> Result<String, String> {
         }
         Expr::Field { base, field } => Ok(format!("{}.{}", lower_pure_expr(base)?, field)),
         Expr::Call { callee, args } => {
+            check_no_reserved_ident(callee)?;
             if matches!(callee.as_str(), "inf" | "infinity" | "float_inf") {
                 return Err(
                     "IllicitNullInfinityCoercion: float/infinite constructor forbidden".to_string(),
@@ -653,8 +939,7 @@ fn lower_pure_expr(expr: &Expr) -> Result<String, String> {
             Ok(format!("{}({})", callee, lowered_args?.join(", ")))
         }
         Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
-            let lowered: Result<Vec<String>, String> =
-                items.iter().map(lower_pure_expr).collect();
+            let lowered: Result<Vec<String>, String> = items.iter().map(lower_pure_expr).collect();
             Ok(format!("[{}]", lowered?.join(", ")))
         }
         Expr::Window { start, end } => Ok(format!(
@@ -722,57 +1007,155 @@ pub fn resolve_executable_target(
         .scopes
         .first()
         .ok_or("no executable scope in CICode unit")?;
-    let dag = res.dags.first().ok_or("no converged CiDag in CICode unit")?;
+    let dag = res
+        .dags
+        .first()
+        .ok_or("no converged CiDag in CICode unit")?;
     if !res.imported_declarations.is_empty() {
         Ok(Target::DecCadence)
     } else if dag.lexicon_pins.contains_key("markov") {
         Ok(Target::DecMarkov)
     } else if dag.lexicon_pins.contains_key("bip_timeline") {
         Ok(Target::DecTimeline)
-    } else if catalog
-        .domains
-        .values()
-        .any(|d| d.scope_name == scope.name)
-    {
+    } else if catalog.domains.values().any(|d| d.scope_name == scope.name) {
         Ok(Target::DecNativeManual)
     } else {
         Ok(Target::DecPure)
     }
 }
 
-fn apply_operand_overrides(scope: &mut ScopeDecl, operands: &BTreeMap<String, String>) -> Result<(), String> {
+#[derive(Clone, Debug)]
+enum PrepareError {
+    InvalidSource(String),
+    InvalidOperand(String),
+}
+
+impl From<String> for PrepareError {
+    fn from(s: String) -> Self {
+        Self::InvalidSource(s)
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(s: &str) -> Self {
+        Self::InvalidSource(s.to_string())
+    }
+}
+
+impl fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSource(m) | Self::InvalidOperand(m) => write!(f, "{}", m),
+        }
+    }
+}
+
+fn parse_strict_exact_int(raw: &str) -> Option<i128> {
+    if raw.is_empty() {
+        return None;
+    }
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<i128>().ok()
+}
+
+pub fn apply_operand_overrides(
+    scope: &mut ScopeDecl,
+    operands: &BTreeMap<String, String>,
+) -> Result<(), String> {
     for (k, raw_val) in operands {
         let g = scope
             .givens
             .iter_mut()
             .find(|g| g.name == *k)
             .ok_or_else(|| format!("unknown operand '{}' for scope '{}'", k, scope.name))?;
-        let trimmed = raw_val.trim();
-        let expr = if let Ok(n) = trimmed.parse::<i128>() {
+
+        let nt = g.noun_type.as_str();
+        let is_str_type = matches!(
+            nt,
+            "str"
+                | "string"
+                | "text"
+                | "boundary"
+                | "cadence_profile"
+                | "spec"
+                | "summary"
+                | "reference"
+                | "finite_model"
+        ) || (nt == "value" && matches!(&g.default_expr, Some(Expr::Str(_))));
+
+        let is_bool_type = matches!(nt, "bool" | "boolean" | "verdict")
+            || (nt == "value" && matches!(&g.default_expr, Some(Expr::Bool(_))));
+
+        let is_int_type = matches!(nt, "int" | "integer" | "count" | "lineage" | "event");
+
+        let is_rat_type = matches!(
+            nt,
+            "num" | "rational" | "fraction" | "ratio" | "score" | "threshold" | "value"
+        );
+
+        let expr = if is_str_type {
+            Expr::Str(raw_val.clone())
+        } else if is_bool_type {
+            match raw_val.as_str() {
+                "true" => Expr::Bool(true),
+                "false" => Expr::Bool(false),
+                _ => {
+                    return Err(format!(
+                        "invalid boolean operand '{}={}' for premise '{}' of type '{}'; expected 'true' or 'false'",
+                        k, raw_val, g.name, g.noun_type
+                    ));
+                }
+            }
+        } else if is_int_type {
+            let n = parse_strict_exact_int(raw_val).ok_or_else(|| {
+                format!(
+                    "invalid exact integer operand '{}={}' for premise '{}' of type '{}'",
+                    k, raw_val, g.name, g.noun_type
+                )
+            })?;
             Expr::Int(n)
-        } else if let Some((ns, ds)) = trimmed.split_once('/') {
-            let num: i128 = ns
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid rational numerator in operand '{}={}'", k, raw_val))?;
-            let den: i128 = ds
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid rational denominator in operand '{}={}'", k, raw_val))?;
-            if den == 0 {
-                return Err(format!("zero denominator in operand '{}={}'", k, raw_val));
+        } else if is_rat_type {
+            if raw_val.contains('.') {
+                return Err(format!(
+                    "floating-point operand '{}={}' is forbidden for premise '{}' of type '{}'; use exact integer or p/q",
+                    k, raw_val, g.name, g.noun_type
+                ));
             }
-            Expr::Binary {
-                op: BinaryOp::Div,
-                left: Box::new(Expr::Int(num)),
-                right: Box::new(Expr::Int(den)),
+            if let Some((ns, ds)) = raw_val.split_once('/') {
+                let num = parse_strict_exact_int(ns).ok_or_else(|| {
+                    format!("invalid rational numerator in operand '{}={}'", k, raw_val)
+                })?;
+                let den = parse_strict_exact_int(ds).ok_or_else(|| {
+                    format!(
+                        "invalid rational denominator in operand '{}={}'",
+                        k, raw_val
+                    )
+                })?;
+                if den == 0 {
+                    return Err(format!("zero denominator in operand '{}={}'", k, raw_val));
+                }
+                Expr::Binary {
+                    op: BinaryOp::Div,
+                    left: Box::new(Expr::Int(num)),
+                    right: Box::new(Expr::Int(den)),
+                }
+            } else {
+                let n = parse_strict_exact_int(raw_val).ok_or_else(|| {
+                    format!(
+                        "invalid exact rational operand '{}={}' for premise '{}' of type '{}'",
+                        k, raw_val, g.name, g.noun_type
+                    )
+                })?;
+                Expr::Int(n)
             }
-        } else if trimmed == "true" {
-            Expr::Bool(true)
-        } else if trimmed == "false" {
-            Expr::Bool(false)
         } else {
-            Expr::Str(trimmed.trim_matches('"').to_string())
+            return Err(format!(
+                "unsupported operand override type '{}' for premise '{}'",
+                g.noun_type, g.name
+            ));
         };
         g.default_expr = Some(expr);
     }
@@ -788,9 +1171,9 @@ fn prepare_unit(
     aod_root: Option<&Path>,
     setup_path: Option<&Path>,
     operands: &BTreeMap<String, String>,
-) -> Result<PreparedUnit, String> {
-    let raw_bytes = fs::read(ci_path)
-        .map_err(|e| format!("failed to read {}: {}", ci_path.display(), e))?;
+) -> Result<PreparedUnit, PrepareError> {
+    let raw_bytes =
+        fs::read(ci_path).map_err(|e| format!("failed to read {}: {}", ci_path.display(), e))?;
     let raw_source_sha256 = sha256_hex(&raw_bytes);
     let raw_str = std::str::from_utf8(&raw_bytes)
         .map_err(|_| format!("{}:1:1: invalid UTF-8 input", ci_path.display()))?;
@@ -822,27 +1205,35 @@ fn prepare_unit(
             .first()
             .map(|d| format!("{}:{}: [{}] {}", d.file, d.line, d.code, d.message))
             .unwrap_or_else(|| "CICode unit failed strict convergence".to_string());
-        return Err(first);
+        return Err(PrepareError::InvalidSource(first));
     }
     if checked.program.scopes.len() != 1 {
-        return Err(format!(
+        return Err(PrepareError::InvalidSource(format!(
             "executable D.E.C. backend requires exactly 1 scope, found {}",
             checked.program.scopes.len()
-        ));
+        )));
     }
 
     if !operands.is_empty() {
-        apply_operand_overrides(&mut checked.program.scopes[0], operands)?;
-        let formatted = cicode_front::fmt::format_program(&checked.program);
-        checked = check_source_with_base(
+        let mut overridden_program = checked.program.clone();
+        apply_operand_overrides(&mut overridden_program.scopes[0], operands)
+            .map_err(PrepareError::InvalidOperand)?;
+        checked = check_program_with_base(
             &ci_path.to_string_lossy(),
-            &formatted,
+            overridden_program,
+            &expanded_ci_sha256,
+            Vec::new(),
             base_dir,
             &reg,
             true,
         );
         if !checked.rubric.is_converged() {
-            return Err("operand specialization produced unconverged scope".to_string());
+            let first = checked
+                .diagnostics
+                .first()
+                .map(|d| format!("{}:{}: [{}] {}", d.file, d.line, d.code, d.message))
+                .unwrap_or_else(|| "operand specialization produced unconverged scope".to_string());
+            return Err(PrepareError::InvalidOperand(first));
         }
     }
 
@@ -855,7 +1246,9 @@ fn prepare_unit(
             || !checked.program.noun_defs.is_empty()
             || !matches!(checked.program.use_lexicons.as_slice(), [(name, _)] if name == "core"))
     {
-        return Err("dec-native-manual requires one bound manual scope and one core lexicon".into());
+        return Err(PrepareError::InvalidSource(
+            "dec-native-manual requires one bound manual scope and one core lexicon".into(),
+        ));
     }
 
     let markov_params = if let Some(sp) = setup_path {
@@ -997,9 +1390,14 @@ pub fn resolve_dec_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p.to_path_buf());
     }
-    std::env::var("AOD_DEC_BIN")
+    std::env::var("CICODE_DEC_BIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AOD_DEC_BIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .map(PathBuf::from)
 }
 
@@ -1007,9 +1405,14 @@ pub fn resolve_aod_root(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p.to_path_buf());
     }
-    std::env::var("AOD_ROOT")
+    std::env::var("CICODE_AOD_ROOT")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AOD_ROOT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .map(PathBuf::from)
 }
 
@@ -1041,7 +1444,7 @@ pub struct DecAotRunResult {
 
 pub fn run_dec_aot(req: &DecAotRequest) -> Result<DecAotRunResult, String> {
     let dec_bin = resolve_dec_bin(req.dec_bin.as_deref())
-        .ok_or("dec-aot backend requires --dec-bin <PATH> or AOD_DEC_BIN")?;
+        .ok_or("dec-aot backend requires --dec-bin <PATH>, CICODE_DEC_BIN, or AOD_DEC_BIN")?;
     if !dec_bin.is_file() {
         return Err(format!(
             "configured D.E.C. compiler binary does not exist: {}",
@@ -1062,14 +1465,12 @@ pub fn run_dec_aot(req: &DecAotRequest) -> Result<DecAotRunResult, String> {
         aod_root.as_deref(),
         req.setup_path.as_deref(),
         &BTreeMap::new(),
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
 
     let seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let work_dir = std::env::temp_dir().join(format!(
-        "cicode-dec-aot-{}-{}",
-        std::process::id(),
-        seq
-    ));
+    let work_dir =
+        std::env::temp_dir().join(format!("cicode-dec-aot-{}-{}", std::process::id(), seq));
     fs::create_dir_all(&work_dir)
         .map_err(|e| format!("failed to create AOT staging dir: {}", e))?;
 
@@ -1129,12 +1530,21 @@ pub fn run_dec_aot(req: &DecAotRequest) -> Result<DecAotRunResult, String> {
                 JsonValue::Str(prepared.expanded_ci_sha256),
             ),
             ("graph_sha256", JsonValue::Str(prepared.graph_sha256)),
-            ("schema", JsonValue::Str("cicode.run.dec_aot.v1".to_string())),
+            (
+                "schema",
+                JsonValue::Str("cicode.run.dec_aot.v1".to_string()),
+            ),
             ("scope", JsonValue::Str(prepared.scope_name)),
-            ("source", JsonValue::Str(prepared.ci_path.to_string_lossy().to_string())),
+            (
+                "source",
+                JsonValue::Str(prepared.ci_path.to_string_lossy().to_string()),
+            ),
             ("source_sha256", JsonValue::Str(prepared.raw_source_sha256)),
             ("stdout_sha256", JsonValue::Str(stdout_sha256)),
-            ("target", JsonValue::Str(prepared.target.as_str().to_string())),
+            (
+                "target",
+                JsonValue::Str(prepared.target.as_str().to_string()),
+            ),
         ]);
 
         if let Some(ro) = &req.receipt_out {
@@ -1171,6 +1581,17 @@ pub struct JitError {
     pub message: String,
 }
 
+impl JitError {
+    pub fn invalid_operand(message: impl Into<String>) -> Self {
+        Self {
+            phase: "admit".to_string(),
+            code: "invalid_operand".to_string(),
+            exit_code: 66,
+            message: message.into(),
+        }
+    }
+}
+
 impl fmt::Display for JitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -1198,8 +1619,11 @@ impl Default for JitConfig {
         Self {
             dec_bin: None,
             aod_root: None,
-            cache_dir: std::env::temp_dir()
-                .join(format!("cicode-jit-cache-{}-{}", std::process::id(), seq)),
+            cache_dir: std::env::temp_dir().join(format!(
+                "cicode-jit-cache-{}-{}",
+                std::process::id(),
+                seq
+            )),
             evidence_path: None,
             lex_dir: None,
             catalog: CompactCatalog::builtin_manuals(),
@@ -1528,16 +1952,16 @@ impl JitSession {
         self.admit_with_options(&req)
     }
 
-    pub fn admit_with_options(
-        &mut self,
-        req: &JitAdmitRequest,
-    ) -> Result<JitUnitHandle, JitError> {
+    pub fn admit_with_options(&mut self, req: &JitAdmitRequest) -> Result<JitUnitHandle, JitError> {
         if self.closed {
             return Err(JitError {
                 phase: "dispatch".to_string(),
                 code: "invalid_handle".to_string(),
                 exit_code: 66,
-                message: format!("cannot admit unit into closed JitSession '{}'", self.session_id),
+                message: format!(
+                    "cannot admit unit into closed JitSession '{}'",
+                    self.session_id
+                ),
             });
         }
 
@@ -1588,7 +2012,11 @@ impl JitSession {
             &req.operands,
         ) {
             Ok(p) => p,
-            Err(msg) => {
+            Err(PrepareError::InvalidOperand(msg)) => {
+                let err = JitError::invalid_operand(msg);
+                return Err(self.record_terminal_failure(err, None, None));
+            }
+            Err(PrepareError::InvalidSource(msg)) => {
                 let err = JitError {
                     phase: "compile".to_string(),
                     code: "invalid_source".to_string(),
@@ -1642,9 +2070,8 @@ impl JitSession {
                             format!("failed to prepare adapter dir {}: {}", p.display(), e)
                         })?;
                     }
-                    fs::write(&dst, bytes).map_err(|e| {
-                        format!("failed to stage adapter {}: {}", dst.display(), e)
-                    })?;
+                    fs::write(&dst, bytes)
+                        .map_err(|e| format!("failed to stage adapter {}: {}", dst.display(), e))?;
                 }
                 let tmp_dec = work_dir.join(format!(".tmp-main-{}.dec", pid));
                 fs::write(&tmp_dec, prepared.dec_source.as_bytes())
@@ -1713,13 +2140,12 @@ impl JitSession {
 
         let unit_id = handle.unit_id.clone();
         let cached_manifest = load_cached_manifest(&self.units[&unit_id].manifest_path);
-        let cache_status = if cached_manifest.is_some()
-            || self.units[&unit_id].emitted_code_sha256.is_some()
-        {
-            "hit".to_string()
-        } else {
-            "miss".to_string()
-        };
+        let cache_status =
+            if cached_manifest.is_some() || self.units[&unit_id].emitted_code_sha256.is_some() {
+                "hit".to_string()
+            } else {
+                "miss".to_string()
+            };
 
         // Execute real native `dec jit --evidence` on EVERY call (never returning cached stdout!).
         let sub_seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1843,7 +2269,10 @@ impl JitSession {
                     phase: "evidence".to_string(),
                     code: "evidence_io".to_string(),
                     exit_code: 73,
-                    message: format!("execute failure sub-witness missing valid compiled event: {}", message),
+                    message: format!(
+                        "execute failure sub-witness missing valid compiled event: {}",
+                        message
+                    ),
                 };
                 return Err(self.record_terminal_failure(corrupt_err, Some(&unit_id), None));
             }
@@ -2037,10 +2466,7 @@ impl JitSession {
             ),
             ("cicode_cache", JsonValue::Str(cache_status.clone())),
             ("cicode_call_id", JsonValue::Int(call_id as i128)),
-            (
-                "cicode_session_id",
-                JsonValue::Str(self.session_id.clone()),
-            ),
+            ("cicode_session_id", JsonValue::Str(self.session_id.clone())),
             ("cicode_unit_id", JsonValue::Str(unit_id.clone())),
             ("event", JsonValue::Str("returned".to_string())),
             ("run_id", JsonValue::Str(self.session_id.clone())),
@@ -2137,10 +2563,7 @@ impl JitSession {
                 JsonValue::Str(prep.graph_sha256.clone()),
             ),
             ("cicode_scope", JsonValue::Str(prep.scope_name.clone())),
-            (
-                "cicode_session_id",
-                JsonValue::Str(self.session_id.clone()),
-            ),
+            ("cicode_session_id", JsonValue::Str(self.session_id.clone())),
             (
                 "cicode_source_sha256",
                 JsonValue::Str(prep.raw_source_sha256.clone()),
@@ -2169,10 +2592,7 @@ impl JitSession {
                 JsonValue::Str("CICODE_JIT".to_string()),
             ),
             ("cicode_cache", JsonValue::Str(cache_status.to_string())),
-            (
-                "cicode_session_id",
-                JsonValue::Str(self.session_id.clone()),
-            ),
+            ("cicode_session_id", JsonValue::Str(self.session_id.clone())),
             ("cicode_unit_id", JsonValue::Str(unit_id.to_string())),
             ("code_sha256", JsonValue::Str(code_sha.clone())),
             ("event", JsonValue::Str("ready".to_string())),
@@ -2216,10 +2636,7 @@ impl JitSession {
                 "cicode_graph_sha256",
                 JsonValue::Str(prep.graph_sha256.clone()),
             ),
-            (
-                "cicode_session_id",
-                JsonValue::Str(self.session_id.clone()),
-            ),
+            ("cicode_session_id", JsonValue::Str(self.session_id.clone())),
             ("cicode_unit_id", JsonValue::Str(unit_id.to_string())),
             ("code_sha256", JsonValue::Str(code_sha256.to_string())),
             ("dec_process_id", JsonValue::Int(dec_sub_pid)),
@@ -2240,8 +2657,12 @@ impl JitSession {
         call_id: Option<u64>,
     ) -> JitError {
         self.failure_exit = Some(err.exit_code);
-        self.mid_events
-            .push(build_failure_event(&self.session_id, &err, unit_id, call_id));
+        self.mid_events.push(build_failure_event(
+            &self.session_id,
+            &err,
+            unit_id,
+            call_id,
+        ));
         if let Some(ep) = self.config.evidence_path.clone() {
             if !self.evidence_flushed {
                 let flush_res = self.flush_evidence_stream(&ep);
@@ -2440,7 +2861,11 @@ pub fn validate_output_destination(dest: &Path, label: &str) -> Result<(), Strin
         ));
     }
     if dest.exists() && !dest.is_file() {
-        return Err(format!("{} path {} is not a regular file", label, dest.display()));
+        return Err(format!(
+            "{} path {} is not a regular file",
+            label,
+            dest.display()
+        ));
     }
     let parent = dest
         .parent()
@@ -2529,7 +2954,10 @@ pub fn normalize_path_for_collision(p: &Path) -> Option<PathBuf> {
 }
 
 pub fn paths_collide(a: &Path, b: &Path) -> bool {
-    match (normalize_path_for_collision(a), normalize_path_for_collision(b)) {
+    match (
+        normalize_path_for_collision(a),
+        normalize_path_for_collision(b),
+    ) {
         (Some(ka), Some(kb)) => ka == kb,
         _ => false,
     }
@@ -2616,7 +3044,10 @@ fn compute_cache_unit_id(
     let key_doc = JsonValue::from_entries(vec![
         ("ast_sha256", JsonValue::Str(prep.ast_sha256.clone())),
         ("catalog_sha256", JsonValue::Str(catalog_sha256.to_string())),
-        ("compiler_sha256", JsonValue::Str(compiler_sha256.to_string())),
+        (
+            "compiler_sha256",
+            JsonValue::Str(compiler_sha256.to_string()),
+        ),
         ("dec_sha256", JsonValue::Str(prep.dec_sha256.clone())),
         (
             "expanded_ci_sha256",
@@ -2626,7 +3057,10 @@ fn compute_cache_unit_id(
         ("imported_declarations", decl_obj),
         ("lexicon_pins", lex_obj),
         ("operands", ops_obj),
-        ("schema", JsonValue::Str("cicode.jit.cache_key.v1".to_string())),
+        (
+            "schema",
+            JsonValue::Str("cicode.jit.cache_key.v1".to_string()),
+        ),
         (
             "source_sha256",
             JsonValue::Str(prep.raw_source_sha256.clone()),
@@ -2674,7 +3108,10 @@ fn build_cache_manifest_json(
         ),
         (
             "signature",
-            comp_row.get("signature").cloned().unwrap_or(JsonValue::Null),
+            comp_row
+                .get("signature")
+                .cloned()
+                .unwrap_or(JsonValue::Null),
         ),
         (
             "source_sha256",

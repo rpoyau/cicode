@@ -4,7 +4,7 @@
 //! `(v, null)` slots + `64` directed `(v, axis)` slots) before any optional Hamming-shell projection.
 
 use cicode_core::dag::CiDag;
-use cicode_core::json::{parse_json, JsonValue};
+use cicode_core::json::{JsonValue, parse_json};
 use cicode_front::ast::{ActionClause, ChainJoin, Expr, ScopeDecl, Stmt};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,7 +37,10 @@ impl MarkovLoweringParams {
             .and_then(JsonValue::as_int)
             .ok_or("r05_q4 missing integer 'origin_vertex'")?;
         if !(0..=15).contains(&origin_vertex) {
-            return Err(format!("r05_q4 origin_vertex {} out of 0..=15", origin_vertex));
+            return Err(format!(
+                "r05_q4 origin_vertex {} out of 0..=15",
+                origin_vertex
+            ));
         }
         let axes_arr = q4
             .get("axes")
@@ -120,7 +123,10 @@ pub fn emit_dec_markov(
         }
     }
     let Some((prop_clause, dist_var)) = found_propagate else {
-        return Err(format!("scope '{}' contains no 'propagate' action", scope.name));
+        return Err(format!(
+            "scope '{}' contains no 'propagate' action",
+            scope.name
+        ));
     };
 
     // Resolve `cuts = (lo, hi]` from `over` preposition or matching `given` default.
@@ -193,15 +199,23 @@ pub fn emit_dec_markov(
     // Lower `falsify when:` assertions on `<dist_var>.total`.
     let mut falsify_asserts = Vec::new();
     for (fexpr, line) in &scope.falsifiers {
-        let lowered = lower_markov_falsifier(fexpr, &dist_var)
-            .ok_or_else(|| format!("line {}: unsupported falsifier expression in dec-markov", line))?;
+        let lowered = lower_markov_falsifier(fexpr, &dist_var).ok_or_else(|| {
+            format!(
+                "line {}: unsupported falsifier expression in dec-markov",
+                line
+            )
+        })?;
         falsify_asserts.push(format!("    assert not ({})", lowered));
     }
     if falsify_asserts.is_empty() {
         falsify_asserts.push("    assert not (endpoint_total != 1)".to_string());
     }
 
-    let axes_lit: Vec<String> = eff.admissible_axes.iter().map(ToString::to_string).collect();
+    let axes_lit: Vec<String> = eff
+        .admissible_axes
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     let excl_lit = if eff.exclude_reversal { 1 } else { 0 };
     let _ = ChainJoin::First;
 
@@ -428,10 +442,12 @@ fn resolve_window_bounds(expr: &Expr, scope: &ScopeDecl) -> Result<(i128, i128),
                 .iter()
                 .find(|g| g.name == *name)
                 .ok_or_else(|| format!("unknown window premise '{}'", name))?;
-            let def = g
-                .default_expr
-                .as_ref()
-                .ok_or_else(|| format!("window premise '{}' requires concrete (lo, hi] bounds", name))?;
+            let def = g.default_expr.as_ref().ok_or_else(|| {
+                format!(
+                    "window premise '{}' requires concrete (lo, hi] bounds",
+                    name
+                )
+            })?;
             resolve_window_bounds(def, scope)
         }
         _ => Err("expected half-open window literal (lo, hi]".to_string()),
@@ -444,7 +460,9 @@ fn eval_const_int(expr: &Expr) -> Result<i128, String> {
         Expr::Unary {
             op: cicode_front::ast::UnaryOp::Neg,
             operand,
-        } => Ok(-eval_const_int(operand)?),
+        } => eval_const_int(operand)?
+            .checked_neg()
+            .ok_or_else(|| "integer window endpoint negation overflow".to_string()),
         _ => Err("expected exact integer window endpoint".to_string()),
     }
 }
