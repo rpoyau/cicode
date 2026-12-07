@@ -122,7 +122,10 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
         "analyze" => cmd_analyze(rest),
         "compare" => cmd_compare(rest),
         "test" => cmd_test(rest),
-        other => Err(format!("unknown subcommand '{}'; run `cicode --help`", other)),
+        other => Err(format!(
+            "unknown subcommand '{}'; run `cicode --help`",
+            other
+        )),
     }
 }
 
@@ -144,7 +147,9 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
             }
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => file = Some(PathBuf::from(s)),
@@ -153,8 +158,8 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     }
 
     let file = file.ok_or("check requires <file.ci>")?;
-    let raw_bytes = fs::read(&file)
-        .map_err(|e| format!("failed to read {}: {}", file.display(), e))?;
+    let raw_bytes =
+        fs::read(&file).map_err(|e| format!("failed to read {}: {}", file.display(), e))?;
     let path_str = file.to_string_lossy().to_string();
     let decoded = match decode_utf8_located(&raw_bytes) {
         Ok(s) => s,
@@ -269,7 +274,9 @@ fn cmd_declare_export(args: &[String]) -> Result<i32, String> {
             }
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => file = Some(PathBuf::from(s)),
@@ -326,7 +333,9 @@ fn cmd_decompile(args: &[String], inquiries_only: bool) -> Result<i32, String> {
             "--json" => json = true,
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => file = Some(PathBuf::from(s)),
@@ -423,7 +432,9 @@ fn cmd_fmt(args: &[String]) -> Result<i32, String> {
             }
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => file = Some(PathBuf::from(s)),
@@ -479,7 +490,9 @@ fn cmd_dag(args: &[String]) -> Result<i32, String> {
             }
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => file = Some(PathBuf::from(s)),
@@ -534,7 +547,9 @@ fn cmd_digest(args: &[String]) -> Result<i32, String> {
             "--json" => json = true,
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => root = PathBuf::from(s),
@@ -628,8 +643,8 @@ fn cmd_slice(args: &[String]) -> Result<i32, String> {
     let manifest = CicodeManifest::from_json_str(&mtext)?;
 
     let touched = if let Some(dp) = diff_path {
-        let dtext =
-            fs::read_to_string(&dp).map_err(|e| format!("failed to read {}: {}", dp.display(), e))?;
+        let dtext = fs::read_to_string(&dp)
+            .map_err(|e| format!("failed to read {}: {}", dp.display(), e))?;
         parse_unified_diff_files(&dtext)
     } else if !files.is_empty() {
         files
@@ -655,7 +670,11 @@ fn cmd_slice(args: &[String]) -> Result<i32, String> {
             );
         }
     }
-    Ok(if bundle.frozen_violations.is_empty() { 0 } else { 1 })
+    Ok(if bundle.frozen_violations.is_empty() {
+        0
+    } else {
+        1
+    })
 }
 
 fn cmd_graph(args: &[String]) -> Result<i32, String> {
@@ -677,7 +696,9 @@ fn cmd_graph(args: &[String]) -> Result<i32, String> {
             }
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => file = Some(PathBuf::from(s)),
@@ -712,8 +733,8 @@ fn cmd_graph(args: &[String]) -> Result<i32, String> {
 }
 
 fn load_kv_json(path: &Path) -> Result<BTreeMap<String, RuntimeValue>, String> {
-    let text =
-        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
     let parsed = parse_json(&text)?;
     let obj = parsed
         .as_object()
@@ -804,7 +825,9 @@ fn cmd_run(args: &[String], explain_mode: bool) -> Result<i32, String> {
             "--json" => json = true,
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => file = Some(PathBuf::from(s)),
@@ -918,10 +941,7 @@ fn cmd_run(args: &[String], explain_mode: bool) -> Result<i32, String> {
     Ok(if trace.status == "COMPLETED" { 0 } else { 1 })
 }
 
-fn check_separate_compile_paths(
-    input: &Path,
-    outputs: &[Option<&Path>],
-) -> Result<(), String> {
+fn check_separate_compile_paths(input: &Path, outputs: &[Option<&Path>]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     seen.insert(resolve_key_path(input)?);
     for opt in outputs.iter().flatten() {
@@ -938,8 +958,7 @@ fn check_separate_compile_paths(
 
 fn resolve_key_path(p: &Path) -> Result<PathBuf, String> {
     if p.exists() {
-        return fs::canonicalize(p)
-            .map_err(|e| format!("cannot resolve {}: {}", p.display(), e));
+        return fs::canonicalize(p).map_err(|e| format!("cannot resolve {}: {}", p.display(), e));
     }
     let parent = p
         .parent()
@@ -994,7 +1013,8 @@ fn cmd_compile(args: &[String]) -> Result<i32, String> {
             "--expanded-out" | "--emit-ci" => {
                 i += 1;
                 expanded_out = Some(PathBuf::from(
-                    args.get(i).ok_or("--expanded-out/--emit-ci requires path")?,
+                    args.get(i)
+                        .ok_or("--expanded-out/--emit-ci requires path")?,
                 ));
             }
             "--emit-dag" => {
@@ -1014,7 +1034,9 @@ fn cmd_compile(args: &[String]) -> Result<i32, String> {
             }
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => file = Some(PathBuf::from(s)),
@@ -1162,7 +1184,9 @@ fn cmd_compile(args: &[String]) -> Result<i32, String> {
     let dag_bytes = dag_pretty.into_bytes();
 
     if let Some(exp) = &mut maybe_expansion {
-        if matches!(exp.kind, CompactProfileKind::Manual { .. }) && target == Target::DecNativeManual {
+        if matches!(exp.kind, CompactProfileKind::Manual { .. })
+            && target == Target::DecNativeManual
+        {
             if let Err(err) = attach_manual_backend_provenance(
                 &mut exp.source_map,
                 &dag.graph_sha256,
@@ -1312,12 +1336,7 @@ fn prescan_jit_cli_hints(args: &[String], allow_double_dash: bool) -> Prescanned
             || (allow_double_dash
                 && matches!(
                     tok,
-                    "--target"
-                        | "-t"
-                        | "--stage-dir"
-                        | "--lexicon-dir"
-                        | "--operand"
-                        | "--repeat"
+                    "--target" | "-t" | "--stage-dir" | "--lexicon-dir" | "--operand" | "--repeat"
                 ))
         {
             if let Some(val) = args.get(i + 1) {
@@ -1489,7 +1508,9 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
                 evidence_path = Some(PathBuf::from(val));
             }
             "--cache-dir" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit",
                         evidence_path.as_deref(),
@@ -1519,7 +1540,9 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
                 cache_dir = Some(PathBuf::from(val));
             }
             "--dec-bin" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit",
                         evidence_path.as_deref(),
@@ -1549,7 +1572,9 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
                 dec_bin = Some(PathBuf::from(val));
             }
             "-I" | "--aod-root" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit",
                         evidence_path.as_deref(),
@@ -1579,7 +1604,9 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
                 aod_root = Some(PathBuf::from(val));
             }
             "--stage-dir" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit",
                         evidence_path.as_deref(),
@@ -1609,7 +1636,9 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
                 stage_dir = Some(PathBuf::from(val));
             }
             "--catalog" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit",
                         evidence_path.as_deref(),
@@ -1639,7 +1668,9 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
                 cat_path = Some(PathBuf::from(val));
             }
             "--setup" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit",
                         evidence_path.as_deref(),
@@ -1669,7 +1700,9 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
                 setup_path = Some(PathBuf::from(val));
             }
             "--lexicon-dir" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, true).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit",
                         evidence_path.as_deref(),
@@ -1822,7 +1855,10 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
                         "usage",
                         "invalid_arguments",
                         64,
-                        format!("unexpected extra argument '{}' (pass '--' before guest args)", s),
+                        format!(
+                            "unexpected extra argument '{}' (pass '--' before guest args)",
+                            s
+                        ),
                     );
                 }
                 file = Some(PathBuf::from(s));
@@ -1971,7 +2007,10 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
         let summary = JsonValue::from_entries(vec![
             ("calls", JsonValue::Array(calls_json)),
             ("schema", JsonValue::Str("cicode.jit.result.v1".to_string())),
-            ("session_id", JsonValue::Str(session.session_id().to_string())),
+            (
+                "session_id",
+                JsonValue::Str(session.session_id().to_string()),
+            ),
         ]);
         println!("{}", summary.to_pretty_string());
     } else {
@@ -2002,7 +2041,9 @@ fn cmd_jit_session(args: &[String]) -> Result<i32, String> {
         let tok = args[i].as_str();
         match tok {
             "--plan" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, false).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, false).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit session",
                         evidence_path.as_deref(),
@@ -2046,11 +2087,14 @@ fn cmd_jit_session(args: &[String]) -> Result<i32, String> {
                 evidence_path = Some(PathBuf::from(val));
             }
             s if s.starts_with("--evidence=") => {
-                let val = take_flag_arg(args, &mut i, tok, Some("--evidence="), false).unwrap_or("");
+                let val =
+                    take_flag_arg(args, &mut i, tok, Some("--evidence="), false).unwrap_or("");
                 evidence_path = Some(PathBuf::from(val));
             }
             "--cache-dir" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, false).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, false).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit session",
                         evidence_path.as_deref(),
@@ -2080,7 +2124,9 @@ fn cmd_jit_session(args: &[String]) -> Result<i32, String> {
                 cache_dir = Some(PathBuf::from(val));
             }
             "--dec-bin" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, false).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, false).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit session",
                         evidence_path.as_deref(),
@@ -2110,7 +2156,9 @@ fn cmd_jit_session(args: &[String]) -> Result<i32, String> {
                 dec_bin = Some(PathBuf::from(val));
             }
             "-I" | "--aod-root" => {
-                let Some(val) = take_flag_arg(args, &mut i, tok, None, false).filter(|v| !v.is_empty()) else {
+                let Some(val) =
+                    take_flag_arg(args, &mut i, tok, None, false).filter(|v| !v.is_empty())
+                else {
                     return finish_pre_session_jit_error(
                         "cicode jit session",
                         evidence_path.as_deref(),
@@ -2186,7 +2234,9 @@ fn cmd_jit_session(args: &[String]) -> Result<i32, String> {
 
     if let Some(ep) = &evidence_path {
         if paths_collide(ep, &plan_path)
-            || output_path.as_deref().is_some_and(|op| paths_collide(ep, op))
+            || output_path
+                .as_deref()
+                .is_some_and(|op| paths_collide(ep, op))
             || dec_bin.as_deref().is_some_and(|db| paths_collide(ep, db))
         {
             eprintln!(
@@ -2595,9 +2645,7 @@ fn cmd_analyze(args: &[String]) -> Result<i32, String> {
             }
             "--receipt" => {
                 i += 1;
-                receipt_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--receipt requires path")?,
-                ));
+                receipt_path = Some(PathBuf::from(args.get(i).ok_or("--receipt requires path")?));
             }
             "--markov-bin" => {
                 i += 1;
@@ -2725,7 +2773,9 @@ fn cmd_compact(args: &[String]) -> Result<i32, String> {
             "--json" => json = true,
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => file = Some(PathBuf::from(s)),
@@ -2826,7 +2876,9 @@ fn cmd_test(args: &[String]) -> Result<i32, String> {
         match args[i].as_str() {
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                lex_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--lexicon-dir requires path")?,
+                ));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag '{}'", s)),
             s => dir = Some(PathBuf::from(s)),
@@ -2886,10 +2938,7 @@ fn cmd_test(args: &[String]) -> Result<i32, String> {
         }
     }
 
-    println!(
-        "CICODE TEST SUMMARY: {} passed; {} failed",
-        passed, failed
-    );
+    println!("CICODE TEST SUMMARY: {} passed; {} failed", passed, failed);
     Ok(if failed == 0 { 0 } else { 1 })
 }
 

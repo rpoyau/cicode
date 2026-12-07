@@ -64,20 +64,44 @@ impl ContextBundle {
             ("hops", JsonValue::Int(self.hops as i128)),
             (
                 "impacted_files",
-                JsonValue::Array(self.impacted_files.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.impacted_files
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             (
                 "impacted_scopes",
-                JsonValue::Array(self.impacted_scopes.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.impacted_scopes
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             (
                 "impacted_steps",
-                JsonValue::Array(self.impacted_steps.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.impacted_steps
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             ("schema", JsonValue::Str(BUNDLE_SCHEMA_VERSION.to_string())),
             (
                 "touched_files",
-                JsonValue::Array(self.touched_files.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.touched_files
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
         ])
     }
@@ -98,10 +122,22 @@ pub fn slice_from_files(
     // Build bidirectional file-level reachability adjacency from manifest edges.
     let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for edge in &manifest.edges {
-        let orig_file = edge.origin.split("::").next().unwrap_or(&edge.origin).to_string();
-        let targ_file = edge.target.split("::").next().unwrap_or(&edge.target).to_string();
+        let orig_file = edge
+            .origin
+            .split("::")
+            .next()
+            .unwrap_or(&edge.origin)
+            .to_string();
+        let targ_file = edge
+            .target
+            .split("::")
+            .next()
+            .unwrap_or(&edge.target)
+            .to_string();
         if orig_file != targ_file {
-            adj.entry(orig_file.clone()).or_default().insert(targ_file.clone());
+            adj.entry(orig_file.clone())
+                .or_default()
+                .insert(targ_file.clone());
             adj.entry(targ_file).or_default().insert(orig_file);
         }
     }

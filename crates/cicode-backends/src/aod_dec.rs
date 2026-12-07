@@ -45,7 +45,9 @@ pub fn emit_aod_dec(dag: &CiDag, scope_ast: Option<&ScopeDecl>) -> String {
     for n in &dag.nodes {
         let effect_comment = match n.mode {
             StepMode::Passive => "# Effect: PASSIVE (ReadOnly<T> — zero back-reaction)\n",
-            StepMode::Quarantined => "# Effect: QUARANTINED (one-way boundary — receipt required)\n",
+            StepMode::Quarantined => {
+                "# Effect: QUARANTINED (one-way boundary — receipt required)\n"
+            }
             StepMode::Normal => "# Effect: DETERMINISTIC DAG STEP\n",
         };
         out.push_str(effect_comment);
@@ -75,7 +77,10 @@ pub fn emit_aod_dec(dag: &CiDag, scope_ast: Option<&ScopeDecl>) -> String {
 
     // Emit canonical topological driver `dec run_<scope>` + lowered `falsify when:` assertions.
     out.push_str(&format!("dec run_{}:\n", dag.scope));
-    out.push_str(&format!("    (premises: {}Premises) -> num:\n", struct_name));
+    out.push_str(&format!(
+        "    (premises: {}Premises) -> num:\n",
+        struct_name
+    ));
     for n in &dag.nodes {
         let mut args = vec!["premises".to_string()];
         for dep in &n.depends_on_data {
@@ -90,10 +95,7 @@ pub fn emit_aod_dec(dag: &CiDag, scope_ast: Option<&ScopeDecl>) -> String {
     }
     if let Some(sc) = scope_ast {
         for (fexpr, _) in &sc.falsifiers {
-            out.push_str(&format!(
-                "        assert (not ({}))\n",
-                lower_expr(fexpr)
-            ));
+            out.push_str(&format!("        assert (not ({}))\n", lower_expr(fexpr)));
         }
     } else {
         for f in &dag.falsifiers {
@@ -277,8 +279,12 @@ fn lower_action(cl: &ActionClause, pad: &str, out: &mut String) {
 
 pub fn scope_contains_foundation_null(sc: &ScopeDecl) -> bool {
     for g in &sc.givens {
-        if g.domain_expr.as_ref().is_some_and(Expr::contains_foundation_null)
-            || g.default_expr.as_ref().is_some_and(Expr::contains_foundation_null)
+        if g.domain_expr
+            .as_ref()
+            .is_some_and(Expr::contains_foundation_null)
+            || g.default_expr
+                .as_ref()
+                .is_some_and(Expr::contains_foundation_null)
         {
             return true;
         }
@@ -347,14 +353,23 @@ fn stmts_contain_foundation_null(stmts: &[Stmt]) -> bool {
                 }
             }
             Stmt::Hold { carrying, .. } => {
-                if carrying.as_ref().is_some_and(Expr::contains_foundation_null) {
+                if carrying
+                    .as_ref()
+                    .is_some_and(Expr::contains_foundation_null)
+                {
                     return true;
                 }
             }
             Stmt::ActionChain { clauses, .. } => {
                 for (_, cl) in clauses {
-                    if cl.direct_object.as_ref().is_some_and(Expr::contains_foundation_null)
-                        || cl.prepositions.iter().any(|(_, a)| a.contains_foundation_null())
+                    if cl
+                        .direct_object
+                        .as_ref()
+                        .is_some_and(Expr::contains_foundation_null)
+                        || cl
+                            .prepositions
+                            .iter()
+                            .any(|(_, a)| a.contains_foundation_null())
                         || cl
                             .otherwise_hold
                             .as_ref()
@@ -427,9 +442,16 @@ fn lower_node_ir_fallback(n: &cicode_core::dag::NodeIr, out: &mut String) {
     } else {
         for act in &n.actions {
             if act.effect == EffectClass::Gate {
-                out.push_str(&format!("        # gate `{}`\n        assert true\n", act.verb));
+                out.push_str(&format!(
+                    "        # gate `{}`\n        assert true\n",
+                    act.verb
+                ));
             } else {
-                out.push_str(&format!("        # {} `{}`\n", act.effect.as_str(), act.verb));
+                out.push_str(&format!(
+                    "        # {} `{}`\n",
+                    act.effect.as_str(),
+                    act.verb
+                ));
             }
         }
     }

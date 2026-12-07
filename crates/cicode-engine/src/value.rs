@@ -65,14 +65,23 @@ impl RuntimeValue {
         match self {
             Self::Null => JsonValue::Null,
             Self::FoundationNull => JsonValue::from_entries(vec![
-                ("aod_id", JsonValue::Str("aod.main.null_presentation".into())),
+                (
+                    "aod_id",
+                    JsonValue::Str("aod.main.null_presentation".into()),
+                ),
                 ("foundation", JsonValue::Str("afc.ax.null_infinity".into())),
             ]),
-            Self::Removed => JsonValue::from_entries(vec![("structural", JsonValue::Str("REMOVED".into()))]),
+            Self::Removed => {
+                JsonValue::from_entries(vec![("structural", JsonValue::Str("REMOVED".into()))])
+            }
             Self::Hinge0H => JsonValue::from_entries(vec![("trit", JsonValue::Str("0_H".into()))]),
             Self::Dwell0D => JsonValue::from_entries(vec![("trit", JsonValue::Str("0_D".into()))]),
-            Self::Vertex0000 => JsonValue::from_entries(vec![("vertex", JsonValue::Str("0000".into()))]),
-            Self::Anchor00_8 => JsonValue::from_entries(vec![("anchor", JsonValue::Str("00_8".into()))]),
+            Self::Vertex0000 => {
+                JsonValue::from_entries(vec![("vertex", JsonValue::Str("0000".into()))])
+            }
+            Self::Anchor00_8 => {
+                JsonValue::from_entries(vec![("anchor", JsonValue::Str("00_8".into()))])
+            }
             Self::ScopeB0 => JsonValue::from_entries(vec![("scope", JsonValue::Str("B_0".into()))]),
             Self::Bool(b) => JsonValue::Bool(*b),
             Self::Int(n) => JsonValue::Int(*n),

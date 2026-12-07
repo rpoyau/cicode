@@ -76,7 +76,10 @@ pub fn to_dot(dag: &CiDag) -> String {
             n.mode.as_str()
         ));
         for dep in &n.depends_on_data {
-            out.push_str(&format!("  \"{}\" -> \"{}\" [label=\"data\"];\n", dep, n.id));
+            out.push_str(&format!(
+                "  \"{}\" -> \"{}\" [label=\"data\"];\n",
+                dep, n.id
+            ));
         }
         for dep in &n.depends_on_order {
             if !n.depends_on_data.contains(dep) {

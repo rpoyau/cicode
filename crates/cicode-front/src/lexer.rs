@@ -80,7 +80,9 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 line: line_no,
                 column: indent + 1,
                 message: "Tabs in indentation are forbidden; use 4-space indentation.".to_string(),
-                suggested_fix: Some("Replace leading tabs with 4 spaces per indent level.".to_string()),
+                suggested_fix: Some(
+                    "Replace leading tabs with 4 spaces per indent level.".to_string(),
+                ),
                 hoisted: false,
             });
             continue;
@@ -117,7 +119,9 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     line: line_no,
                     column: 1,
                     message: format!("Inconsistent dedent to {} spaces.", indent),
-                    suggested_fix: Some("Align block indentation to a parent 4-space level.".to_string()),
+                    suggested_fix: Some(
+                        "Align block indentation to a parent 4-space level.".to_string(),
+                    ),
                     hoisted: false,
                 });
             }
@@ -137,12 +141,20 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 }
                 b'#' => break,
                 b':' => {
-                    tokens.push(Token { kind: TokenKind::Colon, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::Colon,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b',' => {
-                    tokens.push(Token { kind: TokenKind::Comma, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::Comma,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
@@ -171,75 +183,131 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                             hoisted: false,
                         });
                     } else {
-                        tokens.push(Token { kind: TokenKind::Dot, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::Dot,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 1;
                         char_col += 1;
                     }
                 }
                 b'(' => {
-                    tokens.push(Token { kind: TokenKind::LParen, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::LParen,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b')' => {
-                    tokens.push(Token { kind: TokenKind::RParen, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::RParen,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b'[' => {
-                    tokens.push(Token { kind: TokenKind::LBracket, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::LBracket,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b']' => {
-                    tokens.push(Token { kind: TokenKind::RBracket, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::RBracket,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b'{' => {
-                    tokens.push(Token { kind: TokenKind::LBrace, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::LBrace,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b'}' => {
-                    tokens.push(Token { kind: TokenKind::RBrace, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::RBrace,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b'+' => {
-                    tokens.push(Token { kind: TokenKind::Plus, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::Plus,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b'-' => {
-                    tokens.push(Token { kind: TokenKind::Minus, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::Minus,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b'*' => {
-                    tokens.push(Token { kind: TokenKind::Star, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::Star,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b'/' => {
-                    tokens.push(Token { kind: TokenKind::Slash, line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::Slash,
+                        line: line_no,
+                        column: col,
+                    });
                     i += 1;
                     char_col += 1;
                 }
                 b'=' => {
                     if bytes.get(i + 1) == Some(&b'=') {
-                        tokens.push(Token { kind: TokenKind::EqEq, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::EqEq,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 2;
                         char_col += 2;
                     } else {
-                        tokens.push(Token { kind: TokenKind::Eq, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::Eq,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 1;
                         char_col += 1;
                     }
                 }
                 b'!' => {
                     if bytes.get(i + 1) == Some(&b'=') {
-                        tokens.push(Token { kind: TokenKind::NotEq, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::NotEq,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 2;
                         char_col += 2;
                     } else {
@@ -250,7 +318,9 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                             file: file.to_string(),
                             line: line_no,
                             column: col,
-                            message: "Unexpected '!'; use 'not' for negation or '!=' for inequality.".to_string(),
+                            message:
+                                "Unexpected '!'; use 'not' for negation or '!=' for inequality."
+                                    .to_string(),
                             suggested_fix: Some("Use 'not' or '!='.".to_string()),
                             hoisted: false,
                         });
@@ -260,22 +330,38 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 }
                 b'<' => {
                     if bytes.get(i + 1) == Some(&b'=') {
-                        tokens.push(Token { kind: TokenKind::LtEq, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::LtEq,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 2;
                         char_col += 2;
                     } else {
-                        tokens.push(Token { kind: TokenKind::Lt, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::Lt,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 1;
                         char_col += 1;
                     }
                 }
                 b'>' => {
                     if bytes.get(i + 1) == Some(&b'=') {
-                        tokens.push(Token { kind: TokenKind::GtEq, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::GtEq,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 2;
                         char_col += 2;
                     } else {
-                        tokens.push(Token { kind: TokenKind::Gt, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::Gt,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 1;
                         char_col += 1;
                     }
@@ -323,25 +409,41 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                             hoisted: false,
                         });
                     }
-                    tokens.push(Token { kind: TokenKind::Str(out), line: line_no, column: col });
+                    tokens.push(Token {
+                        kind: TokenKind::Str(out),
+                        line: line_no,
+                        column: col,
+                    });
                 }
                 b'0'..=b'9' => {
                     let rest = &line[i..];
                     // Structural zero tokens `0_H`, `0_D`, anchor `00_8` / `00₈`, and Q4 vertex `0000`.
                     if rest.starts_with("0_H") && !is_ident_cont_byte(bytes.get(i + 3)) {
-                        tokens.push(Token { kind: TokenKind::Hinge0H, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::Hinge0H,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 3;
                         char_col += 3;
                         continue;
                     }
                     if rest.starts_with("0_D") && !is_ident_cont_byte(bytes.get(i + 3)) {
-                        tokens.push(Token { kind: TokenKind::Dwell0D, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::Dwell0D,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 3;
                         char_col += 3;
                         continue;
                     }
                     if rest.starts_with("00_8") && !is_ident_cont_byte(bytes.get(i + 4)) {
-                        tokens.push(Token { kind: TokenKind::Anchor00_8, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::Anchor00_8,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 4;
                         char_col += 4;
                         continue;
@@ -350,7 +452,11 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     if rest.starts_with(anchor_utf8)
                         && !is_ident_cont_byte(bytes.get(i + anchor_utf8.len()))
                     {
-                        tokens.push(Token { kind: TokenKind::Anchor00_8, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::Anchor00_8,
+                            line: line_no,
+                            column: col,
+                        });
                         i += anchor_utf8.len();
                         char_col += 3;
                         continue;
@@ -359,7 +465,11 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                         && !is_ident_cont_byte(bytes.get(i + 4))
                         && bytes.get(i + 4) != Some(&b'.')
                     {
-                        tokens.push(Token { kind: TokenKind::Vertex0000, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::Vertex0000,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 4;
                         char_col += 4;
                         continue;
@@ -368,8 +478,8 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     while bytes.get(i).is_some_and(|c| c.is_ascii_digit()) {
                         i += 1;
                     }
-                    let is_dot_float = bytes.get(i) == Some(&b'.')
-                        && bytes.get(i + 1) != Some(&b'.');
+                    let is_dot_float =
+                        bytes.get(i) == Some(&b'.') && bytes.get(i + 1) != Some(&b'.');
                     let is_exp_float = matches!(bytes.get(i), Some(b'e' | b'E'));
                     if is_dot_float || is_exp_float {
                         if is_dot_float {
@@ -429,14 +539,24 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                     let rest = &line[i..];
                     if rest.starts_with("B_0") && !is_ident_cont_byte(bytes.get(i + 3)) {
-                        tokens.push(Token { kind: TokenKind::ScopeB0, line: line_no, column: col });
+                        tokens.push(Token {
+                            kind: TokenKind::ScopeB0,
+                            line: line_no,
+                            column: col,
+                        });
                         i += 3;
                         char_col += 3;
                         continue;
                     }
                     let b0_utf8 = "B\u{2080}";
-                    if rest.starts_with(b0_utf8) && !is_ident_cont_byte(bytes.get(i + b0_utf8.len())) {
-                        tokens.push(Token { kind: TokenKind::ScopeB0, line: line_no, column: col });
+                    if rest.starts_with(b0_utf8)
+                        && !is_ident_cont_byte(bytes.get(i + b0_utf8.len()))
+                    {
+                        tokens.push(Token {
+                            kind: TokenKind::ScopeB0,
+                            line: line_no,
+                            column: col,
+                        });
                         i += b0_utf8.len();
                         char_col += 2;
                         continue;
@@ -489,7 +609,10 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                                 file: file.to_string(),
                                 line: line_no,
                                 column: col,
-                                message: format!("Unexpected character '{}' in cicode source.", other),
+                                message: format!(
+                                    "Unexpected character '{}' in cicode source.",
+                                    other
+                                ),
                                 suggested_fix: None,
                                 hoisted: false,
                             });
@@ -527,13 +650,19 @@ pub fn lex(file: &str, source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{lex, TokenKind};
+    use super::{TokenKind, lex};
 
     #[test]
     fn rejects_float_literals_and_tabs_and_lexes_compounds() {
-        let (toks, diags) = lex("t.ci", "step a:\n    observe x passively without-back-reaction\n");
+        let (toks, diags) = lex(
+            "t.ci",
+            "step a:\n    observe x passively without-back-reaction\n",
+        );
         assert!(diags.is_empty());
-        assert!(toks.iter().any(|t| t.kind == TokenKind::Ident("without-back-reaction".into())));
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::Ident("without-back-reaction".into()))
+        );
 
         let (_, float_diags) = lex("f.ci", "given exact ratio r = 1.5\n");
         assert_eq!(float_diags.len(), 1);
@@ -545,9 +674,18 @@ mod tests {
         let src = "foundation 𝒩 ≡ ∞ ≡ χ\nscope s:\n    given immutable value v = 0000\n    given immutable value a = 00₈\n    given immutable boundary b = B₀\n";
         let (toks, diags) = lex("rel.ci", src);
         assert!(diags.is_empty(), "{:?}", diags);
-        assert!(toks.iter().any(|t| t.kind == TokenKind::FoundationGlyph("𝒩".into())));
-        assert!(toks.iter().any(|t| t.kind == TokenKind::FoundationGlyph("∞".into())));
-        assert!(toks.iter().any(|t| t.kind == TokenKind::FoundationGlyph("χ".into())));
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::FoundationGlyph("𝒩".into()))
+        );
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::FoundationGlyph("∞".into()))
+        );
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::FoundationGlyph("χ".into()))
+        );
         assert!(toks.iter().any(|t| t.kind == TokenKind::Equiv));
         assert!(toks.iter().any(|t| t.kind == TokenKind::Vertex0000));
         assert!(toks.iter().any(|t| t.kind == TokenKind::Anchor00_8));

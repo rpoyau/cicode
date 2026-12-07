@@ -32,7 +32,13 @@ impl DecompileReport {
                 JsonValue::from_entries(vec![
                     (
                         "hoisted_floats",
-                        JsonValue::Array(self.hoisted_floats.iter().cloned().map(JsonValue::Str).collect()),
+                        JsonValue::Array(
+                            self.hoisted_floats
+                                .iter()
+                                .cloned()
+                                .map(JsonValue::Str)
+                                .collect(),
+                        ),
                     ),
                     (
                         "hoisted_implicit_targets",
@@ -46,7 +52,13 @@ impl DecompileReport {
                     ),
                     (
                         "hoisted_pronouns",
-                        JsonValue::Array(self.hoisted_pronouns.iter().cloned().map(JsonValue::Str).collect()),
+                        JsonValue::Array(
+                            self.hoisted_pronouns
+                                .iter()
+                                .cloned()
+                                .map(JsonValue::Str)
+                                .collect(),
+                        ),
                     ),
                     (
                         "hoisted_unbounded_phrases",
@@ -80,7 +92,12 @@ impl DecompileReport {
             ),
             (
                 "liabilities",
-                JsonValue::Array(self.liabilities.iter().map(LiabilityRecord::to_json).collect()),
+                JsonValue::Array(
+                    self.liabilities
+                        .iter()
+                        .map(LiabilityRecord::to_json)
+                        .collect(),
+                ),
             ),
             ("rubric", self.rubric.to_json()),
             ("schema", JsonValue::Str("cicode.decompile.v1".to_string())),
@@ -129,11 +146,7 @@ const MUTATING_CONFLATIONS: &[&str] = &[
 ];
 
 /// Runs Two-Pass Prompt Hoisting + CI Liability Audit + Stratified Inquiry Generation on raw English prose.
-pub fn decompile_prompt(
-    file: &str,
-    prose: &str,
-    registry: &LexiconRegistry,
-) -> DecompileReport {
+pub fn decompile_prompt(file: &str, prose: &str, registry: &LexiconRegistry) -> DecompileReport {
     let active = registry
         .build_active(&["core".to_string(), "ci_agent".to_string()])
         .expect("core lexicon");
@@ -163,7 +176,10 @@ pub fn decompile_prompt(
         if line.contains("HOLD_") {
             has_explicit_hold = true;
         }
-        if lower.contains("within ") || lower.contains("write_set") || lower.contains("allowed_paths") {
+        if lower.contains("within ")
+            || lower.contains("write_set")
+            || lower.contains("allowed_paths")
+        {
             has_explicit_fence = true;
         }
 
@@ -186,7 +202,9 @@ pub fn decompile_prompt(
                     kind: LiabilityKind::UnboundedLoop,
                     line: line_no,
                     term: (*phrase).to_string(),
-                    mitigation: "Bind a finite integer bound `at most N` and an explicit HOLD_* exit.".to_string(),
+                    mitigation:
+                        "Bind a finite integer bound `at most N` and an explicit HOLD_* exit."
+                            .to_string(),
                 });
                 inquiries.push(InquiryTicket {
                     id: format!("INQ-{:03}", next_ticket),
@@ -212,15 +230,22 @@ pub fn decompile_prompt(
                     file: file.to_string(),
                     line: line_no,
                     column: pos + 1,
-                    message: format!("Unanchored target '{}' lacks an upfront pinned 'given' premise.", target),
-                    suggested_fix: Some(format!("Declare '{}' explicitly as a pinned 'given' noun at the top of the scope.", target)),
+                    message: format!(
+                        "Unanchored target '{}' lacks an upfront pinned 'given' premise.",
+                        target
+                    ),
+                    suggested_fix: Some(format!(
+                        "Declare '{}' explicitly as a pinned 'given' noun at the top of the scope.",
+                        target
+                    )),
                     hoisted: true,
                 });
                 liabilities.push(LiabilityRecord {
                     kind: LiabilityKind::ImplicitState,
                     line: line_no,
                     term: (*target).to_string(),
-                    mitigation: "Hoist into an explicit `given pinned <noun_type> <name>` premise.".to_string(),
+                    mitigation: "Hoist into an explicit `given pinned <noun_type> <name>` premise."
+                        .to_string(),
                 });
                 inquiries.push(InquiryTicket {
                     id: format!("INQ-{:03}", next_ticket),
@@ -228,8 +253,12 @@ pub fn decompile_prompt(
                     rule: RuleAnchor::Ci1PremisesFixed,
                     line: line_no,
                     trigger: (*target).to_string(),
-                    question: format!("Which exact pinned artifact and write-fence bind '{}'?", target),
-                    required_form: "given pinned <noun_type> <ident> / within <allowed_paths>".to_string(),
+                    question: format!(
+                        "Which exact pinned artifact and write-fence bind '{}'?",
+                        target
+                    ),
+                    required_form: "given pinned <noun_type> <ident> / within <allowed_paths>"
+                        .to_string(),
                 });
                 next_ticket += 1;
             }
@@ -273,7 +302,10 @@ pub fn decompile_prompt(
                             file: file.to_string(),
                             line: line_no,
                             column: col_idx,
-                            message: format!("Dangling pronoun '{}' is ambiguous in CI instructions.", w),
+                            message: format!(
+                                "Dangling pronoun '{}' is ambiguous in CI instructions.",
+                                w
+                            ),
                             suggested_fix: Some(b.hint.clone()),
                             hoisted: true,
                         });
@@ -283,7 +315,10 @@ pub fn decompile_prompt(
                             rule: RuleAnchor::Ci2LexiconClean,
                             line: line_no,
                             trigger: w.clone(),
-                            question: format!("Which exact bound noun handle does pronoun '{}' refer to?", w),
+                            question: format!(
+                                "Which exact bound noun handle does pronoun '{}' refer to?",
+                                w
+                            ),
                             required_form: "<explicit_noun_identifier>".to_string(),
                         });
                         next_ticket += 1;
@@ -291,7 +326,9 @@ pub fn decompile_prompt(
                     BannedKind::WeaselAdj | BannedKind::WeaselAdv | BannedKind::WeaselVerb => {
                         hoisted_weasel_terms.insert(w.clone());
                         let rung = match b.kind {
-                            BannedKind::WeaselAdj | BannedKind::WeaselAdv => InquiryRung::AdjectiveQualifier,
+                            BannedKind::WeaselAdj | BannedKind::WeaselAdv => {
+                                InquiryRung::AdjectiveQualifier
+                            }
                             _ => InquiryRung::VerbEffect,
                         };
                         diagnostics.push(Diagnostic {
@@ -301,7 +338,11 @@ pub fn decompile_prompt(
                             file: file.to_string(),
                             line: line_no,
                             column: col_idx,
-                            message: format!("Wishy-washy {} '{}' cannot compile deterministically.", b.kind.as_str(), w),
+                            message: format!(
+                                "Wishy-washy {} '{}' cannot compile deterministically.",
+                                b.kind.as_str(),
+                                w
+                            ),
                             suggested_fix: Some(b.hint.clone()),
                             hoisted: true,
                         });
@@ -317,7 +358,10 @@ pub fn decompile_prompt(
                             rule: RuleAnchor::Ci2LexiconClean,
                             line: line_no,
                             trigger: w.clone(),
-                            question: format!("What exact formal predicate, modifier, or verb replaces '{}'?", w),
+                            question: format!(
+                                "What exact formal predicate, modifier, or verb replaces '{}'?",
+                                w
+                            ),
                             required_form: b.hint.clone(),
                         });
                         next_ticket += 1;
@@ -386,7 +430,9 @@ pub fn decompile_prompt(
             kind: LiabilityKind::MissingFalsifier,
             line: 1,
             term: "<missing verify/HOLD_*>".to_string(),
-            mitigation: "Attach concrete `verify` + `falsify when:` hooks and typed `HOLD_*` codes.".to_string(),
+            mitigation:
+                "Attach concrete `verify` + `falsify when:` hooks and typed `HOLD_*` codes."
+                    .to_string(),
         });
         inquiries.push(InquiryTicket {
             id: format!("INQ-{:03}", next_ticket),
@@ -428,9 +474,16 @@ fn build_skeleton(file: &str, needs_quarantine: bool) -> String {
         .next()
         .unwrap_or("decompiled_workflow")
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
-    let scope_name = if scope_name.is_empty() || scope_name.chars().next().unwrap().is_ascii_digit() {
+    let scope_name = if scope_name.is_empty() || scope_name.chars().next().unwrap().is_ascii_digit()
+    {
         format!("workflow_{}", scope_name)
     } else {
         scope_name
@@ -505,12 +558,20 @@ mod tests {
         assert!(rep.hoisted_pronouns.contains(&"it".to_string()));
         assert!(rep.hoisted_weasel_terms.contains(&"carefully".to_string()));
         assert!(rep.hoisted_weasel_terms.contains(&"cleanly".to_string()));
-        assert!(rep.hoisted_unbounded_phrases.contains(&"keep trying".to_string()));
+        assert!(
+            rep.hoisted_unbounded_phrases
+                .contains(&"keep trying".to_string())
+        );
         assert!(rep.hoisted_floats.contains(&"0.95".to_string()));
         assert!(!rep.liabilities.is_empty());
         assert!(!rep.inquiries.is_empty());
         // The generated skeleton itself must pass strict cicode check!
-        let check = crate::checker::check_source("skeleton.ci", &rep.suggested_cicode_skeleton, &reg, true);
-        assert!(check.rubric.is_converged(), "skeleton diagnostics: {:?}", check.diagnostics);
+        let check =
+            crate::checker::check_source("skeleton.ci", &rep.suggested_cicode_skeleton, &reg, true);
+        assert!(
+            check.rubric.is_converged(),
+            "skeleton diagnostics: {:?}",
+            check.diagnostics
+        );
     }
 }

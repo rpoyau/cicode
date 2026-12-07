@@ -9,7 +9,7 @@ use crate::ast::{
     DeclarationSource, Expr, FOUNDATION_AOD_ID, FOUNDATION_SEMANTIC_ID, FoundationDecl, GivenDecl,
     NounBody, NounDef, Program, ScopeDecl, StepDecl, Stmt, UnaryOp, UseDeclaration,
 };
-use crate::lexer::{lex, Token, TokenKind};
+use crate::lexer::{Token, TokenKind, lex};
 
 pub fn parse_source(
     file: &str,
@@ -255,7 +255,10 @@ impl Parser {
                     RuleAnchor::Ci1PremisesFixed,
                     tok.line,
                     tok.column,
-                    format!("Expected string literal in {}, found {:?}.", context, tok.kind),
+                    format!(
+                        "Expected string literal in {}, found {:?}.",
+                        context, tok.kind
+                    ),
                 );
                 None
             }
@@ -418,12 +421,7 @@ impl Parser {
         let joined = parts.join(" ");
         let valid = matches!(
             joined.as_str(),
-            "null_infinity"
-                | "Null ≡ ∞"
-                | "Null == infinity"
-                | "Null == ∞"
-                | "𝒩 ≡ ∞ ≡ χ"
-                | "𝒩 ≡ ∞"
+            "null_infinity" | "Null ≡ ∞" | "Null == infinity" | "Null == ∞" | "𝒩 ≡ ∞ ≡ χ" | "𝒩 ≡ ∞"
         );
         if !valid {
             self.error(
@@ -1053,7 +1051,10 @@ impl Parser {
     }
 
     fn next_non_newline_offset(&self, mut offset: usize) -> usize {
-        while matches!(self.peek_n(offset).map(|t| &t.kind), Some(TokenKind::Newline)) {
+        while matches!(
+            self.peek_n(offset).map(|t| &t.kind),
+            Some(TokenKind::Newline)
+        ) {
             offset += 1;
         }
         offset
@@ -1081,7 +1082,9 @@ impl Parser {
             branches.push((cond, body, bline));
             self.skip_newlines();
         }
-        let otherwise = if self.is_ident("otherwise") && matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::Colon)) {
+        let otherwise = if self.is_ident("otherwise")
+            && matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::Colon))
+        {
             self.advance();
             self.advance(); // ':'
             self.skip_to_newline();
@@ -1741,7 +1744,11 @@ mod tests {
             "diags={:?}",
             diags_top
         );
-        assert!(diags_top.len() <= 4, "must not spin emitting unbounded diagnostics: {:?}", diags_top);
+        assert!(
+            diags_top.len() <= 4,
+            "must not spin emitting unbounded diagnostics: {:?}",
+            diags_top
+        );
 
         // 2. Unrecognized nested indented blocks inside `scope`, `declaration`, `define noun`, `falsify when`, and `step`
         let nested_scope = concat!(
@@ -1759,7 +1766,9 @@ mod tests {
             diags_scope
         );
         assert!(
-            !diags_scope.iter().any(|d| d.code == "UnexpectedTopLevelItem"),
+            !diags_scope
+                .iter()
+                .any(|d| d.code == "UnexpectedTopLevelItem"),
             "nested Dedent inside scope must not leak to parse_program: {:?}",
             diags_scope
         );
@@ -1793,8 +1802,12 @@ mod tests {
         ] {
             let (_, diags) = parse_source(tag, bad_src, &reg);
             assert!(!diags.is_empty(), "{} must report diagnostics", tag);
-            assert!(diags.len() < 32, "{} emitted too many diagnostics: {:?}", tag, diags);
+            assert!(
+                diags.len() < 32,
+                "{} emitted too many diagnostics: {:?}",
+                tag,
+                diags
+            );
         }
     }
 }
-

@@ -24,11 +24,7 @@ pub fn explain_trace(dag: &CiDag, trace: &RunTrace) -> String {
             StepMode::Passive => "observed passively with verified zero back-reaction",
             StepMode::Quarantined => "executed inside quarantine boundary",
         };
-        let outs: Vec<String> = ev
-            .outputs
-            .keys()
-            .cloned()
-            .collect();
+        let outs: Vec<String> = ev.outputs.keys().cloned().collect();
         out.push_str(&format!(
             "- Step {} [rank={}]: {} ({}); yielded [{}]",
             ev.step_id,

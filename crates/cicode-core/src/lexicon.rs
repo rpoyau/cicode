@@ -126,7 +126,10 @@ impl Lexicon {
             if let Some(rest) = trimmed.strip_prefix("lexicon ") {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 if parts.len() != 3 || parts[1] != "version" {
-                    return Err(format!("line {}: expected 'lexicon <name> version <int>'", line_no));
+                    return Err(format!(
+                        "line {}: expected 'lexicon <name> version <int>'",
+                        line_no
+                    ));
                 }
                 name = parts[0].to_string();
                 version = parts[2]
@@ -136,7 +139,10 @@ impl Lexicon {
             }
 
             let Some((kind, rest)) = trimmed.split_once(char::is_whitespace) else {
-                return Err(format!("line {}: malformed lexicon entry '{}'", line_no, trimmed));
+                return Err(format!(
+                    "line {}: malformed lexicon entry '{}'",
+                    line_no, trimmed
+                ));
             };
             let rest = rest.trim();
 
@@ -157,7 +163,10 @@ impl Lexicon {
                     } else if let Some(s) = parts[1].strip_prefix("state=") {
                         AdjKind::State(s.to_string())
                     } else {
-                        return Err(format!("line {}: invalid adjective attribute '{}'", line_no, parts[1]));
+                        return Err(format!(
+                            "line {}: invalid adjective attribute '{}'",
+                            line_no, parts[1]
+                        ));
                     };
                     adjectives.insert(adj_name, adj_kind);
                 }
@@ -182,10 +191,14 @@ impl Lexicon {
                                 optional_preps.insert(p.to_string());
                             }
                         } else {
-                            return Err(format!("line {}: unknown verb attribute '{}'", line_no, attr));
+                            return Err(format!(
+                                "line {}: unknown verb attribute '{}'",
+                                line_no, attr
+                            ));
                         }
                     }
-                    let effect = effect.ok_or_else(|| format!("line {}: verb missing effect=", line_no))?;
+                    let effect =
+                        effect.ok_or_else(|| format!("line {}: verb missing effect=", line_no))?;
                     verbs.insert(
                         verb_name.clone(),
                         VerbSpec {
@@ -250,7 +263,12 @@ impl Lexicon {
                         },
                     );
                 }
-                other => return Err(format!("line {}: unknown lexicon keyword '{}'", line_no, other)),
+                other => {
+                    return Err(format!(
+                        "line {}: unknown lexicon keyword '{}'",
+                        line_no, other
+                    ));
+                }
             }
         }
 
@@ -299,7 +317,10 @@ impl LexiconRegistry {
 
     pub fn load_dir(&mut self, dir: &Path) -> Result<(), String> {
         if !dir.exists() {
-            return Err(format!("lexicon directory does not exist: {}", dir.display()));
+            return Err(format!(
+                "lexicon directory does not exist: {}",
+                dir.display()
+            ));
         }
         self.load_dir_recursive(dir)
     }
@@ -317,8 +338,8 @@ impl LexiconRegistry {
             } else if path.extension().and_then(|s| s.to_str()) == Some("lex") {
                 let text = fs::read_to_string(&path)
                     .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-                let lex = Lexicon::parse(&text)
-                    .map_err(|e| format!("{}: {}", path.display(), e))?;
+                let lex =
+                    Lexicon::parse(&text).map_err(|e| format!("{}: {}", path.display(), e))?;
                 self.available.insert(lex.name.clone(), lex);
             }
         }
@@ -428,8 +449,14 @@ mod tests {
             .unwrap();
         assert!(active.nouns.contains("repository"));
         assert!(active.nouns.contains("q4_boundary"));
-        assert_eq!(active.verbs.get("observe").unwrap().effect, EffectClass::Passive);
-        assert_eq!(active.verbs.get("propose").unwrap().effect, EffectClass::Quarantined);
+        assert_eq!(
+            active.verbs.get("observe").unwrap().effect,
+            EffectClass::Passive
+        );
+        assert_eq!(
+            active.verbs.get("propose").unwrap().effect,
+            EffectClass::Quarantined
+        );
         assert!(active.banned.contains_key("carefully"));
         assert!(active.banned.contains_key("it"));
         assert_eq!(active.pins.get("core").unwrap().len(), 64);

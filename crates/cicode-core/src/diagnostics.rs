@@ -64,12 +64,22 @@ impl RuleAnchor {
         match self {
             Self::Ci1PremisesFixed => "CI1: Premises, lexicons, and scope fixed upfront",
             Self::Ci2LexiconClean => "CI2: Zero dangling pronouns and zero wishy-washy terms",
-            Self::Ci3ChoicesBounded => "CI3: Exhaustive branching, finite bounds, and exact core numerics",
-            Self::Ci4QuarantineGated => "CI4: External/CI calls quarantined and verified before admission",
-            Self::Ci5PassiveIsolated => "CI5: Passive observation strictly isolated (zero back-reaction)",
-            Self::Ci6FalsificationTied => "CI6: Concrete verification/falsification hooks and HOLD_* gates bound",
+            Self::Ci3ChoicesBounded => {
+                "CI3: Exhaustive branching, finite bounds, and exact core numerics"
+            }
+            Self::Ci4QuarantineGated => {
+                "CI4: External/CI calls quarantined and verified before admission"
+            }
+            Self::Ci5PassiveIsolated => {
+                "CI5: Passive observation strictly isolated (zero back-reaction)"
+            }
+            Self::Ci6FalsificationTied => {
+                "CI6: Concrete verification/falsification hooks and HOLD_* gates bound"
+            }
             Self::Ci7AnchorsPrecise => "CI7: Unique anchors and valid prepositional role slots",
-            Self::Ci8DagClosed => "CI8: Acyclic causal DAG with closed bindings and intact frozen hashes",
+            Self::Ci8DagClosed => {
+                "CI8: Acyclic causal DAG with closed bindings and intact frozen hashes"
+            }
             Self::Rf1DistinctionPrecedes => "RF1: Distinction precedes relation",
             Self::Rf2Closure => "RF2: Closure (no undeclared free variables)",
             Self::Rf3NoAbsolutes => "RF3: No undeclared ambient state or background containers",
@@ -152,7 +162,10 @@ impl Diagnostic {
             ("message", JsonValue::Str(self.message.clone())),
             ("rule", JsonValue::Str(self.rule.description().to_string())),
             ("rule_code", JsonValue::Str(self.rule.code().to_string())),
-            ("severity", JsonValue::Str(self.severity.as_str().to_string())),
+            (
+                "severity",
+                JsonValue::Str(self.severity.as_str().to_string()),
+            ),
             (
                 "suggested_fix",
                 match &self.suggested_fix {

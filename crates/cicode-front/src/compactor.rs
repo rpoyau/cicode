@@ -50,7 +50,13 @@ impl CompactResult {
             ("domain", JsonValue::Str(self.domain.clone())),
             (
                 "folded_remarks",
-                JsonValue::Array(self.folded_remarks.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.folded_remarks
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             (
                 "graph_sha256",
@@ -136,7 +142,14 @@ pub fn compact_remarks(
     }
 
     // Also validate integer-typed answers fail-closed (no floats!).
-    for int_key in ["start_tick", "duration_ticks", "horizon_end", "recurrence_count", "interval_ticks", "horizon"] {
+    for int_key in [
+        "start_tick",
+        "duration_ticks",
+        "horizon_end",
+        "recurrence_count",
+        "interval_ticks",
+        "horizon",
+    ] {
         if let Some(val) = opts.answers.get(int_key) {
             if val.trim().parse::<i128>().is_err() {
                 remaining_inquiries.push(InquiryTicket {
@@ -245,9 +258,16 @@ fn infer_domain(text: &str) -> String {
         || lower.contains("map")
     {
         "schedule_map".to_string()
-    } else if lower.contains("q4") || lower.contains("hinge") || lower.contains("sadar") || lower.contains("aod") {
+    } else if lower.contains("q4")
+        || lower.contains("hinge")
+        || lower.contains("sadar")
+        || lower.contains("aod")
+    {
         "aod".to_string()
-    } else if lower.contains("counterfactual") || lower.contains("operativity") || lower.contains("inquiry") {
+    } else if lower.contains("counterfactual")
+        || lower.contains("operativity")
+        || lower.contains("inquiry")
+    {
         "ci_causal".to_string()
     } else {
         "ci_agent".to_string()
@@ -352,7 +372,13 @@ fn sanitize_ident(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if cleaned.is_empty() || cleaned.chars().next().unwrap().is_ascii_digit() {
         fallback.to_string()
@@ -363,7 +389,10 @@ fn sanitize_ident(raw: &str, fallback: &str) -> String {
 
 fn synthesize_cicode(domain: &str, answers: &BTreeMap<String, String>) -> String {
     let scope = sanitize_ident(
-        answers.get("scope_name").map(String::as_str).unwrap_or("compacted_workflow"),
+        answers
+            .get("scope_name")
+            .map(String::as_str)
+            .unwrap_or("compacted_workflow"),
         "compacted_workflow",
     );
 
@@ -480,7 +509,10 @@ fn synthesize_cicode(domain: &str, answers: &BTreeMap<String, String>) -> String
             let hold_code = if hold_raw.starts_with("HOLD_") {
                 sanitize_ident(hold_raw, "HOLD_VERIFICATION_FAILED")
             } else {
-                format!("HOLD_{}", sanitize_ident(hold_raw, "VERIFICATION_FAILED").to_uppercase())
+                format!(
+                    "HOLD_{}",
+                    sanitize_ident(hold_raw, "VERIFICATION_FAILED").to_uppercase()
+                )
             };
             let fence_comment = answers
                 .get("allowed_paths")
@@ -541,7 +573,7 @@ fn synthesize_cicode(domain: &str, answers: &BTreeMap<String, String>) -> String
 
 #[cfg(test)]
 mod tests {
-    use super::{compact_remarks, CompactOptions};
+    use super::{CompactOptions, compact_remarks};
     use cicode_core::lexicon::LexiconRegistry;
     use std::collections::BTreeMap;
 
