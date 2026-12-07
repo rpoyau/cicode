@@ -1140,7 +1140,7 @@ fn expand_timeline_source(
     let mut bound_events: BTreeMap<i128, (String, i128)> = BTreeMap::new();
     let mut repeat_spec: Option<(i128, i128, (usize, usize))> = None;
     let mut observations: Vec<i128> = Vec::new();
-    let mut observed_ref: Option<String> = None;
+    let mut observed_refs: Vec<(String, (usize, usize))> = Vec::new();
 
     while !tokens[pos].value.is_empty() {
         let kw = tokens[pos].value.as_str();
@@ -1150,13 +1150,22 @@ fn expand_timeline_source(
                 match tokens[pos].value.as_str() {
                     "reference" => {
                         pos += 1;
-                        let (rname, _) = expect_ident(&mut pos, "reference")?;
+                        let (rname, rspan) = expect_ident(&mut pos, "reference")?;
                         expect_word(&mut pos, ".")?;
-                        references.insert(rname);
+                        if !references.insert(rname.clone()) {
+                            return Err(index.error(
+                                "binding",
+                                rspan.0,
+                                format!(
+                                    "duplicate bip reference '{}' in timeline context '{}'",
+                                    rname, context_name
+                                ),
+                            ));
+                        }
                     }
                     "event" => {
                         pos += 1;
-                        let (ev_id, _) = parse_whole_nonneg(&mut pos, "event ID", 0)?;
+                        let (ev_id, ev_span) = parse_whole_nonneg(&mut pos, "event ID", 0)?;
                         expect_word(&mut pos, "at")?;
                         expect_word(&mut pos, "due")?;
                         let (due_val, _) = parse_whole_nonneg(&mut pos, "initial due count", 0)?;
@@ -1168,6 +1177,16 @@ fn expand_timeline_source(
                                 "UnresolvedReference",
                                 rspan.0,
                                 format!("unresolved bip reference '{}'", rname),
+                            ));
+                        }
+                        if bound_events.contains_key(&ev_id) {
+                            return Err(index.error(
+                                "binding",
+                                ev_span.0,
+                                format!(
+                                    "duplicate event binding {} in timeline context '{}'",
+                                    ev_id, context_name
+                                ),
                             ));
                         }
                         bound_events.insert(ev_id, (rname, due_val));
@@ -1186,6 +1205,16 @@ fn expand_timeline_source(
             }
             "repeat" => {
                 let stmt_start = tokens[pos].start;
+                if repeat_spec.is_some() {
+                    return Err(index.error(
+                        "binding",
+                        stmt_start,
+                        format!(
+                            "duplicate 'repeat event' statement in timeline context '{}'; expected exactly one recurrence law",
+                            context_name
+                        ),
+                    ));
+                }
                 pos += 1;
                 expect_word(&mut pos, "event")?;
                 let (ev_id, ev_span) = parse_whole_nonneg(&mut pos, "event ID", 0)?;
@@ -1215,7 +1244,7 @@ fn expand_timeline_source(
                         format!("unresolved bip reference '{}'", rname),
                     ));
                 }
-                observed_ref = Some(rname);
+                observed_refs.push((rname, rspan));
                 expect_word(&mut pos, "at")?;
                 loop {
                     let (obs, _) = parse_whole_nonneg(&mut pos, "bip observation", 0)?;
@@ -1249,11 +1278,11 @@ fn expand_timeline_source(
         ));
     };
     let (ev_ref, initial_due) = bound_events.get(&ev_id).expect("bound event").clone();
-    if let Some(obs_r) = &observed_ref {
+    for (obs_r, obs_span) in &observed_refs {
         if obs_r != &ev_ref {
             return Err(index.error(
                 "UnresolvedReference",
-                repeat_span.0,
+                obs_span.0,
                 format!(
                     "event {} is bound to reference '{}', but observations supply '{}'",
                     ev_id, ev_ref, obs_r
@@ -1522,5 +1551,101 @@ mod tests {
 
         // Non-compact `.ci` headers (`use\nlexicon core`) remain false
         assert!(!super::is_compact_source("use # c\nlexicon core\n"));
+    }
+
+    #[test]
+    fn w5_timeline_rejects_duplicate_repeat_duplicate_bind_and_multi_ref_observe() {
+        let cat = CompactCatalog::builtin_manuals();
+
+        // 1. Duplicate `repeat event ...` fails closed
+        let dup_repeat = concat!(
+            "use timeline sched_dup_rep.\n",
+            "bind reference clk_a.\n",
+            "bind event 1 at due 0 on clk_a.\n",
+            "repeat event 1 every 5 bips.\n",
+            "repeat event 1 every 10 bips.\n",
+            "observe clk_a at 0, 5.\n",
+        );
+        let err_rep = expand_compact_bytes(dup_repeat.as_bytes(), &cat).unwrap_err();
+        assert_eq!(err_rep.code, "binding");
+        assert!(
+            err_rep.message.contains("duplicate 'repeat event'"),
+            "unexpected error: {:?}",
+            err_rep
+        );
+
+        // 2. Duplicate `bind reference ...` fails closed
+        let dup_ref = concat!(
+            "use timeline sched_dup_ref.\n",
+            "bind reference clk_a.\n",
+            "bind reference clk_a.\n",
+            "bind event 1 at due 0 on clk_a.\n",
+            "repeat event 1 every 5 bips.\n",
+            "observe clk_a at 0.\n",
+        );
+        let err_ref = expand_compact_bytes(dup_ref.as_bytes(), &cat).unwrap_err();
+        assert_eq!(err_ref.code, "binding");
+        assert!(err_ref.message.contains("duplicate bip reference"));
+
+        // 3. Duplicate `bind event ...` fails closed
+        let dup_ev = concat!(
+            "use timeline sched_dup_ev.\n",
+            "bind reference clk_a.\n",
+            "bind event 1 at due 0 on clk_a.\n",
+            "bind event 1 at due 3 on clk_a.\n",
+            "repeat event 1 every 5 bips.\n",
+            "observe clk_a at 0.\n",
+        );
+        let err_ev = expand_compact_bytes(dup_ev.as_bytes(), &cat).unwrap_err();
+        assert_eq!(err_ev.code, "binding");
+        assert!(err_ev.message.contains("duplicate event binding 1"));
+
+        // 4. Multi-reference `observe clk_a at 99.` followed by `observe clk_b at 2.` (and reverse) fails closed!
+        for mixed in [
+            concat!(
+                "use timeline sched_mix_ab.\n",
+                "bind reference clk_a.\n",
+                "bind reference clk_b.\n",
+                "bind event 1 at due 0 on clk_b.\n",
+                "repeat event 1 every 5 bips.\n",
+                "observe clk_a at 99.\n",
+                "observe clk_b at 2.\n",
+            ),
+            concat!(
+                "use timeline sched_mix_ba.\n",
+                "bind reference clk_a.\n",
+                "bind reference clk_b.\n",
+                "bind event 1 at due 0 on clk_b.\n",
+                "repeat event 1 every 5 bips.\n",
+                "observe clk_b at 2.\n",
+                "observe clk_a at 99.\n",
+            ),
+        ] {
+            let err_mix = expand_compact_bytes(mixed.as_bytes(), &cat).unwrap_err();
+            assert_eq!(err_mix.code, "UnresolvedReference");
+            assert!(
+                err_mix.message.contains("clk_b") && err_mix.message.contains("clk_a"),
+                "unexpected error: {:?}",
+                err_mix
+            );
+        }
+
+        // 5. Multiple `observe` statements on the SAME bound reference `clk_b` succeed and preserve order
+        let same_ref = concat!(
+            "use timeline sched_same_ref.\n",
+            "bind reference clk_b.\n",
+            "bind event 1 at due 0 on clk_b.\n",
+            "repeat event 1 every 5 bips.\n",
+            "observe clk_b at 2.\n",
+            "observe clk_b at 5, 8.\n",
+        );
+        let ok_same = expand_compact_bytes(same_ref.as_bytes(), &cat).unwrap();
+        assert!(
+            ok_same
+                .expanded_source
+                .contains("given immutable trace observations = [2, 5, 8]"),
+            "expanded:\n{}",
+            ok_same.expanded_source
+        );
     }
 }

@@ -4970,3 +4970,723 @@ fn w4_pass2_zero_defect_convergence_regressions() {
         .unwrap();
     assert_eq!(mk_bad_out.status.code(), Some(66));
 }
+
+#[test]
+fn w5_pass3_zero_defect_closure_regressions() {
+    let tmp = TempDirGuard::new("w5-pass3-closure");
+    let ws_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // =========================================================================
+    // [P0-3] CLI `cicode fmt` leftmost-token disambiguation & committed examples invariance
+    // =========================================================================
+    let fmt_tricky_ci = tmp.path().join("fmt_tricky.ci");
+    fs::write(
+        &fmt_tricky_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope fmt_tricky frozen:\n",
+            "    given open immutable value x\n",
+            "    given open immutable value bounded\n",
+            "    given open immutable value from\n",
+            "    given open immutable value strictly\n",
+            "    given open immutable value yielding\n",
+            "    given open immutable value otherwise\n",
+            "    step s1:\n",
+            "        verify (from == 1) strictly\n",
+            "        otherwise hold with HOLD_F1\n",
+            "        then\n",
+            "        verify (from(x)) strictly\n",
+            "        otherwise hold with HOLD_F2\n",
+            "        then\n",
+            "        verify (strictly(x)) strictly\n",
+            "        otherwise hold with HOLD_F3\n",
+            "        then\n",
+            "        verify (yielding(x)) strictly\n",
+            "        otherwise hold with HOLD_F4\n",
+            "        then\n",
+            "        verify (otherwise + 1 == 2) strictly\n",
+            "        otherwise hold with HOLD_F5\n",
+            "        then\n",
+            "        derive (from + 2) from 1 over (bounded(x))\n",
+            "        yielding immutable value d1\n",
+            "        then\n",
+            "        derive (bounded.f) from 1 over (bounded + 2)\n",
+            "        yielding immutable value d2\n",
+            "        then\n",
+            "        for each elem over bounded (bounded(x)) at most 4:\n",
+            "            derive from elem\n",
+            "            yielding immutable value inner\n",
+            "    emit d1, d2\n",
+            "    falsify when:\n",
+            "        from != 1\n"
+        ),
+    )
+    .unwrap();
+    let chk_before = Command::new(cicode_bin())
+        .args(["check", "--json"])
+        .arg(&fmt_tricky_ci)
+        .output()
+        .unwrap();
+    assert!(
+        chk_before.status.success(),
+        "initial tricky check failed: {}",
+        String::from_utf8_lossy(&chk_before.stdout)
+    );
+    let sha_before = parse_json(&String::from_utf8(chk_before.stdout).unwrap())
+        .unwrap()
+        .get("graph_hashes")
+        .and_then(JsonValue::as_array)
+        .and_then(|a| a.first())
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+
+    let fmt1_out = Command::new(cicode_bin())
+        .arg("fmt")
+        .arg(&fmt_tricky_ci)
+        .output()
+        .unwrap();
+    assert!(fmt1_out.status.success());
+    let fmt1_str = String::from_utf8(fmt1_out.stdout).unwrap();
+    assert!(
+        fmt1_str.contains("over (bounded(x))"),
+        "fmt1:\n{}",
+        fmt1_str
+    );
+    assert!(
+        fmt1_str.contains("over (bounded + 2)"),
+        "fmt1:\n{}",
+        fmt1_str
+    );
+    assert!(
+        fmt1_str.contains("verify (from == 1) strictly"),
+        "fmt1:\n{}",
+        fmt1_str
+    );
+    assert!(
+        fmt1_str.contains("verify (from(x)) strictly"),
+        "fmt1:\n{}",
+        fmt1_str
+    );
+
+    let fmt_tricky_2 = tmp.path().join("fmt_tricky_2.ci");
+    fs::write(&fmt_tricky_2, &fmt1_str).unwrap();
+    let chk_after = Command::new(cicode_bin())
+        .args(["check", "--json"])
+        .arg(&fmt_tricky_2)
+        .output()
+        .unwrap();
+    assert!(
+        chk_after.status.success(),
+        "post-fmt tricky check failed:\n{}\n{}",
+        fmt1_str,
+        String::from_utf8_lossy(&chk_after.stdout)
+    );
+    let sha_after = parse_json(&String::from_utf8(chk_after.stdout).unwrap())
+        .unwrap()
+        .get("graph_hashes")
+        .and_then(JsonValue::as_array)
+        .and_then(|a| a.first())
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(sha_before, sha_after);
+
+    let fmt2_out = Command::new(cicode_bin())
+        .args(["fmt", "--check"])
+        .arg(&fmt_tricky_2)
+        .output()
+        .unwrap();
+    assert!(fmt2_out.status.success(), "fmt --check must be idempotent");
+
+    // Also test unbounded `for each elem over (bounded(x)):` via `cicode fmt` so `bounded == false` never flips to `true`!
+    let fmt_unb_fe = tmp.path().join("fmt_unb_fe.ci");
+    fs::write(
+        &fmt_unb_fe,
+        concat!(
+            "use lexicon core\n\n",
+            "scope s_unb frozen:\n",
+            "    given open immutable value x\n",
+            "    given open immutable value bounded\n",
+            "    step s1:\n",
+            "        for each elem over (bounded(x)):\n",
+            "            derive from elem\n",
+            "            yielding immutable value y\n",
+            "    emit 1\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+    let unb_fmt_out = Command::new(cicode_bin())
+        .arg("fmt")
+        .arg(&fmt_unb_fe)
+        .output()
+        .unwrap();
+    assert!(unb_fmt_out.status.success());
+    let unb_fmt_s = String::from_utf8(unb_fmt_out.stdout).unwrap();
+    assert!(
+        unb_fmt_s.contains("for each elem over (bounded(x)):"),
+        "unb_fmt_s:\n{}",
+        unb_fmt_s
+    );
+    let fmt_unb_fe_2 = tmp.path().join("fmt_unb_fe_2.ci");
+    fs::write(&fmt_unb_fe_2, &unb_fmt_s).unwrap();
+    let unb_fmt_chk = Command::new(cicode_bin())
+        .args(["fmt", "--check"])
+        .arg(&fmt_unb_fe_2)
+        .output()
+        .unwrap();
+    assert!(unb_fmt_chk.status.success());
+
+    // Verify all committed `.ci` examples format idempotently via CLI `cicode fmt` and preserve exact `graph_hashes`
+    for (idx, rel) in [
+        "examples/01_repo_patch_workflow.ci",
+        "examples/02_q4_hinge_walk_audit.ci",
+        "examples/03_channel_operativity.ci",
+        "examples/04_active_inquiry_round.ci",
+        "examples/app_schedule_timeline/timeline_app.ci",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = ws_root.join(rel);
+        let c1 = Command::new(cicode_bin())
+            .args(["check", "--json"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(c1.status.success());
+        let g1 = parse_json(&String::from_utf8(c1.stdout).unwrap())
+            .unwrap()
+            .get("graph_hashes")
+            .cloned()
+            .unwrap();
+
+        let f1 = Command::new(cicode_bin())
+            .arg("fmt")
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(f1.status.success());
+        let fp = tmp.path().join(format!("ex_fmt_{}.ci", idx));
+        fs::write(&fp, &f1.stdout).unwrap();
+
+        let fc = Command::new(cicode_bin())
+            .args(["fmt", "--check"])
+            .arg(&fp)
+            .output()
+            .unwrap();
+        assert!(
+            fc.status.success(),
+            "committed example {} not idempotent under cicode fmt: {}",
+            rel,
+            String::from_utf8_lossy(&fc.stderr)
+        );
+        let c2 = Command::new(cicode_bin())
+            .args(["check", "--json"])
+            .arg(&fp)
+            .output()
+            .unwrap();
+        assert!(c2.status.success());
+        let g2 = parse_json(&String::from_utf8(c2.stdout).unwrap())
+            .unwrap()
+            .get("graph_hashes")
+            .cloned()
+            .unwrap();
+        assert_eq!(g1, g2, "graph_hashes drifted for {}", rel);
+    }
+
+    // =========================================================================
+    // [P2-1] CLI `cicode expand` rejects duplicate `repeat` & multi-reference `observe`
+    // =========================================================================
+    for (tag, bad_tl) in [
+        (
+            "dup_repeat",
+            concat!(
+                "use timeline s1.\n",
+                "bind reference clk_a.\n",
+                "bind event 1 at due 0 on clk_a.\n",
+                "repeat event 1 every 5 bips.\n",
+                "repeat event 1 every 7 bips.\n",
+                "observe clk_a at 0.\n",
+            ),
+        ),
+        (
+            "multi_ref_observe",
+            concat!(
+                "use timeline s2.\n",
+                "bind reference clk_a.\n",
+                "bind reference clk_b.\n",
+                "bind event 1 at due 0 on clk_b.\n",
+                "repeat event 1 every 5 bips.\n",
+                "observe clk_a at 99.\n",
+                "observe clk_b at 2.\n",
+            ),
+        ),
+    ] {
+        let p = tmp.path().join(format!("{}.ci", tag));
+        fs::write(&p, bad_tl).unwrap();
+        let out = Command::new(cicode_bin())
+            .arg("check")
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected {} to fail closed", tag);
+    }
+
+    // =========================================================================
+    // Live `dec jit` tests for `[P0-1]`, `[P0-2]`, `[P1-1]`, `[P0-3]`, & `[P2-2]`
+    // =========================================================================
+    let Some((dec_bin, aod_root)) = live_jit_env() else {
+        return;
+    };
+
+    // Verify `cicode/main/relational_cadence.ci` formats idempotently and preserves pinned `declaration_sha256`
+    let rel_cad_ci = aod_root.join("cicode/main/relational_cadence.ci");
+    if rel_cad_ci.is_file() {
+        let f1 = Command::new(cicode_bin())
+            .arg("fmt")
+            .arg(&rel_cad_ci)
+            .output()
+            .unwrap();
+        assert!(f1.status.success());
+        let rel_cad_fmt = tmp.path().join("relational_cadence_fmt.ci");
+        fs::write(&rel_cad_fmt, &f1.stdout).unwrap();
+        let fc = Command::new(cicode_bin())
+            .args(["fmt", "--check"])
+            .arg(&rel_cad_fmt)
+            .output()
+            .unwrap();
+        assert!(
+            fc.status.success(),
+            "relational_cadence.ci not idempotent under cicode fmt: {}",
+            String::from_utf8_lossy(&fc.stderr)
+        );
+        for target_p in [&rel_cad_ci, &rel_cad_fmt] {
+            let de = Command::new(cicode_bin())
+                .arg("declare-export")
+                .arg(target_p)
+                .output()
+                .unwrap();
+            assert!(de.status.success());
+            let de_json = parse_json(&String::from_utf8(de.stdout).unwrap()).unwrap();
+            assert_eq!(
+                de_json
+                    .get("declaration_sha256")
+                    .and_then(JsonValue::as_str),
+                Some("ecfa278a6b40717014dd172db7a2d135a9780517d1634687eda81a6921bbba88")
+            );
+        }
+    }
+
+    // [P0-1] `step b after a:` appearing lexically BEFORE `step a:`, reading both rebound `x` AND fresh `z` bound by `step a:`!
+    let topo_steps_ci = tmp.path().join("topo_steps_b_after_a.ci");
+    fs::write(
+        &topo_steps_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope topo_steps frozen:\n",
+            "    given immutable count x = 1\n",
+            "    step b after a:\n",
+            "        verify z == 95 strictly\n",
+            "        otherwise hold with HOLD_BAD_Z\n",
+            "        then\n",
+            "        compute from x + z\n",
+            "        yielding immutable count y\n",
+            "    step a:\n",
+            "        verify x == 1 strictly\n",
+            "        otherwise hold with HOLD_BAD_X\n",
+            "        then\n",
+            "        compute from 10\n",
+            "        yielding immutable count x\n",
+            "        then\n",
+            "        compute from 95\n",
+            "        yielding immutable count z\n",
+            "    emit y, x, z\n",
+            "    falsify when:\n",
+            "        y != 105\n"
+        ),
+    )
+    .unwrap();
+    let run_topo = Command::new(cicode_bin())
+        .args(["run", "--json"])
+        .arg(&topo_steps_ci)
+        .output()
+        .unwrap();
+    assert!(
+        run_topo.status.success(),
+        "run topo failed: {}",
+        String::from_utf8_lossy(&run_topo.stderr)
+    );
+    let run_topo_json = parse_json(&String::from_utf8(run_topo.stdout).unwrap()).unwrap();
+    assert_eq!(
+        run_topo_json
+            .get("emits")
+            .and_then(|e| e.get("y"))
+            .and_then(JsonValue::as_int),
+        Some(105)
+    );
+    let jit_topo = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&topo_steps_ci)
+        .output()
+        .unwrap();
+    assert!(
+        jit_topo.status.success(),
+        "jit topo failed: {}",
+        String::from_utf8_lossy(&jit_topo.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&jit_topo.stdout).trim(),
+        "105\n10\n95"
+    );
+
+    // [P0-2](a) Recursive `collect_non_diverging_yields`: `for each` whose nested `when` mutates `>= 2` pre-bound accumulators (`acc1`, `acc2`) fails closed at `admit` (`exit 66`)!
+    let nested_multi_acc_ci = tmp.path().join("fe_nested_multi_acc.ci");
+    fs::write(
+        &nested_multi_acc_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope fe_nested_multi_acc frozen:\n",
+            "    given immutable value xs = [1, 2, 3]\n",
+            "    given immutable count acc1 = 0\n",
+            "    given immutable count acc2 = 0\n",
+            "    step s1:\n",
+            "        verify acc1 == 0 strictly\n",
+            "        otherwise hold with HOLD_ACC\n",
+            "        for each count x over bounded xs at most 10:\n",
+            "            when x > 0:\n",
+            "                compute from acc1 + x\n",
+            "                yielding immutable count acc1\n",
+            "                then\n",
+            "                compute from acc2 + x * 10\n",
+            "                yielding immutable count acc2\n",
+            "            otherwise:\n",
+            "                compute from acc1\n",
+            "                yielding immutable count acc1\n",
+            "    emit acc1, acc2\n",
+            "    falsify when:\n",
+            "        acc1 < 0\n"
+        ),
+    )
+    .unwrap();
+    let nested_acc_ev = tmp.path().join("fe_nested_multi_acc.jsonl");
+    let jit_nested_acc = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg("--evidence")
+        .arg(&nested_acc_ev)
+        .arg(&nested_multi_acc_ci)
+        .output()
+        .unwrap();
+    assert_eq!(jit_nested_acc.status.code(), Some(66));
+    let nested_acc_rows = assert_valid_jit_witness(&nested_acc_ev, "error", 66);
+    assert_eq!(
+        nested_acc_rows[1].get("phase").and_then(JsonValue::as_str),
+        Some("admit")
+    );
+    assert_eq!(
+        nested_acc_rows[1].get("code").and_then(JsonValue::as_str),
+        Some("unsupported_feature")
+    );
+
+    // [P0-2](b) & [P1-1] Multi-yield `Stmt::When` (`>= 2` yielded vars across `Num`, `Text`, `[num]`) + Asymmetric `Stmt::When` preserving outer values (NEVER `"0"`!) + holding branch!
+    for (flag, expected_stdout, expected_code) in [
+        (1, Some("11\nbranch_one\n[10, 20]"), 0),
+        (2, Some("42\nkeep_me\n[7, 8, 9]"), 0),
+        (-1, None, 74),
+    ] {
+        let multi_when_ci = tmp.path().join(format!("multi_when_{}.ci", flag));
+        fs::write(
+            &multi_when_ci,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope multi_when frozen:\n",
+                    "    given immutable count flag = {}\n",
+                    "    given immutable count a = 42\n",
+                    "    given immutable value label = \"keep_me\"\n",
+                    "    given immutable value seq = [1, 2]\n",
+                    "    step s1:\n",
+                    "        when flag < 0:\n",
+                    "            hold with HOLD_NEG_FLAG\n",
+                    "        when flag == 1:\n",
+                    "            compute from a - 31\n",
+                    "            yielding immutable count a\n",
+                    "            then\n",
+                    "            derive from \"branch_one\"\n",
+                    "            yielding immutable value label\n",
+                    "            then\n",
+                    "            derive from [10, 20]\n",
+                    "            yielding immutable value seq\n",
+                    "        otherwise:\n",
+                    "            derive from [7, 8, 9]\n",
+                    "            yielding immutable value seq\n",
+                    "    emit a, label, seq\n",
+                    "    falsify when:\n",
+                    "        a < 0\n"
+                ),
+                flag
+            ),
+        )
+        .unwrap();
+
+        let jit_mw = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&multi_when_ci)
+            .output()
+            .unwrap();
+        assert_eq!(
+            jit_mw.status.code(),
+            Some(expected_code),
+            "flag={} stderr={}",
+            flag,
+            String::from_utf8_lossy(&jit_mw.stderr)
+        );
+        if let Some(exp) = expected_stdout {
+            assert_eq!(String::from_utf8_lossy(&jit_mw.stdout).trim(), exp);
+            let run_mw = Command::new(cicode_bin())
+                .args(["run", "--json"])
+                .arg(&multi_when_ci)
+                .output()
+                .unwrap();
+            assert!(run_mw.status.success());
+            let rj = parse_json(&String::from_utf8(run_mw.stdout).unwrap()).unwrap();
+            let emits = rj.get("emits").unwrap();
+            let exp_lines: Vec<&str> = exp.lines().collect();
+            assert_eq!(
+                emits.get("a").and_then(JsonValue::as_int),
+                Some(exp_lines[0].parse::<i128>().unwrap())
+            );
+            assert_eq!(
+                emits.get("label").and_then(JsonValue::as_str),
+                Some(exp_lines[1])
+            );
+        }
+    }
+
+    // Asymmetric `Stmt::When` binding a fresh (NOT pre-bound) variable in only one branch MUST fail closed at `admit` (`exit 66`), NEVER fabricating `0`!
+    let asym_unbound_ci = tmp.path().join("asym_unbound_when.ci");
+    fs::write(
+        &asym_unbound_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope asym_unbound frozen:\n",
+            "    given immutable count k = 2\n",
+            "    step s1:\n",
+            "        verify k > 0 strictly\n",
+            "        otherwise hold with HOLD_K\n",
+            "        when k == 1:\n",
+            "            compute from 99\n",
+            "            yielding immutable count fresh_only_in_then\n",
+            "        otherwise:\n",
+            "            verify k == 2 strictly\n",
+            "            otherwise hold with HOLD_K2\n",
+            "    emit fresh_only_in_then\n",
+            "    falsify when:\n",
+            "        k < 0\n"
+        ),
+    )
+    .unwrap();
+    let jit_asym_unb = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&asym_unbound_ci)
+        .output()
+        .unwrap();
+    assert_eq!(
+        jit_asym_unb.status.code(),
+        Some(66),
+        "stderr={}",
+        String::from_utf8_lossy(&jit_asym_unb.stderr)
+    );
+
+    // [P0-2](c) Text & list type propagation (`derive from "hello/world" -> msg; derive from msg -> msg2`, `derive from xs -> ys`, 2D homogeneous `((1,),)` / `[[1, 2], []]` / `[[]]`)
+    let typed_prop_ci = tmp.path().join("typed_prop.ci");
+    fs::write(
+        &typed_prop_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope typed_prop frozen:\n",
+            "    given immutable value s0 = \"seed/text\"\n",
+            "    given immutable value xs = [4, 5, 6]\n",
+            "    step s1:\n",
+            "        verify s0 == \"seed/text\" strictly\n",
+            "        otherwise hold with HOLD_S0\n",
+            "        then\n",
+            "        derive from \"hello/world\"\n",
+            "        yielding immutable value msg\n",
+            "        then\n",
+            "        derive from msg\n",
+            "        yielding immutable value msg2\n",
+            "        then\n",
+            "        derive from s0\n",
+            "        yielding immutable value s1_copy\n",
+            "        then\n",
+            "        derive from xs\n",
+            "        yielding immutable value ys\n",
+            "        then\n",
+            "        derive from ((1,),)\n",
+            "        yielding immutable value nested_tup\n",
+            "        then\n",
+            "        derive from [[1, 2], []]\n",
+            "        yielding immutable value mat\n",
+            "    emit msg, msg2, s1_copy, ys, nested_tup, mat, [[]]\n",
+            "    falsify when:\n",
+            "        msg != msg2\n"
+        ),
+    )
+    .unwrap();
+    let jit_tp = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&typed_prop_ci)
+        .output()
+        .unwrap();
+    assert!(
+        jit_tp.status.success(),
+        "typed_prop jit failed: {}",
+        String::from_utf8_lossy(&jit_tp.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&jit_tp.stdout).trim(),
+        "hello/world\nhello/world\nseed/text\n[4, 5, 6]\n[[1]]\n[[1, 2], []]\n[[]]"
+    );
+
+    // [P0-2](c) ZERO leaked `exit 65` (`[compile / invalid_source]`): heterogeneous tuples, `>2D` / string lists,
+    // symbolic `Expr::Field`, uninterpreted `Expr::Call`, incompatible operator types, and symbolic examples ALL fail closed at `admit` (`exit 66`)!
+    for (tag, bad_expr) in [
+        ("het_tuple_str", "(1, \"a\")"),
+        ("het_tuple_list", "(1, [2])"),
+        ("str_list", "[\"a\", \"b\"]"),
+        ("list_3d", "[[[1]]]"),
+        ("int_field", "(5).f"),
+        ("neg_field", "(-5).f"),
+        ("bin_field", "(k + 2).f"),
+        ("uninterpreted_call", "unknown_fn(k)"),
+        ("str_arith", "\"a\" + \"b\""),
+        ("str_eq_numlist", "\"abc\" == [97, 98, 99]"),
+        ("mat_eq_mat", "[[1]] == [[1]]"),
+    ] {
+        let p = tmp.path().join(format!("fail_closed_{}.ci", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope fc_{} frozen:\n",
+                    "    given immutable count k = 1\n",
+                    "    step s1:\n",
+                    "        verify k == 1 strictly\n",
+                    "        otherwise hold with HOLD_K\n",
+                    "        then\n",
+                    "        derive from {}\n",
+                    "        yielding immutable value out\n",
+                    "    emit out\n",
+                    "    falsify when:\n",
+                    "        k != 1\n"
+                ),
+                tag, bad_expr
+            ),
+        )
+        .unwrap();
+        let ev_p = tmp.path().join(format!("fc_{}.jsonl", tag));
+        let out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg("--evidence")
+            .arg(&ev_p)
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(66),
+            "case `{}` (`{}`) must fail closed at admit (exit 66, never 65), got {:?}: {}",
+            tag,
+            bad_expr,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = assert_valid_jit_witness(&ev_p, "error", 66);
+        assert_eq!(
+            rows[1].get("phase").and_then(JsonValue::as_str),
+            Some("admit")
+        );
+        assert_eq!(
+            rows[1].get("code").and_then(JsonValue::as_str),
+            Some("unsupported_feature")
+        );
+    }
+
+    // `for each` over `Text` string also fails closed at `admit` (`exit 66`), never iterating raw UTF-8 code units or failing in `dec`
+    let fe_str_ci = tmp.path().join("fe_over_str.ci");
+    fs::write(
+        &fe_str_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope fe_over_str frozen:\n",
+            "    given immutable value s = \"abc\"\n",
+            "    step s1:\n",
+            "        verify s == \"abc\" strictly\n",
+            "        otherwise hold with HOLD_S\n",
+            "        for each x over bounded s at most 10:\n",
+            "            derive from x\n",
+            "            yielding immutable value y\n",
+            "    emit 1\n",
+            "    falsify when:\n",
+            "        s != \"abc\"\n"
+        ),
+    )
+    .unwrap();
+    let fe_str_out = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&fe_str_ci)
+        .output()
+        .unwrap();
+    assert_eq!(fe_str_out.status.code(), Some(66));
+
+    // Every converged symbolic committed example (`examples/*.ci`) passed to `cicode jit` either executes (`exit 0` / `74`) or fails closed at `admit` (`exit 66`), NEVER `exit 65`!
+    for rel in [
+        "examples/01_repo_patch_workflow.ci",
+        "examples/02_q4_hinge_walk_audit.ci",
+        "examples/03_channel_operativity.ci",
+        "examples/04_active_inquiry_round.ci",
+        "examples/app_schedule_timeline/timeline_app.ci",
+    ] {
+        let p = ws_root.join(rel);
+        let out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_ne!(
+            out.status.code(),
+            Some(65),
+            "committed example {} leaked invalid `.dec` (exit 65): {}",
+            rel,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

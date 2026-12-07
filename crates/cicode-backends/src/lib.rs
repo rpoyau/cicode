@@ -9,11 +9,11 @@ pub mod native_manual;
 pub mod prompt;
 pub mod uow;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cicode_core::dag::CiDag;
 use cicode_core::json::JsonValue;
-use cicode_front::ast::{BinaryOp, Expr, ScopeDecl, UnaryOp};
+use cicode_front::ast::{BinaryOp, Expr, ScopeDecl, StepDecl, UnaryOp};
 use cicode_front::compact_manual::CompactCatalog;
 use cicode_graph::render::{to_dot, to_mermaid};
 
@@ -315,4 +315,106 @@ pub(crate) fn eval_const_int_list_in_scope(
             expr.to_canonical_string()
         )),
     }
+}
+
+/// Escapes `\r` and `\n` so header metadata interpolated into `# ...` D.E.C. comments can never inject code lines.
+pub(crate) fn sanitize_dec_comment(s: &str) -> String {
+    s.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+/// Validates a non-empty ASCII D.E.C. identifier `[A-Za-z_][A-Za-z0-9_]*` (excluding D.E.C. keywords).
+pub(crate) fn is_valid_dec_ident(s: &str) -> bool {
+    if matches!(
+        s,
+        "dec"
+            | "let"
+            | "use"
+            | "struct"
+            | "enum"
+            | "const"
+            | "assert"
+            | "and"
+            | "or"
+            | "not"
+            | "with"
+    ) {
+        return false;
+    }
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Validates and splits `adapter_entry = "local::<module>[::<submodule>...]::symbol"` fail-closed.
+pub(crate) fn parse_local_adapter_entry(spec: &str) -> Result<(String, String), String> {
+    let parts: Vec<&str> = spec.split("::").collect();
+    if parts.len() >= 3
+        && parts[0] == "local"
+        && parts[1..].iter().all(|seg| is_valid_dec_ident(seg))
+        && !parts
+            .last()
+            .is_some_and(|sym| sym.starts_with("__cicode_") || sym.starts_with("__Cicode"))
+    {
+        let module = parts[1..parts.len() - 1].join("::");
+        let sym = parts[parts.len() - 1].to_string();
+        Ok((module, sym))
+    } else {
+        Err(format!(
+            "invalid adapter_entry '{}'; expected 'local::<module>::<fn>' with valid ASCII D.E.C. identifiers",
+            spec
+        ))
+    }
+}
+
+/// Resolves `scope.steps` strictly in `dag.nodes` canonical topological order, failing closed on any mismatch or cycle.
+pub(crate) fn ordered_scope_steps<'a>(
+    dag: &CiDag,
+    scope: &'a ScopeDecl,
+) -> Result<Vec<&'a StepDecl>, String> {
+    let mut step_map: BTreeMap<&str, &'a StepDecl> = BTreeMap::new();
+    for st in &scope.steps {
+        if step_map.insert(st.name.as_str(), st).is_some() {
+            return Err(format!(
+                "duplicate step '{}' in scope '{}'",
+                st.name, scope.name
+            ));
+        }
+    }
+    if dag.nodes.len() != step_map.len() {
+        return Err(format!(
+            "CiDag node count ({}) does not match AST step count ({}) for scope '{}'",
+            dag.nodes.len(),
+            step_map.len(),
+            scope.name
+        ));
+    }
+    let mut ordered = Vec::with_capacity(dag.nodes.len());
+    let mut visited = BTreeSet::new();
+    for node in &dag.nodes {
+        let Some(st) = step_map.remove(node.id.as_str()) else {
+            return Err(format!(
+                "CiDag node '{}' missing or duplicated in AST steps for scope '{}'",
+                node.id, scope.name
+            ));
+        };
+        for dep in st
+            .after
+            .iter()
+            .chain(node.depends_on_order.iter())
+            .chain(node.depends_on_data.iter())
+        {
+            if dep != &st.name && !visited.contains(dep.as_str()) {
+                return Err(format!(
+                    "topological DAG violation in scope '{}': step '{}' depends on unlowered step '{}'",
+                    scope.name, st.name, dep
+                ));
+            }
+        }
+        visited.insert(st.name.as_str());
+        ordered.push(st);
+    }
+    Ok(ordered)
 }

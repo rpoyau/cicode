@@ -651,9 +651,46 @@ fn check_scope(
         }
     }
 
+    // Order step checking by explicit `after` causal edges (breaking ties by lexical index so
+    // forward references without an explicit `after` edge still trigger ForwardReferenceForbidden).
+    let step_count = sc.steps.len();
+    let mut after_in_deg = vec![0usize; step_count];
+    let mut after_dependents: Vec<Vec<usize>> = vec![Vec::new(); step_count];
+    for (idx, st) in sc.steps.iter().enumerate() {
+        let mut unique_deps = BTreeSet::new();
+        for dep in &st.after {
+            if let Some(&dep_idx) = step_order_map.get(dep) {
+                if dep_idx != idx && unique_deps.insert(dep_idx) {
+                    after_in_deg[idx] += 1;
+                    after_dependents[dep_idx].push(idx);
+                }
+            }
+        }
+    }
+    let mut ready_steps: BTreeSet<usize> =
+        (0..step_count).filter(|&i| after_in_deg[i] == 0).collect();
+    let mut step_check_order = Vec::with_capacity(step_count);
+    let mut visited_step = vec![false; step_count];
+    while let Some(idx) = ready_steps.pop_first() {
+        visited_step[idx] = true;
+        step_check_order.push(idx);
+        for &child in &after_dependents[idx] {
+            after_in_deg[child] = after_in_deg[child].saturating_sub(1);
+            if after_in_deg[child] == 0 && !visited_step[child] {
+                ready_steps.insert(child);
+            }
+        }
+    }
+    for (idx, &seen) in visited_step.iter().enumerate() {
+        if !seen {
+            step_check_order.push(idx);
+        }
+    }
+
     // Pre-collect future bindings so forward references get a clear ForwardReferenceForbidden diagnostic.
     let mut all_future_bindings: BTreeMap<String, String> = BTreeMap::new();
-    for st in &sc.steps {
+    for &step_idx in &step_check_order {
+        let st = &sc.steps[step_idx];
         let mut names = Vec::new();
         collect_yield_names(&st.body, &mut names);
         for n in names {
@@ -668,7 +705,8 @@ fn check_scope(
     let mut has_verification_hook = !sc.falsifiers.is_empty();
     let mut has_hold_gate = false;
 
-    for st in &sc.steps {
+    for &step_idx in &step_check_order {
+        let st = &sc.steps[step_idx];
         for dep in &st.after {
             if !step_names.contains(dep) {
                 diags.push(Diagnostic {

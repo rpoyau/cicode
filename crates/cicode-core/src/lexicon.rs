@@ -350,6 +350,10 @@ impl LexiconRegistry {
         self.available.get(name)
     }
 
+    pub fn register(&mut self, lex: Lexicon) {
+        self.available.insert(lex.name.clone(), lex);
+    }
+
     pub fn banned_lexicon(&self) -> Option<&Lexicon> {
         self.available.get("banned_vague")
     }

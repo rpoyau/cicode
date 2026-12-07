@@ -8,7 +8,10 @@ use cicode_core::json::{JsonValue, parse_json};
 use cicode_front::ast::{ActionClause, ChainJoin, Expr, ScopeDecl, Stmt, UnaryOp};
 
 use crate::jit::check_scope_no_reserved_idents;
-use crate::{eval_const_i128_in_scope, eval_const_int_list_in_scope, eval_const_window_in_scope};
+use crate::{
+    eval_const_i128_in_scope, eval_const_int_list_in_scope, eval_const_window_in_scope,
+    ordered_scope_steps, sanitize_dec_comment,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarkovLoweringParams {
@@ -131,9 +134,9 @@ pub fn emit_dec_markov(
         return Err("dec-markov requires 'use lexicon markov'".to_string());
     }
 
-    // Locate the `propagate <model> over <cuts> yielding ... <dist>` action in the scope.
+    // Locate the `propagate <model> over <cuts> yielding ... <dist>` action in topological order.
     let mut found_propagate: Option<(&ActionClause, String)> = None;
-    for st in &scope.steps {
+    for st in ordered_scope_steps(dag, scope)? {
         for stmt in &st.body {
             if let Stmt::ActionChain { clauses, .. } = stmt {
                 for (join, cl) in clauses {
@@ -464,8 +467,8 @@ dec main() -> ():
     let __cicode_mk_states = select(__cicode_mk_steps == 0, __cicode_mk_emit_none_states_loop({dist_var}.none_mass, 0), __cicode_mk_emit_dir_states_loop({dist_var}.dir_mass, 0))
     let __cicode_mk_shells = __cicode_mk_emit_shells_loop({dist_var}, __cicode_mk_steps, 0)
 ",
-        scope_name = scope.name,
-        graph_sha = dag.graph_sha256,
+        scope_name = sanitize_dec_comment(&scope.name),
+        graph_sha = sanitize_dec_comment(&dag.graph_sha256),
         origin_vertex = eff.origin_vertex,
         excl_lit = excl_lit,
         axes_joined = axes_lit.join(", "),

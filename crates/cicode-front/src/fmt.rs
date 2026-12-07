@@ -1,12 +1,33 @@
 use cicode_core::dag::StepMode;
+use cicode_core::lexicon::{ActiveLexicon, BannedKind, LexiconRegistry};
 
 use crate::ast::{
     ActionClause, BinaryOp, BindingDecl, ChainJoin, Expr, GivenDecl, NounBody, Program, ScopeDecl,
-    StepDecl, Stmt, escape_ci_str,
+    StepDecl, Stmt, UnaryOp, escape_ci_str,
 };
 
 /// Canonical idempotent `.ci` formatter (`format_program(parse(format_program(p))) == format_program(p)`).
 pub fn format_program(program: &Program) -> String {
+    let registry = LexiconRegistry::with_builtins().expect("builtin lexicons must load");
+    format_program_with_registry(program, &registry)
+}
+
+/// Canonical idempotent `.ci` formatter parameterized on a `LexiconRegistry` (supporting custom `--lexicon-dir` packs).
+pub fn format_program_with_registry(program: &Program, registry: &LexiconRegistry) -> String {
+    let valid_requested: Vec<String> = program
+        .use_lexicons
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| registry.get(name).is_some())
+        .cloned()
+        .collect();
+    let mut active = registry
+        .build_active(&valid_requested)
+        .unwrap_or_else(|_| registry.build_active(&[]).expect("core lexicon must exist"));
+    for nd in &program.noun_defs {
+        active.add_user_noun(nd.name.clone());
+    }
+
     let mut out = String::new();
     for (lex, _) in &program.use_lexicons {
         out.push_str(&format!("use lexicon {}\n", lex));
@@ -79,7 +100,7 @@ pub fn format_program(program: &Program) -> String {
             .collect();
         out.push_str(&format!("    premises [{}]\n\n", prems.join(", ")));
         let mut sc_buf = String::new();
-        format_scope(&decl.scope, &mut sc_buf);
+        format_scope(&decl.scope, &active, &mut sc_buf);
         for line in sc_buf.lines() {
             if line.is_empty() {
                 out.push('\n');
@@ -94,12 +115,62 @@ pub fn format_program(program: &Program) -> String {
         if idx > 0 || !program.declarations.is_empty() {
             out.push('\n');
         }
-        format_scope(sc, &mut out);
+        format_scope(sc, &active, &mut out);
     }
     out
 }
 
-fn format_scope(sc: &ScopeDecl, out: &mut String) {
+/// Returns the leftmost identifier token that `expr.to_canonical_string()` emits when not wrapped in outer `(...)`.
+pub(crate) fn expr_leftmost_ident(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Null => Some("null"),
+        Expr::FoundationNull => Some("Null"),
+        Expr::Bool(true) => Some("true"),
+        Expr::Bool(false) => Some("false"),
+        Expr::Ident(name) => Some(name.as_str()),
+        Expr::Call { callee, .. } => Some(callee.as_str()),
+        Expr::Unary {
+            op: UnaryOp::Not, ..
+        } => Some("not"),
+        Expr::Field { base, .. } => match base.as_ref() {
+            Expr::Binary { .. } | Expr::Unary { .. } | Expr::Int(_) | Expr::Vertex0000 => None,
+            other => expr_leftmost_ident(other),
+        },
+        Expr::Binary { left, .. } => match left.as_ref() {
+            Expr::Binary { .. } => None,
+            other => expr_leftmost_ident(other),
+        },
+        Expr::Hinge0H
+        | Expr::Dwell0D
+        | Expr::Vertex0000
+        | Expr::Anchor00_8
+        | Expr::ScopeB0
+        | Expr::Int(_)
+        | Expr::Str(_)
+        | Expr::Tuple(_)
+        | Expr::List(_)
+        | Expr::Set(_)
+        | Expr::Window { .. }
+        | Expr::Unary {
+            op: UnaryOp::Neg, ..
+        } => None,
+    }
+}
+
+fn is_dobj_stop_or_modifier_ident(word: &str, active: &ActiveLexicon) -> bool {
+    word == "yielding"
+        || word == "otherwise"
+        || word == "and"
+        || word == "then"
+        || active.prepositions.contains_key(word)
+        || active.adverbs.contains_key(word)
+        || matches!(
+            active.banned.get(word).map(|b| b.kind),
+            Some(BannedKind::WeaselAdv)
+        )
+}
+
+fn format_scope(sc: &ScopeDecl, active: &ActiveLexicon, out: &mut String) {
     if sc.frozen {
         out.push_str(&format!("scope {} frozen:\n", sc.name));
     } else {
@@ -110,7 +181,7 @@ fn format_scope(sc: &ScopeDecl, out: &mut String) {
     }
     for st in &sc.steps {
         out.push('\n');
-        format_step(st, out);
+        format_step(st, active, out);
     }
     for g in &sc.midstream_givens {
         out.push('\n');
@@ -154,7 +225,7 @@ fn format_given(g: &GivenDecl, out: &mut String) {
     out.push('\n');
 }
 
-fn format_step(st: &StepDecl, out: &mut String) {
+fn format_step(st: &StepDecl, active: &ActiveLexicon, out: &mut String) {
     out.push_str(&format!("    step {}", st.name));
     match st.mode {
         StepMode::Normal => {}
@@ -166,16 +237,16 @@ fn format_step(st: &StepDecl, out: &mut String) {
         out.push_str(&st.after.join(", "));
     }
     out.push_str(":\n");
-    format_stmts(&st.body, 8, out);
+    format_stmts(&st.body, 8, active, out);
 }
 
-fn format_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
+fn format_stmts(stmts: &[Stmt], indent: usize, active: &ActiveLexicon, out: &mut String) {
     let pad = " ".repeat(indent);
     for st in stmts {
         match st {
             Stmt::Quarantine { zone, body, .. } => {
                 out.push_str(&format!("{}quarantine {}:\n", pad, zone));
-                format_stmts(body, indent + 4, out);
+                format_stmts(body, indent + 4, active, out);
             }
             Stmt::When {
                 branches,
@@ -184,11 +255,11 @@ fn format_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
             } => {
                 for (cond, body, _) in branches {
                     out.push_str(&format!("{}when {}:\n", pad, cond.to_canonical_string()));
-                    format_stmts(body, indent + 4, out);
+                    format_stmts(body, indent + 4, active, out);
                 }
                 if let Some(ob) = otherwise {
                     out.push_str(&format!("{}otherwise:\n", pad));
-                    format_stmts(ob, indent + 4, out);
+                    format_stmts(ob, indent + 4, active, out);
                 }
             }
             Stmt::ForEach {
@@ -208,12 +279,20 @@ fn format_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 }
                 out.push_str(var);
                 out.push_str(if *bounded { " over bounded " } else { " over " });
-                out.push_str(&iter.to_canonical_string());
+                let iter_s = iter.to_canonical_string();
+                if !*bounded
+                    && (expr_leftmost_ident(iter) == Some("bounded")
+                        || (noun_type.is_none() && expr_leftmost_ident(iter) == Some("over")))
+                {
+                    out.push_str(&format!("({})", iter_s));
+                } else {
+                    out.push_str(&iter_s);
+                }
                 if let Some(mb) = max_bound {
                     out.push_str(&format!(" at most {}", mb));
                 }
                 out.push_str(":\n");
-                format_stmts(body, indent + 4, out);
+                format_stmts(body, indent + 4, active, out);
                 if let Some((code, carrying)) = otherwise_hold {
                     out.push_str(&format!("{}otherwise hold with {}", pad, code));
                     if let Some(c) = carrying {
@@ -224,7 +303,7 @@ fn format_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
             }
             Stmt::WhileLoop { cond, body, .. } => {
                 out.push_str(&format!("{}while {}:\n", pad, cond.to_canonical_string()));
-                format_stmts(body, indent + 4, out);
+                format_stmts(body, indent + 4, active, out);
             }
             Stmt::Hold { code, carrying, .. } => {
                 out.push_str(&format!("{}hold with {}", pad, code));
@@ -240,47 +319,78 @@ fn format_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                         ChainJoin::And => out.push_str(&format!("{}and\n", pad)),
                         ChainJoin::Then => out.push_str(&format!("{}then\n", pad)),
                     }
-                    format_action_clause(cl, &pad, out);
+                    format_action_clause(cl, &pad, active, out);
                 }
             }
         }
     }
 }
 
+fn is_top_level_logic_or_in(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary {
+            op: BinaryOp::And | BinaryOp::Or | BinaryOp::In,
+            ..
+        }
+    )
+}
+
 fn format_clause_slot_expr(expr: &Expr, allow_logic_and_in: bool) -> String {
     let rendered = expr.to_canonical_string();
-    if !allow_logic_and_in
-        && matches!(
-            expr,
-            Expr::Binary {
-                op: BinaryOp::And | BinaryOp::Or | BinaryOp::In,
-                ..
-            }
-        )
-    {
+    if !allow_logic_and_in && is_top_level_logic_or_in(expr) {
         format!("({})", rendered)
     } else {
         rendered
     }
 }
 
-fn format_action_clause(cl: &ActionClause, pad: &str, out: &mut String) {
+fn format_direct_object_expr(
+    expr: &Expr,
+    allow_dobj_logic: bool,
+    active: &ActiveLexicon,
+) -> String {
+    let rendered = expr.to_canonical_string();
+    let needs_logic_wrap = !allow_dobj_logic && is_top_level_logic_or_in(expr);
+    let needs_head_wrap = !needs_logic_wrap
+        && expr_leftmost_ident(expr).is_some_and(|w| is_dobj_stop_or_modifier_ident(w, active));
+    if needs_logic_wrap || needs_head_wrap {
+        format!("({})", rendered)
+    } else {
+        rendered
+    }
+}
+
+fn format_prep_arg_expr(prep: &str, expr: &Expr) -> String {
+    let rendered = expr.to_canonical_string();
+    let needs_logic_wrap = is_top_level_logic_or_in(expr);
+    let needs_over_bounded_wrap =
+        !needs_logic_wrap && prep == "over" && expr_leftmost_ident(expr) == Some("bounded");
+    if needs_logic_wrap || needs_over_bounded_wrap {
+        format!("({})", rendered)
+    } else {
+        rendered
+    }
+}
+
+fn format_action_clause(cl: &ActionClause, pad: &str, active: &ActiveLexicon, out: &mut String) {
     let allow_dobj_logic = matches!(cl.verb.as_str(), "verify" | "require" | "falsify");
     out.push_str(pad);
     out.push_str(&cl.verb);
     if let Some(dobj) = &cl.direct_object {
         out.push(' ');
-        out.push_str(&format_clause_slot_expr(dobj, allow_dobj_logic));
+        out.push_str(&format_direct_object_expr(dobj, allow_dobj_logic, active));
     }
-    for (prep, arg) in &cl.prepositions {
-        out.push(' ');
+    for (idx, (prep, arg)) in cl.prepositions.iter().enumerate() {
+        if idx == 0 && prep == "in" && allow_dobj_logic && cl.direct_object.is_some() {
+            out.push('\n');
+            out.push_str(pad);
+        } else {
+            out.push(' ');
+        }
         out.push_str(prep);
         out.push(' ');
-        if prep == "over" && matches!(arg, Expr::Ident(id) if id == "bounded") {
-            out.push_str("(bounded)");
-        } else {
-            out.push_str(&format_clause_slot_expr(arg, false));
-        }
+        out.push_str(&format_prep_arg_expr(prep, arg));
     }
     for adv in &cl.adverbs {
         out.push(' ');
@@ -509,5 +619,190 @@ mod tests {
         );
         let fmt2 = format_program(&p2);
         assert_eq!(fmt1, fmt2);
+    }
+
+    #[test]
+    fn w5_exhaustive_leftmost_disambiguation_and_ast_roundtrip_matrix() {
+        use crate::fmt::format_program_with_registry;
+        use crate::parser::parse_source;
+        use cicode_core::lexicon::Lexicon;
+
+        let mut reg = LexiconRegistry::with_builtins().unwrap();
+        let custom_lex = Lexicon::parse(concat!(
+            "lexicon w5_custom version 1\n",
+            "preposition across role=span\n",
+            "preposition during role=interval\n",
+            "preposition onto role=surface\n",
+            "preposition between role=endpoints\n",
+            "preposition through role=conduit\n",
+            "preposition per role=rate\n",
+            "adverb deterministically compat=pure,gate\n",
+            "weasel_adv roughly hint=use_strictly\n",
+            "verb span_check effect=pure opt=from,over,with,across,during,onto,between,through,per\n",
+        ))
+        .unwrap();
+        reg.register(custom_lex);
+
+        let exprs = [
+            "bounded",
+            "bounded(x)",
+            "bounded.f",
+            "bounded.f.g",
+            "bounded + 2",
+            "bounded == 1",
+            "(bounded + 1) + 2",
+            "from",
+            "from(x)",
+            "from.f",
+            "from + 2",
+            "from == 1",
+            "over",
+            "over(x)",
+            "over.f",
+            "over + 2",
+            "at",
+            "at(x)",
+            "at + 2",
+            "with(x)",
+            "in(x)",
+            "by(x)",
+            "into(x)",
+            "onto(x)",
+            "across(x)",
+            "during(x)",
+            "between(x, k)",
+            "through(x)",
+            "per(x)",
+            "strictly",
+            "strictly(x)",
+            "passively(x)",
+            "deterministically(x)",
+            "carefully(x)",
+            "roughly(x)",
+            "yielding",
+            "yielding(x)",
+            "yielding == 1",
+            "otherwise",
+            "otherwise(x)",
+            "otherwise + 1",
+            "and(x)",
+            "then(x)",
+            "not (x == 1)",
+            "not (x == 1 and k == 1)",
+            "x == 1 and k == 1",
+            "x == 1 or k == 2",
+            "k in [1, 2]",
+            "(1,)",
+            "((1,),)",
+            "(5).f",
+            "(-5).f",
+            "(0000).f",
+            "(k + 1).f",
+            "-(k + 1)",
+            "(0, 10]",
+        ];
+
+        let mut total_programs_verified = 0usize;
+        for (idx, expr_s) in exprs.iter().enumerate() {
+            // Build a multi-slot program exercising `expr_s` across:
+            // 1. `derive (<expr>) strictly` (`direct_object`, `allow_dobj_logic = false`)
+            // 2. `verify (<expr>) strictly` (`direct_object`, `allow_dobj_logic = true`)
+            // 3. `verify (<expr>)\n in xs strictly` (`direct_object` + `"in"` preposition!)
+            // 4. `span_check from (<expr>) over (<expr>) across (<expr>) with (<expr>)`
+            // 5. `for each it over (<expr>):` (`bounded = false`)
+            // 6. `for each it2 over bounded (<expr>) at most 4:` (`bounded = true`)
+            // 7. `when (<expr>) == (<expr>):`
+            // 8. `given` default, `otherwise hold ... carrying (<expr>)`, `emit`, and `falsify when`
+            let src = format!(
+                concat!(
+                    "use lexicon core\n",
+                    "use lexicon w5_custom\n\n",
+                    "scope w5_rt_{idx} frozen:\n",
+                    "    given open immutable value x\n",
+                    "    given open immutable value bounded\n",
+                    "    given open immutable value from\n",
+                    "    given open immutable value over\n",
+                    "    given open immutable value strictly\n",
+                    "    given open immutable value yielding\n",
+                    "    given open immutable value otherwise\n",
+                    "    given immutable count k = 1\n",
+                    "    given immutable sequence xs = [1, 2]\n",
+                    "    given immutable value g_def = ({e})\n",
+                    "    step s1:\n",
+                    "        verify ({e}) strictly\n",
+                    "        otherwise hold with HOLD_V1 carrying ({e})\n",
+                    "        then\n",
+                    "        verify ({e})\n",
+                    "        in xs strictly\n",
+                    "        otherwise hold with HOLD_V2\n",
+                    "        then\n",
+                    "        derive ({e})\n",
+                    "        yielding immutable value d1\n",
+                    "        then\n",
+                    "        span_check ({e}) from ({e}) over ({e}) across ({e}) with ({e}) deterministically\n",
+                    "        yielding immutable value d2\n",
+                    "        then\n",
+                    "        for each it over ({e}):\n",
+                    "            derive from it\n",
+                    "            yielding immutable value inner1\n",
+                    "        then\n",
+                    "        for each it2 over bounded ({e}) at most 4:\n",
+                    "            derive from it2\n",
+                    "            yielding immutable value inner2\n",
+                    "        otherwise hold with HOLD_FE carrying ({e})\n",
+                    "        then\n",
+                    "        when ({e}) == ({e}):\n",
+                    "            derive from ({e})\n",
+                    "            yielding immutable value wv\n",
+                    "        otherwise:\n",
+                    "            hold with HOLD_W carrying ({e})\n",
+                    "    emit d1, d2, ({e})\n",
+                    "    falsify when:\n",
+                    "        ({e}) != ({e})\n"
+                ),
+                idx = idx,
+                e = expr_s
+            );
+
+            let (p1, diags1) = parse_source("w5_in.ci", &src, &reg);
+            assert!(
+                diags1.is_empty(),
+                "initial parse failed for expr `{}`: {:?}\nsrc:\n{}",
+                expr_s,
+                diags1,
+                src
+            );
+            let fmt1 = format_program_with_registry(&p1, &reg);
+            let (p2, diags2) = parse_source("w5_fmt1.ci", &fmt1, &reg);
+            assert!(
+                diags2.is_empty(),
+                "formatted re-parse failed for expr `{}`: {:?}\nfmt1:\n{}",
+                expr_s,
+                diags2,
+                fmt1
+            );
+            let fmt2 = format_program_with_registry(&p2, &reg);
+            assert_eq!(
+                fmt1, fmt2,
+                "formatter non-idempotent for expr `{}`:\n--- fmt1 ---\n{}\n--- fmt2 ---\n{}",
+                expr_s, fmt1, fmt2
+            );
+            assert_eq!(
+                scope_semantic_sha256(&p1.scopes[0]),
+                scope_semantic_sha256(&p2.scopes[0]),
+                "scope_semantic_sha256 mutated after format for expr `{}`:\nfmt1:\n{}",
+                expr_s,
+                fmt1
+            );
+            let c1 = check_source("w5_in.ci", &src, &reg, true);
+            let c2 = check_source("w5_fmt1.ci", &fmt1, &reg, true);
+            assert_eq!(
+                c1.dags[0].graph_sha256, c2.dags[0].graph_sha256,
+                "graph_sha256 mutated after format for expr `{}`:\nfmt1:\n{}",
+                expr_s, fmt1
+            );
+            total_programs_verified += 1;
+        }
+        assert!(total_programs_verified >= 50);
     }
 }

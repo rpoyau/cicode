@@ -27,7 +27,10 @@ use cicode_front::compact_manual::{CompactCatalog, expand_compact_bytes, is_comp
 
 use crate::dec_markov::MarkovLoweringParams;
 use crate::markov_analysis::atomic_publish_files;
-use crate::{CompileContext, Target, compile_scope_with_context};
+use crate::{
+    CompileContext, Target, compile_scope_with_context, is_valid_dec_ident, ordered_scope_steps,
+    parse_local_adapter_entry, sanitize_dec_comment,
+};
 
 pub const JIT_ABI_V1: &str = "dec-num-jit-linux-x86_64-v1";
 pub const JIT_EVENTS_SCHEMA: &str = "aod.dec.jit.events.v1";
@@ -134,13 +137,13 @@ fn stmts_have_foundation_null(stmts: &[Stmt]) -> bool {
 }
 
 fn is_reserved_cicode_ident(name: &str) -> bool {
-    name.starts_with("__cicode_") || name == "_cicode_parse_cli_arg"
+    name.starts_with("__cicode_") || name.starts_with("__Cicode") || name == "_cicode_parse_cli_arg"
 }
 
 fn check_no_reserved_ident(name: &str) -> Result<(), String> {
     if is_reserved_cicode_ident(name) {
         return Err(format!(
-            "reserved internal identifier '{}' starting with '__cicode_' is forbidden in dec-pure lowering",
+            "reserved internal identifier '{}' starting with '__cicode_' / '__Cicode' is forbidden in dec-pure lowering",
             name
         ));
     }
@@ -336,6 +339,209 @@ dec __cicode_fmt_num_list(xs: [num]) -> [num]:
     __cicode_fmt_num_list_loop(xs, 0, len(xs), \"[\")
 ";
 
+const DEC_NUM_LIST_2D_FMT_HELPERS: &str = "\
+dec __cicode_fmt_num_list_2d_loop(xss: [[num]], idx: num, n: num, acc: [num]) -> [num]:
+    select(
+        idx >= n,
+        concat(acc, \"]\"),
+        __cicode_fmt_num_list_2d_loop(
+            xss,
+            idx + 1,
+            n,
+            concat(select(idx == 0, acc, concat(acc, \", \")), __cicode_fmt_num_list(xss[idx])),
+        ),
+    )
+
+dec __cicode_fmt_num_list_2d(xss: [[num]]) -> [num]:
+    __cicode_fmt_num_list_2d_loop(xss, 0, len(xss), \"[\")
+";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PureSeqKind {
+    List,
+    Tuple,
+    Set,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PureDecType {
+    Num,
+    Text,
+    Window,
+    EmptyList(PureSeqKind),
+    List(PureSeqKind, Box<PureDecType>),
+}
+
+impl PureDecType {
+    fn dec_type_str(&self) -> Result<&'static str, String> {
+        match self {
+            Self::Num => Ok("num"),
+            Self::Text | Self::Window | Self::EmptyList(_) => Ok("[num]"),
+            Self::List(_, inner) => match inner.as_ref() {
+                Self::Num => Ok("[num]"),
+                Self::EmptyList(_) => Ok("[[num]]"),
+                Self::List(_, sub) if **sub == Self::Num => Ok("[[num]]"),
+                _ => Err(
+                    "nested sequence depth > 2 is unsupported in pure-num dec-pure lowering"
+                        .to_string(),
+                ),
+            },
+        }
+    }
+
+    fn is_1d_num_seq(&self) -> bool {
+        match self {
+            Self::EmptyList(_) => true,
+            Self::List(_, inner) => **inner == Self::Num,
+            _ => false,
+        }
+    }
+
+    fn is_2d_num_seq(&self) -> bool {
+        match self {
+            Self::List(_, inner) => match inner.as_ref() {
+                Self::EmptyList(_) => true,
+                Self::List(_, sub) => **sub == Self::Num,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn seq_kind(&self) -> Option<PureSeqKind> {
+        match self {
+            Self::EmptyList(k) | Self::List(k, _) => Some(*k),
+            _ => None,
+        }
+    }
+}
+
+fn unify_seq_elem_pair(a: &PureDecType, b: &PureDecType) -> Option<PureDecType> {
+    match (a, b) {
+        (PureDecType::Num, PureDecType::Num) => Some(PureDecType::Num),
+        (PureDecType::EmptyList(ka), PureDecType::EmptyList(_)) => {
+            Some(PureDecType::EmptyList(*ka))
+        }
+        (PureDecType::EmptyList(_), PureDecType::List(kb, inner))
+        | (PureDecType::List(kb, inner), PureDecType::EmptyList(_))
+            if **inner == PureDecType::Num =>
+        {
+            Some(PureDecType::List(*kb, inner.clone()))
+        }
+        (PureDecType::List(ka, ia), PureDecType::List(_, ib))
+            if **ia == PureDecType::Num && **ib == PureDecType::Num =>
+        {
+            Some(PureDecType::List(*ka, ia.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn unify_branch_var_types(a: &PureDecType, b: &PureDecType) -> Option<PureDecType> {
+    if a == b {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        (PureDecType::EmptyList(ka), PureDecType::EmptyList(kb)) if ka == kb => {
+            Some(PureDecType::EmptyList(*ka))
+        }
+        (PureDecType::EmptyList(ka), PureDecType::List(kb, inner))
+        | (PureDecType::List(kb, inner), PureDecType::EmptyList(ka))
+            if ka == kb && **inner == PureDecType::Num =>
+        {
+            Some(PureDecType::List(*kb, inner.clone()))
+        }
+        (PureDecType::List(ka, ia), PureDecType::List(kb, ib)) if ka == kb => {
+            match (ia.as_ref(), ib.as_ref()) {
+                (PureDecType::EmptyList(_), PureDecType::List(sk, sub))
+                | (PureDecType::List(sk, sub), PureDecType::EmptyList(_))
+                    if **sub == PureDecType::Num =>
+                {
+                    Some(PureDecType::List(
+                        *ka,
+                        Box::new(PureDecType::List(*sk, sub.clone())),
+                    ))
+                }
+                (PureDecType::List(ska, sa), PureDecType::List(_, sb))
+                    if **sa == PureDecType::Num && **sb == PureDecType::Num =>
+                {
+                    Some(PureDecType::List(
+                        *ka,
+                        Box::new(PureDecType::List(*ska, sa.clone())),
+                    ))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn check_valid_dec_binding_name(name: &str) -> Result<(), String> {
+    check_no_reserved_ident(name)?;
+    if !is_valid_dec_ident(name) {
+        return Err(format!(
+            "identifier '{}' is not a valid D.E.C. binding identifier in dec-pure lowering",
+            name
+        ));
+    }
+    Ok(())
+}
+
+fn format_typed_let_line(
+    var_name: &str,
+    expr_dec: &str,
+    ty: &PureDecType,
+) -> Result<String, String> {
+    if matches!(ty, PureDecType::EmptyList(_)) && expr_dec == "[]" {
+        Ok(format!("    let {}: [num] = []", var_name))
+    } else if ty.is_2d_num_seq() {
+        Ok(format!("    let {}: [[num]] = {}", var_name, expr_dec))
+    } else {
+        let _ = ty.dec_type_str()?;
+        Ok(format!("    let {} = {}", var_name, expr_dec))
+    }
+}
+
+fn emit_diverging_dummy_expr(
+    ty: &PureDecType,
+    lines: &mut Vec<String>,
+    counter: &mut usize,
+) -> Result<String, String> {
+    match ty {
+        PureDecType::Num => Ok("0".to_string()),
+        PureDecType::Text => Ok("\"\"".to_string()),
+        PureDecType::Window | PureDecType::EmptyList(_) | PureDecType::List(_, _) => {
+            let dec_ty = ty.dec_type_str()?;
+            *counter += 1;
+            let dvar = format!("__cicode_dummy_{}", *counter);
+            lines.push(format!("    let {}: {} = []", dvar, dec_ty));
+            Ok(dvar)
+        }
+    }
+}
+
+fn scope_body_mentions_ident(scope: &ScopeDecl, target: &str) -> bool {
+    let mut ids = BTreeSet::new();
+    for st in &scope.steps {
+        collect_body_idents(&st.body, &mut ids);
+    }
+    for (e, _) in &scope.emits {
+        e.collect_root_idents(&mut ids);
+    }
+    for (f, _) in &scope.falsifiers {
+        f.collect_root_idents(&mut ids);
+    }
+    ids.contains(target)
+}
+
+struct PureLoweringCtx {
+    struct_defs: Vec<String>,
+    helper_fns: Vec<String>,
+    helper_counter: usize,
+    adapter_syms: BTreeSet<String>,
+}
+
 /// Lowers a converged pure-`num` `ScopeDecl` into a directly executable D.E.C. unit (`dec main() -> ():`).
 pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     if scope_has_foundation_null(scope) {
@@ -346,34 +552,46 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     }
     check_scope_no_reserved_idents(scope)?;
 
+    let ordered_steps = ordered_scope_steps(dag, scope)?;
+
     let mut adapter_imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut ctx = PureLoweringCtx {
+        struct_defs: Vec::new(),
+        helper_fns: Vec::new(),
+        helper_counter: 0,
+        adapter_syms: BTreeSet::new(),
+    };
     let mut main_lines: Vec<String> = Vec::new();
-    let mut helper_fns: Vec<String> = Vec::new();
-    let mut helper_counter: usize = 0;
-    let mut bound_vars: BTreeMap<String, &'static str> = BTreeMap::new();
-    let mut text_vars: BTreeSet<String> = BTreeSet::new();
+    let mut var_types: BTreeMap<String, PureDecType> = BTreeMap::new();
     let mut cli_arg_slot: usize = 1;
 
     // 1. Lower `given` premises (supporting `adapter_entry = "local::<mod>::<fn>"` and CLI `-- <args>` overrides).
     for g in &scope.givens {
         if g.name == "adapter_entry" {
-            if let Some(Expr::Str(spec)) = &g.default_expr {
-                let parts: Vec<&str> = spec.split("::").collect();
-                if parts.len() == 3 && parts[0] == "local" {
-                    let entry = adapter_imports.entry(parts[1].to_string()).or_default();
-                    let sym = parts[2].to_string();
-                    if !entry.contains(&sym) {
-                        entry.push(sym);
-                    }
-                    continue;
-                } else {
-                    return Err(format!(
-                        "invalid adapter_entry '{}'; expected 'local::<module>::<fn>'",
-                        spec
-                    ));
-                }
+            let Some(Expr::Str(spec)) = &g.default_expr else {
+                return Err(
+                    "adapter_entry premise in dec-pure must be a 'local::<module>::<fn>' string literal"
+                        .to_string(),
+                );
+            };
+            let (module, sym) = parse_local_adapter_entry(spec)?;
+            let entry = adapter_imports.entry(module).or_default();
+            if !entry.contains(&sym) {
+                entry.push(sym.clone());
             }
+            ctx.adapter_syms.insert(sym);
+            if scope_body_mentions_ident(scope, "adapter_entry") {
+                main_lines.push(format!(
+                    "    let adapter_entry = \"{}\"",
+                    escape_dec_str(spec)
+                ));
+                var_types.insert("adapter_entry".to_string(), PureDecType::Text);
+            }
+            continue;
         }
+
+        check_valid_dec_binding_name(&g.name)?;
+
         let is_int_type = matches!(
             g.noun_type.as_str(),
             "int" | "integer" | "count" | "lineage" | "event"
@@ -386,39 +604,22 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
         let is_int_flag = if is_int_type { 1 } else { 0 };
 
         match &g.default_expr {
-            Some(Expr::Str(s)) => {
-                main_lines.push(format!("    let {} = \"{}\"", g.name, escape_dec_str(s)));
-                bound_vars.insert(g.name.clone(), "[num]");
-                text_vars.insert(g.name.clone());
-            }
-            Some(Expr::List(items) | Expr::Tuple(items) | Expr::Set(items)) => {
-                let elems: Result<Vec<String>, String> =
-                    items.iter().map(lower_pure_expr).collect();
-                let elems = elems?;
-                if elems.is_empty() {
-                    main_lines.push(format!("    let {}: [num] = []", g.name));
-                } else {
-                    main_lines.push(format!("    let {} = [{}]", g.name, elems.join(", ")));
-                }
-                bound_vars.insert(g.name.clone(), "[num]");
-            }
             Some(def_expr) => {
-                let def_dec = lower_pure_expr(def_expr)?;
-                if is_num_cli_type && !matches!(def_expr, Expr::Bool(_) | Expr::Window { .. }) {
+                let (def_dec, def_ty) =
+                    lower_typed_pure_expr(def_expr, &var_types, &ctx.adapter_syms)?;
+                if def_ty == PureDecType::Num
+                    && is_num_cli_type
+                    && !matches!(def_expr, Expr::Bool(_))
+                {
                     main_lines.push(format!(
                         "    let {} = select(len(__cicode_cli) > {}, _cicode_parse_cli_arg(__cicode_cli[{}], {}), {})",
                         g.name, cli_arg_slot, cli_arg_slot, is_int_flag, def_dec
                     ));
                     cli_arg_slot += 1;
                 } else {
-                    main_lines.push(format!("    let {} = {}", g.name, def_dec));
+                    main_lines.push(format_typed_let_line(&g.name, &def_dec, &def_ty)?);
                 }
-                let g_ty = if matches!(def_expr, Expr::Window { .. }) {
-                    "[num]"
-                } else {
-                    "num"
-                };
-                bound_vars.insert(g.name.clone(), g_ty);
+                var_types.insert(g.name.clone(), def_ty);
             }
             None => {
                 main_lines.push(format!("    assert len(__cicode_cli) > {}", cli_arg_slot));
@@ -427,58 +628,65 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
                     g.name, cli_arg_slot, is_int_flag
                 ));
                 cli_arg_slot += 1;
-                bound_vars.insert(g.name.clone(), "num");
+                var_types.insert(g.name.clone(), PureDecType::Num);
             }
         }
     }
 
-    // 2. Lower steps in topological order.
-    for st in &scope.steps {
-        lower_pure_step_stmts(
-            &st.body,
-            &mut main_lines,
-            &mut helper_fns,
-            &mut helper_counter,
-            &mut bound_vars,
-        )?;
+    // 2. Lower steps strictly in canonical `CiDag` topological order (`dag.nodes`).
+    for st in ordered_steps {
+        lower_pure_step_stmts(&st.body, &mut main_lines, &mut var_types, &mut ctx)?;
     }
 
-    // 3. Lower `falsify when:` guards.
+    // 3. Lower `falsify when:` guards (requiring boolean/numeric indicator conditions).
     for (fexpr, line) in &scope.falsifiers {
-        let lowered = lower_pure_expr(fexpr).map_err(|e| format!("line {}: {}", line, e))?;
+        let (lowered, fty) = lower_typed_pure_expr(fexpr, &var_types, &ctx.adapter_syms)
+            .map_err(|e| format!("line {}: {}", line, e))?;
+        if fty != PureDecType::Num {
+            return Err(format!(
+                "line {}: 'falsify when' condition must be boolean/numeric in dec-pure lowering",
+                line
+            ));
+        }
         main_lines.push(format!("    assert not ({})", lowered));
     }
 
     // 4. Lower `emit` outputs via `write_stdout`.
     let mut needs_list_fmt = false;
+    let mut needs_list_2d_fmt = false;
     for (idx, (e, line)) in scope.emits.iter().enumerate() {
-        let lowered = lower_pure_expr(e).map_err(|err| format!("line {}: {}", line, err))?;
-        let is_empty_seq =
+        let (lowered, ety) = lower_typed_pure_expr(e, &var_types, &ctx.adapter_syms)
+            .map_err(|err| format!("line {}: {}", line, err))?;
+        let is_literal_empty_seq =
             matches!(e, Expr::List(xs) | Expr::Tuple(xs) | Expr::Set(xs) if xs.is_empty());
-        let is_text =
-            matches!(e, Expr::Str(_)) || matches!(e, Expr::Ident(id) if text_vars.contains(id));
-        let is_num_list = matches!(
-            e,
-            Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Window { .. }
-        ) || matches!(e, Expr::Ident(id) if bound_vars.get(id) == Some(&"[num]") && !text_vars.contains(id));
 
-        if is_empty_seq {
+        if is_literal_empty_seq {
             main_lines.push(format!(
                 "    let __cicode_emit_{} = write_stdout(\"[]\\n\")",
                 idx + 1
             ));
-        } else if is_text {
+        } else if ety == PureDecType::Text {
             main_lines.push(format!(
                 "    let __cicode_emit_{} = write_stdout(concat({}, \"\\n\"))",
                 idx + 1,
                 lowered
             ));
-        } else if is_num_list {
+        } else if ety == PureDecType::Window || ety.is_1d_num_seq() {
             needs_list_fmt = true;
             main_lines.push(format!(
                 "    let __cicode_emit_{} = write_stdout(concat(__cicode_fmt_num_list({}), \"\\n\"))",
                 idx + 1,
                 lowered
+            ));
+        } else if ety.is_2d_num_seq() {
+            needs_list_fmt = true;
+            needs_list_2d_fmt = true;
+            let val_var = format!("__cicode_emit_val_{}", idx + 1);
+            main_lines.push(format!("    let {}: [[num]] = {}", val_var, lowered));
+            main_lines.push(format!(
+                "    let __cicode_emit_{} = write_stdout(concat(__cicode_fmt_num_list_2d({}), \"\\n\"))",
+                idx + 1,
+                val_var
             ));
         } else {
             main_lines.push(format!(
@@ -492,8 +700,8 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     let mut header = String::new();
     header.push_str(&format!(
         "# AUTO-GENERATED BY `cicode compile --target dec-pure`\n# Source scope: {}\n# Graph SHA-256: {}\n# AST SHA-256: {}\n",
-        scope.name,
-        dag.graph_sha256,
+        sanitize_dec_comment(&scope.name),
+        sanitize_dec_comment(&dag.graph_sha256),
         scope_semantic_sha256(scope)
     ));
     header.push_str("use aod::sys:\n    cli_args, num_to_text, write_stdout\n");
@@ -510,8 +718,16 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
         header.push_str(DEC_NUM_LIST_FMT_HELPERS);
         header.push('\n');
     }
+    if needs_list_2d_fmt {
+        header.push_str(DEC_NUM_LIST_2D_FMT_HELPERS);
+        header.push('\n');
+    }
 
-    for hf in &helper_fns {
+    for sd in &ctx.struct_defs {
+        header.push_str(sd);
+        header.push('\n');
+    }
+    for hf in &ctx.helper_fns {
         header.push_str(hf);
         header.push('\n');
     }
@@ -529,82 +745,115 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     Ok(header)
 }
 
-fn lower_when_branch_helper(
+struct PreparedWhenBranch {
+    is_diverging: bool,
+    params: Vec<(String, PureDecType)>,
+    body_lines: Vec<String>,
+    end_vars: BTreeMap<String, PureDecType>,
+}
+
+fn prepare_when_branch(
     body: &[Stmt],
-    target_var: Option<&str>,
-    helper_fns: &mut Vec<String>,
-    helper_counter: &mut usize,
-    bound_vars: &BTreeMap<String, &'static str>,
-) -> Result<String, String> {
+    out_vars: &[String],
+    outer_vars: &BTreeMap<String, PureDecType>,
+    ctx: &mut PureLoweringCtx,
+) -> Result<PreparedWhenBranch, String> {
+    let is_diverging = stmts_diverge_on_hold(body);
     let mut needed = BTreeSet::new();
     collect_body_idents(body, &mut needed);
-    if let Some(vname) = target_var {
-        if bound_vars.contains_key(vname) {
-            needed.insert(vname.to_string());
+    if !is_diverging {
+        for v in out_vars {
+            if outer_vars.contains_key(v) {
+                needed.insert(v.clone());
+            }
         }
     }
-    let params: Vec<(String, &'static str)> = needed
-        .into_iter()
-        .filter_map(|id| bound_vars.get(&id).map(|&ty| (id, ty)))
-        .collect();
+    let mut params = Vec::new();
+    for id in needed {
+        if let Some(ty) = outer_vars.get(&id) {
+            let _ = ty.dec_type_str()?;
+            params.push((id, ty.clone()));
+        }
+    }
 
-    *helper_counter += 1;
-    let fn_name = format!("__cicode_when_br_{}", *helper_counter);
+    let mut branch_vars: BTreeMap<String, PureDecType> = params.iter().cloned().collect();
+    let mut body_lines: Vec<String> = Vec::new();
+    lower_pure_step_stmts(body, &mut body_lines, &mut branch_vars, ctx)?;
 
-    let mut branch_bound: BTreeMap<String, &'static str> = params.iter().cloned().collect();
-    let mut branch_lines: Vec<String> = Vec::new();
-    lower_pure_step_stmts(
-        body,
-        &mut branch_lines,
-        helper_fns,
-        helper_counter,
-        &mut branch_bound,
-    )?;
+    Ok(PreparedWhenBranch {
+        is_diverging,
+        params,
+        body_lines,
+        end_vars: branch_vars,
+    })
+}
 
-    if let Some(vname) = target_var {
-        if branch_bound.contains_key(vname) {
-            branch_lines.push(format!("    {}", vname));
+fn emit_when_branch_helper(
+    prep: PreparedWhenBranch,
+    out_targets: &[(String, PureDecType)],
+    ret_type_str: &str,
+    struct_name: Option<&str>,
+    ctx: &mut PureLoweringCtx,
+) -> Result<String, String> {
+    ctx.helper_counter += 1;
+    let fn_name = format!("__cicode_when_br_{}", ctx.helper_counter);
+    let mut lines = prep.body_lines;
+
+    if out_targets.is_empty() {
+        lines.push("    0".to_string());
+    } else if prep.is_diverging {
+        if let Some(sname) = struct_name {
+            let mut d_args = Vec::with_capacity(out_targets.len());
+            for (_, ty) in out_targets {
+                d_args.push(emit_diverging_dummy_expr(
+                    ty,
+                    &mut lines,
+                    &mut ctx.helper_counter,
+                )?);
+            }
+            lines.push(format!("    {}({})", sname, d_args.join(", ")));
         } else {
-            branch_lines.push("    0".to_string());
+            let d =
+                emit_diverging_dummy_expr(&out_targets[0].1, &mut lines, &mut ctx.helper_counter)?;
+            lines.push(format!("    {}", d));
         }
+    } else if let Some(sname) = struct_name {
+        let field_vals: Vec<String> = out_targets.iter().map(|(v, _)| v.clone()).collect();
+        lines.push(format!("    {}({})", sname, field_vals.join(", ")));
     } else {
-        branch_lines.push("    0".to_string());
+        lines.push(format!("    {}", out_targets[0].0));
     }
 
-    let sig = params
-        .iter()
-        .map(|(id, ty)| format!("{}: {}", id, ty))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let call_args = params
-        .iter()
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut sig_parts = Vec::with_capacity(prep.params.len());
+    let mut call_parts = Vec::with_capacity(prep.params.len());
+    for (id, ty) in &prep.params {
+        sig_parts.push(format!("{}: {}", id, ty.dec_type_str()?));
+        call_parts.push(id.clone());
+    }
 
     let helper = format!(
-        "dec {}({}) -> num:\n{}\n",
+        "dec {}({}) -> {}:\n{}\n",
         fn_name,
-        sig,
-        branch_lines.join("\n")
+        sig_parts.join(", "),
+        ret_type_str,
+        lines.join("\n")
     );
-    helper_fns.push(helper);
-    Ok(format!("{}({})", fn_name, call_args))
+    ctx.helper_fns.push(helper);
+    Ok(format!("{}({})", fn_name, call_parts.join(", ")))
 }
 
 fn lower_pure_step_stmts(
     stmts: &[Stmt],
     main_lines: &mut Vec<String>,
-    helper_fns: &mut Vec<String>,
-    helper_counter: &mut usize,
-    bound_vars: &mut BTreeMap<String, &'static str>,
+    var_types: &mut BTreeMap<String, PureDecType>,
+    ctx: &mut PureLoweringCtx,
 ) -> Result<(), String> {
     for stmt in stmts {
         match stmt {
             Stmt::ActionChain { clauses, .. } => {
                 for (join, cl) in clauses {
                     let _ = join;
-                    lower_pure_clause(cl, main_lines, helper_counter, bound_vars)?;
+                    lower_pure_clause(cl, main_lines, var_types, ctx)?;
                 }
             }
             Stmt::When {
@@ -612,59 +861,167 @@ fn lower_pure_step_stmts(
                 otherwise,
                 line,
             } => {
-                // Lazy branch-helper lowering for BOTH yielding and non-yielding `Stmt::When`:
-                // only the first matching `when` branch (or `otherwise`) executes at runtime!
-                let mut non_div_yields = BTreeSet::new();
+                // 1. Collect all outward yielded variables across every non-holding branch.
+                let mut non_div_yield_set = BTreeSet::new();
                 for (_, body, _) in branches {
-                    if let Some(v) = find_stmts_yield_var(body) {
-                        non_div_yields.insert(v);
+                    if !stmts_diverge_on_hold(body) {
+                        collect_non_diverging_yields(body, &mut non_div_yield_set);
                     }
                 }
                 if let Some(ob) = otherwise {
-                    if let Some(v) = find_stmts_yield_var(ob) {
-                        non_div_yields.insert(v);
+                    if !stmts_diverge_on_hold(ob) {
+                        collect_non_diverging_yields(ob, &mut non_div_yield_set);
                     }
                 }
-                if non_div_yields.len() > 1 {
-                    return Err(format!(
-                        "line {}: mismatched yielded bindings across 'when' branches in dec-pure lowering",
-                        line
-                    ));
+                let out_vars: Vec<String> = non_div_yield_set.into_iter().collect();
+                for v in &out_vars {
+                    check_valid_dec_binding_name(v)?;
                 }
-                let target_var = non_div_yields.into_iter().next();
-                let mut acc = match otherwise {
-                    Some(ob) => lower_when_branch_helper(
-                        ob,
-                        target_var.as_deref(),
-                        helper_fns,
-                        helper_counter,
-                        bound_vars,
-                    )?,
-                    None => match target_var.as_deref() {
-                        Some(v) if bound_vars.contains_key(v) => v.to_string(),
-                        _ => "0".to_string(),
-                    },
+
+                // 2. Lower all branch conditions (requiring boolean/numeric indicators) & prepare branch bodies.
+                let mut cond_strs = Vec::with_capacity(branches.len());
+                let mut prepped_branches = Vec::with_capacity(branches.len());
+                for (cond, body, bline) in branches {
+                    let (cs, cty) = lower_typed_pure_expr(cond, var_types, &ctx.adapter_syms)
+                        .map_err(|e| format!("line {}: {}", bline, e))?;
+                    if cty != PureDecType::Num {
+                        return Err(format!(
+                            "line {}: 'when' condition must be boolean/numeric in dec-pure lowering",
+                            bline
+                        ));
+                    }
+                    cond_strs.push(cs);
+                    prepped_branches.push(prepare_when_branch(body, &out_vars, var_types, ctx)?);
+                }
+                let prepped_otherwise = match otherwise {
+                    Some(ob) => Some(prepare_when_branch(ob, &out_vars, var_types, ctx)?),
+                    None => None,
                 };
-                for (cond, body, _) in branches.iter().rev() {
-                    let cond_s = lower_pure_expr(cond)?;
-                    let br_call = lower_when_branch_helper(
-                        body,
-                        target_var.as_deref(),
-                        helper_fns,
-                        helper_counter,
-                        bound_vars,
+
+                // 3. Validate completeness & unify types of `out_vars` across ALL non-holding branches
+                //    (including implicit fallthrough when `otherwise` is `None`!).
+                let mut unified_types: BTreeMap<String, PureDecType> = BTreeMap::new();
+                let mut check_non_holding =
+                    |end_map: &BTreeMap<String, PureDecType>| -> Result<(), String> {
+                        for v in &out_vars {
+                            let Some(vty) = end_map.get(v) else {
+                                return Err(format!(
+                                    "line {}: variable '{}' is not bound across all non-holding 'when' branches in dec-pure lowering",
+                                    line, v
+                                ));
+                            };
+                            if let Some(prev) = unified_types.get(v) {
+                                let Some(u) = unify_branch_var_types(prev, vty) else {
+                                    return Err(format!(
+                                        "line {}: incompatible types for yielded variable '{}' across 'when' branches in dec-pure lowering",
+                                        line, v
+                                    ));
+                                };
+                                unified_types.insert(v.clone(), u);
+                            } else {
+                                unified_types.insert(v.clone(), vty.clone());
+                            }
+                        }
+                        Ok(())
+                    };
+
+                for pb in &prepped_branches {
+                    if !pb.is_diverging {
+                        check_non_holding(&pb.end_vars)?;
+                    }
+                }
+                match &prepped_otherwise {
+                    Some(pob) => {
+                        if !pob.is_diverging {
+                            check_non_holding(&pob.end_vars)?;
+                        }
+                    }
+                    None => {
+                        // Implicit `otherwise` fallthrough yields `{}` — every outward var must already be bound in outer `var_types`!
+                        check_non_holding(var_types)?;
+                    }
+                }
+
+                let mut out_targets = Vec::with_capacity(out_vars.len());
+                for v in &out_vars {
+                    let ty = unified_types
+                        .get(v)
+                        .cloned()
+                        .or_else(|| var_types.get(v).cloned())
+                        .unwrap_or(PureDecType::Num);
+                    let _ = ty.dec_type_str()?;
+                    out_targets.push((v.clone(), ty));
+                }
+
+                let (ret_type_str, struct_name_opt) = if out_targets.is_empty() {
+                    ("num".to_string(), None)
+                } else if out_targets.len() == 1 {
+                    (out_targets[0].1.dec_type_str()?.to_string(), None)
+                } else {
+                    ctx.helper_counter += 1;
+                    let sname = format!("__CicodeWhenOut_{}", ctx.helper_counter);
+                    let mut sdef = format!("struct {}:\n", sname);
+                    for (idx, (_, ty)) in out_targets.iter().enumerate() {
+                        sdef.push_str(&format!("    f{}: {}\n", idx, ty.dec_type_str()?));
+                    }
+                    ctx.struct_defs.push(sdef);
+                    (sname.clone(), Some(sname))
+                };
+
+                let mut acc = match prepped_otherwise {
+                    Some(pob) => emit_when_branch_helper(
+                        pob,
+                        &out_targets,
+                        &ret_type_str,
+                        struct_name_opt.as_deref(),
+                        ctx,
+                    )?,
+                    None => {
+                        if out_targets.is_empty() {
+                            "0".to_string()
+                        } else if let Some(sname) = &struct_name_opt {
+                            let args: Vec<String> =
+                                out_targets.iter().map(|(v, _)| v.clone()).collect();
+                            format!("{}({})", sname, args.join(", "))
+                        } else {
+                            out_targets[0].0.clone()
+                        }
+                    }
+                };
+
+                for (cond_s, pb) in cond_strs
+                    .into_iter()
+                    .zip(prepped_branches.into_iter())
+                    .rev()
+                {
+                    let br_call = emit_when_branch_helper(
+                        pb,
+                        &out_targets,
+                        &ret_type_str,
+                        struct_name_opt.as_deref(),
+                        ctx,
                     )?;
                     acc = format!("select({}, {}, {})", cond_s, br_call, acc);
                 }
-                if let Some(vname) = target_var {
-                    main_lines.push(format!("    let {} = {}", vname, acc));
-                    bound_vars.insert(vname, "num");
-                } else {
-                    *helper_counter += 1;
+
+                if out_targets.is_empty() {
+                    ctx.helper_counter += 1;
                     main_lines.push(format!(
                         "    let __cicode_guard_{} = {}",
-                        *helper_counter, acc
+                        ctx.helper_counter, acc
                     ));
+                } else if out_targets.len() == 1 {
+                    let (v0, ty0) = out_targets.into_iter().next().unwrap();
+                    main_lines.push(format!("    let {} = {}", v0, acc));
+                    var_types.insert(v0, ty0);
+                } else {
+                    ctx.helper_counter += 1;
+                    let out_var = format!("__cicode_when_out_{}", ctx.helper_counter);
+                    main_lines.push(format!("    let {} = {}", out_var, acc));
+                    for (idx, (vi, tyi)) in out_targets.into_iter().enumerate() {
+                        main_lines.push(format!("    let {} = {}.f{}", vi, out_var, idx));
+                        var_types.insert(vi, tyi);
+                    }
                 }
             }
             Stmt::ForEach {
@@ -688,11 +1045,13 @@ fn lower_pure_step_stmts(
                         line
                     ));
                 }
+                check_valid_dec_binding_name(var)?;
+
                 let mut yielded_in_body = BTreeSet::new();
                 collect_non_diverging_yields(body, &mut yielded_in_body);
                 let mutated_prebound: Vec<String> = yielded_in_body
                     .iter()
-                    .filter(|v| bound_vars.contains_key(*v))
+                    .filter(|v| var_types.contains_key(*v))
                     .cloned()
                     .collect();
                 if mutated_prebound.len() > 1 {
@@ -700,6 +1059,13 @@ fn lower_pure_step_stmts(
                         "line {}: 'for each' updating multiple outer accumulators ({}) is unsupported in dec-pure",
                         line,
                         mutated_prebound.join(", ")
+                    ));
+                }
+
+                if stmt_terminates_in_multi_yield(body) {
+                    return Err(format!(
+                        "line {}: 'for each' terminating in multi-yield statement is unsupported in dec-pure",
+                        line
                     ));
                 }
 
@@ -719,6 +1085,7 @@ fn lower_pure_step_stmts(
                     ));
                 }
                 if let Some(utv) = &user_target_var {
+                    check_valid_dec_binding_name(utv)?;
                     if utv == var {
                         return Err(format!(
                             "line {}: 'for each' loop variable '{}' collides with yielded accumulator",
@@ -727,9 +1094,17 @@ fn lower_pure_step_stmts(
                     }
                 }
 
-                let iter_dec = lower_pure_expr(iter)?;
-                *helper_counter += 1;
-                let loop_id = *helper_counter;
+                let (iter_dec, iter_ty) =
+                    lower_typed_pure_expr(iter, var_types, &ctx.adapter_syms)?;
+                if !iter_ty.is_1d_num_seq() {
+                    return Err(format!(
+                        "line {}: 'for each' iterable must be a 1D exact numeric sequence in dec-pure lowering",
+                        line
+                    ));
+                }
+
+                ctx.helper_counter += 1;
+                let loop_id = ctx.helper_counter;
                 let target_var = user_target_var
                     .clone()
                     .unwrap_or_else(|| format!("__cicode_loop_acc_{}", loop_id));
@@ -743,14 +1118,27 @@ fn lower_pure_step_stmts(
                 if let Some(utv) = &user_target_var {
                     needed_idents.remove(utv);
                 }
-                let extra_vars: Vec<(String, &'static str)> = needed_idents
-                    .into_iter()
-                    .filter_map(|id| bound_vars.get(&id).map(|&ty| (id, ty)))
-                    .collect();
+                let mut extra_vars: Vec<(String, PureDecType)> = Vec::new();
+                for id in needed_idents {
+                    if let Some(ty) = var_types.get(&id) {
+                        let _ = ty.dec_type_str()?;
+                        extra_vars.push((id, ty.clone()));
+                    }
+                }
 
                 let pre_bound = user_target_var
                     .as_ref()
-                    .is_some_and(|utv| bound_vars.contains_key(utv));
+                    .is_some_and(|utv| var_types.contains_key(utv));
+                if let Some(utv) = &user_target_var {
+                    if let Some(existing_ty) = var_types.get(utv) {
+                        if *existing_ty != PureDecType::Num {
+                            return Err(format!(
+                                "line {}: 'for each' accumulator '{}' must be numeric in dec-pure lowering",
+                                line, utv
+                            ));
+                        }
+                    }
+                }
                 let mentions_utv = user_target_var
                     .as_ref()
                     .is_some_and(|utv| body_mentions_ident(body, utv));
@@ -765,30 +1153,30 @@ fn lower_pure_step_stmts(
                     }
                 }
 
-                let mut step_bound: BTreeMap<String, &'static str> =
+                let mut step_vars: BTreeMap<String, PureDecType> =
                     extra_vars.iter().cloned().collect();
-                step_bound.insert(var.clone(), "num");
+                step_vars.insert(var.clone(), PureDecType::Num);
                 let mut step_lines = vec![format!("    let {} = __cicode_xs[__cicode_idx]", var)];
                 if let Some(utv) = &user_target_var {
                     if explicit_acc_mode {
                         step_lines.push(format!("    let {} = __cicode_acc", utv));
-                        step_bound.insert(utv.clone(), "num");
+                        step_vars.insert(utv.clone(), PureDecType::Num);
                     }
                 }
 
-                lower_pure_step_stmts(
-                    body,
-                    &mut step_lines,
-                    helper_fns,
-                    helper_counter,
-                    &mut step_bound,
-                )?;
+                lower_pure_step_stmts(body, &mut step_lines, &mut step_vars, ctx)?;
 
                 let next_acc_expr = match &user_target_var {
                     Some(utv) => {
-                        if !step_bound.contains_key(utv) {
+                        let Some(acc_ty) = step_vars.get(utv) else {
                             return Err(format!(
                                 "line {}: 'for each' body failed to bind accumulator '{}'",
+                                line, utv
+                            ));
+                        };
+                        if *acc_ty != PureDecType::Num {
+                            return Err(format!(
+                                "line {}: 'for each' body accumulator '{}' must evaluate to exact num in dec-pure",
                                 line, utv
                             ));
                         }
@@ -830,7 +1218,7 @@ fn lower_pure_step_stmts(
                     init_acc,
                 ];
                 for (ev, ty) in &extra_vars {
-                    sig_params.push(format!("{}: {}", ev, ty));
+                    sig_params.push(format!("{}: {}", ev, ty.dec_type_str()?));
                     fwd_args.push(ev.clone());
                     rec_args.push(ev.clone());
                     call_args.push(ev.clone());
@@ -845,14 +1233,9 @@ fn lower_pure_step_stmts(
                     fwd = fwd_args.join(", "),
                     step_body = step_lines.join("\n"),
                 );
-                helper_fns.push(helper);
+                ctx.helper_fns.push(helper);
 
-                if matches!(iter, Expr::List(xs) | Expr::Tuple(xs) | Expr::Set(xs) if xs.is_empty())
-                {
-                    main_lines.push(format!("    let {}: [num] = []", iter_var));
-                } else {
-                    main_lines.push(format!("    let {} = {}", iter_var, iter_dec));
-                }
+                main_lines.push(format_typed_let_line(&iter_var, &iter_dec, &iter_ty)?);
                 if let Some(mb) = max_bound {
                     main_lines.push(format!("    assert len({}) <= {}", iter_var, mb));
                 }
@@ -863,11 +1246,11 @@ fn lower_pure_step_stmts(
                     call_args.join(", ")
                 ));
                 if user_target_var.is_some() {
-                    bound_vars.insert(target_var, "num");
+                    var_types.insert(target_var, PureDecType::Num);
                 }
             }
             Stmt::Hold { code, .. } => {
-                main_lines.push(format!("    # hold {}", code));
+                main_lines.push(format!("    # hold {}", sanitize_dec_comment(code)));
                 main_lines.push("    assert 0 == 1".to_string());
             }
             Stmt::Quarantine { line, .. } => {
@@ -890,39 +1273,44 @@ fn lower_pure_step_stmts(
 fn lower_pure_clause(
     cl: &ActionClause,
     main_lines: &mut Vec<String>,
-    helper_counter: &mut usize,
-    bound_vars: &mut BTreeMap<String, &'static str>,
+    var_types: &mut BTreeMap<String, PureDecType>,
+    ctx: &mut PureLoweringCtx,
 ) -> Result<(), String> {
-    if matches!(
-        cl.verb.as_str(),
-        "remove"
-            | "propagate"
-            | "repeat_bip"
-            | "evaluate_cadence"
-            | "ingest"
-            | "fetch"
-            | "execute"
-            | "query_external"
-    ) {
-        return Err(format!(
-            "line {}: verb '{}' is unsupported in pure-num dec-pure lowering",
-            cl.line, cl.verb
-        ));
-    }
     if cl.verb == "verify" || cl.verb == "check" || cl.verb == "require" {
+        if !cl.prepositions.is_empty() {
+            return Err(format!(
+                "line {}: prepositional gate '{}' is unsupported in pure-num dec-pure lowering",
+                cl.line, cl.verb
+            ));
+        }
         let obj = cl.direct_object.as_ref().ok_or_else(|| {
             format!(
                 "line {}: gate '{}' requires a boolean condition in dec-pure",
                 cl.line, cl.verb
             )
         })?;
-        let cond = lower_pure_expr(obj)?;
+        let (cond, cty) = lower_typed_pure_expr(obj, var_types, &ctx.adapter_syms)
+            .map_err(|e| format!("line {}: {}", cl.line, e))?;
+        if cty != PureDecType::Num {
+            return Err(format!(
+                "line {}: gate '{}' condition must be boolean/numeric in dec-pure lowering",
+                cl.line, cl.verb
+            ));
+        }
         main_lines.push(format!("    assert {}", cond));
         for b in &cl.yields {
+            check_valid_dec_binding_name(&b.name)?;
             main_lines.push(format!("    let {} = 1", b.name));
-            bound_vars.insert(b.name.clone(), "num");
+            var_types.insert(b.name.clone(), PureDecType::Num);
         }
         return Ok(());
+    }
+
+    if !matches!(cl.verb.as_str(), "derive" | "compute") {
+        return Err(format!(
+            "line {}: verb '{}' is unsupported in pure-num dec-pure lowering",
+            cl.line, cl.verb
+        ));
     }
 
     let src_expr = cl
@@ -937,38 +1325,18 @@ fn lower_pure_clause(
                 cl.line, cl.verb
             )
         })?;
-    let val_expr = lower_pure_expr(src_expr)?;
-    let inferred_ty = match src_expr {
-        Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Window { .. } | Expr::Str(_) => {
-            "[num]"
-        }
-        _ => "num",
-    };
-
-    let is_empty_seq =
-        matches!(src_expr, Expr::List(xs) | Expr::Tuple(xs) | Expr::Set(xs) if xs.is_empty());
+    let (val_expr, val_ty) = lower_typed_pure_expr(src_expr, var_types, &ctx.adapter_syms)
+        .map_err(|e| format!("line {}: {}", cl.line, e))?;
 
     if cl.yields.is_empty() {
-        *helper_counter += 1;
-        if is_empty_seq {
-            main_lines.push(format!(
-                "    let __cicode_tmp_{}: [num] = []",
-                *helper_counter
-            ));
-        } else {
-            main_lines.push(format!(
-                "    let __cicode_tmp_{} = {}",
-                *helper_counter, val_expr
-            ));
-        }
+        ctx.helper_counter += 1;
+        let tmp_name = format!("__cicode_tmp_{}", ctx.helper_counter);
+        main_lines.push(format_typed_let_line(&tmp_name, &val_expr, &val_ty)?);
     } else {
         for b in &cl.yields {
-            if is_empty_seq {
-                main_lines.push(format!("    let {}: [num] = []", b.name));
-            } else {
-                main_lines.push(format!("    let {} = {}", b.name, val_expr));
-            }
-            bound_vars.insert(b.name.clone(), inferred_ty);
+            check_valid_dec_binding_name(&b.name)?;
+            main_lines.push(format_typed_let_line(&b.name, &val_expr, &val_ty)?);
+            var_types.insert(b.name.clone(), val_ty.clone());
         }
     }
     Ok(())
@@ -993,6 +1361,39 @@ fn stmt_diverges_on_hold(stmt: &Stmt) -> bool {
 
 fn stmts_diverge_on_hold(stmts: &[Stmt]) -> bool {
     stmts.iter().any(stmt_diverges_on_hold)
+}
+
+fn stmt_terminates_in_multi_yield(stmts: &[Stmt]) -> bool {
+    let Some(last_stmt) = stmts.last() else {
+        return false;
+    };
+    if stmt_diverges_on_hold(last_stmt) {
+        return false;
+    }
+    match last_stmt {
+        Stmt::When {
+            branches,
+            otherwise,
+            ..
+        } => {
+            let mut out = BTreeSet::new();
+            for (_, b, _) in branches {
+                if !stmts_diverge_on_hold(b) {
+                    collect_non_diverging_yields(b, &mut out);
+                }
+            }
+            if let Some(ob) = otherwise {
+                if !stmts_diverge_on_hold(ob) {
+                    collect_non_diverging_yields(ob, &mut out);
+                }
+            }
+            out.len() > 1
+        }
+        Stmt::ActionChain { clauses, .. } => {
+            clauses.last().is_some_and(|(_, cl)| cl.yields.len() > 1)
+        }
+        _ => false,
+    }
 }
 
 fn find_stmt_yield_var(stmt: &Stmt) -> Option<String> {
@@ -1061,22 +1462,15 @@ fn collect_non_diverging_yields(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 ..
             } => {
                 for (_, b, _) in branches {
-                    if let Some(v) = find_stmts_yield_var(b) {
-                        out.insert(v);
-                    }
+                    collect_non_diverging_yields(b, out);
                 }
                 if let Some(ob) = otherwise {
-                    if let Some(v) = find_stmts_yield_var(ob) {
-                        out.insert(v);
-                    }
+                    collect_non_diverging_yields(ob, out);
                 }
             }
-            Stmt::ForEach { body, .. } => {
-                if let Some(v) = find_stmts_yield_var(body) {
-                    out.insert(v);
-                }
+            Stmt::ForEach { body, .. } | Stmt::Quarantine { body, .. } => {
+                collect_non_diverging_yields(body, out);
             }
-            Stmt::Quarantine { body, .. } => collect_non_diverging_yields(body, out),
             Stmt::Hold { .. } | Stmt::WhileLoop { .. } => {}
         }
     }
@@ -1182,21 +1576,25 @@ fn collect_body_idents(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     }
 }
 
-fn lower_pure_expr(expr: &Expr) -> Result<String, String> {
+fn lower_typed_pure_expr(
+    expr: &Expr,
+    var_types: &BTreeMap<String, PureDecType>,
+    adapter_syms: &BTreeSet<String>,
+) -> Result<(String, PureDecType), String> {
     match expr {
         Expr::FoundationNull => {
             Err("IllicitNullInfinityCoercion: Null / ∞ cannot be coerced to num".to_string())
         }
-        Expr::Null => Err("null sentinel cannot be coerced to bare num".to_string()),
-        Expr::Hinge0H => Ok("0_H".to_string()),
-        Expr::Dwell0D => Ok("0_D".to_string()),
-        Expr::Vertex0000 => Ok("0".to_string()),
+        Expr::Null => Err("null sentinel cannot be coerced to bare num in dec-pure".to_string()),
+        Expr::Hinge0H => Ok(("0_H".to_string(), PureDecType::Num)),
+        Expr::Dwell0D => Ok(("0_D".to_string(), PureDecType::Num)),
+        Expr::Vertex0000 => Ok(("0".to_string(), PureDecType::Num)),
         Expr::Anchor00_8 | Expr::ScopeB0 => {
             Err("OntologicalCategoryMismatch: anchor/scope token is not numeric".to_string())
         }
-        Expr::Bool(b) => Ok(if *b { "1" } else { "0" }.to_string()),
-        Expr::Int(n) => Ok(n.to_string()),
-        Expr::Str(s) => Ok(format!("\"{}\"", escape_dec_str(s))),
+        Expr::Bool(b) => Ok((if *b { "1" } else { "0" }.to_string(), PureDecType::Num)),
+        Expr::Int(n) => Ok((n.to_string(), PureDecType::Num)),
+        Expr::Str(s) => Ok((format!("\"{}\"", escape_dec_str(s)), PureDecType::Text)),
         Expr::Ident(id) => {
             check_no_reserved_ident(id)?;
             if matches!(
@@ -1207,9 +1605,18 @@ fn lower_pure_expr(expr: &Expr) -> Result<String, String> {
                     "IllicitNullInfinityCoercion: Null / ∞ cannot be coerced to num".to_string(),
                 );
             }
-            Ok(id.clone())
+            let Some(ty) = var_types.get(id) else {
+                return Err(format!(
+                    "unbound or symbolic identifier '{}' is unsupported in pure-num dec-pure lowering",
+                    id
+                ));
+            };
+            Ok((id.clone(), ty.clone()))
         }
-        Expr::Field { base, field } => Ok(format!("{}.{}", lower_pure_expr(base)?, field)),
+        Expr::Field { field, .. } => Err(format!(
+            "symbolic or record field access '.{}' is unsupported in pure-num dec-pure lowering",
+            field
+        )),
         Expr::Call { callee, args } => {
             check_no_reserved_ident(callee)?;
             if matches!(callee.as_str(), "inf" | "infinity" | "float_inf") {
@@ -1217,33 +1624,126 @@ fn lower_pure_expr(expr: &Expr) -> Result<String, String> {
                     "IllicitNullInfinityCoercion: float/infinite constructor forbidden".to_string(),
                 );
             }
-            let lowered_args: Result<Vec<String>, String> =
-                args.iter().map(lower_pure_expr).collect();
-            Ok(format!("{}({})", callee, lowered_args?.join(", ")))
+            if !adapter_syms.contains(callee) {
+                return Err(format!(
+                    "uninterpreted function call '{}()' is unsupported in pure-num dec-pure lowering",
+                    callee
+                ));
+            }
+            let mut lowered_args = Vec::with_capacity(args.len());
+            for a in args {
+                let (la, aty) = lower_typed_pure_expr(a, var_types, adapter_syms)?;
+                if aty != PureDecType::Num {
+                    return Err(format!(
+                        "non-numeric argument to adapter '{}()' is unsupported in pure-num dec-pure lowering",
+                        callee
+                    ));
+                }
+                lowered_args.push(la);
+            }
+            Ok((
+                format!("{}({})", callee, lowered_args.join(", ")),
+                PureDecType::Num,
+            ))
         }
         Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
-            let lowered: Result<Vec<String>, String> = items.iter().map(lower_pure_expr).collect();
-            Ok(format!("[{}]", lowered?.join(", ")))
+            let kind = match expr {
+                Expr::List(_) => PureSeqKind::List,
+                Expr::Tuple(_) => PureSeqKind::Tuple,
+                Expr::Set(_) => PureSeqKind::Set,
+                _ => unreachable!(),
+            };
+            if items.is_empty() {
+                return Ok(("[]".to_string(), PureDecType::EmptyList(kind)));
+            }
+            let mut lowered_items = Vec::with_capacity(items.len());
+            let mut unified_elem: Option<PureDecType> = None;
+            for item in items {
+                let (li, ity) = lower_typed_pure_expr(item, var_types, adapter_syms)?;
+                if !(ity == PureDecType::Num || ity.is_1d_num_seq()) {
+                    return Err(
+                        "non-numeric or >2D sequence element is unsupported in pure-num dec-pure lowering"
+                            .to_string(),
+                    );
+                }
+                unified_elem = match unified_elem {
+                    None => Some(ity),
+                    Some(prev) => Some(unify_seq_elem_pair(&prev, &ity).ok_or_else(|| {
+                        "heterogeneous tuple/list/set is unsupported in pure-num dec-pure lowering"
+                            .to_string()
+                    })?),
+                };
+                lowered_items.push(li);
+            }
+            let list_ty = PureDecType::List(kind, Box::new(unified_elem.unwrap()));
+            let _ = list_ty.dec_type_str()?;
+            Ok((format!("[{}]", lowered_items.join(", ")), list_ty))
         }
-        Expr::Window { start, end } => Ok(format!(
-            "[{}, {}]",
-            lower_pure_expr(start)?,
-            lower_pure_expr(end)?
-        )),
+        Expr::Window { start, end } => {
+            let (ls, sty) = lower_typed_pure_expr(start, var_types, adapter_syms)?;
+            let (le, ety) = lower_typed_pure_expr(end, var_types, adapter_syms)?;
+            if sty != PureDecType::Num || ety != PureDecType::Num {
+                return Err(
+                    "window bounds must be exact numeric expressions in dec-pure lowering"
+                        .to_string(),
+                );
+            }
+            Ok((format!("[{}, {}]", ls, le), PureDecType::Window))
+        }
         Expr::Unary { op, operand } => {
-            let inner = lower_pure_expr(operand)?;
+            let (inner, ity) = lower_typed_pure_expr(operand, var_types, adapter_syms)?;
+            if ity != PureDecType::Num {
+                return Err(
+                    "unary numeric/boolean operator requires numeric operand in dec-pure lowering"
+                        .to_string(),
+                );
+            }
             match op {
-                UnaryOp::Neg => Ok(format!("(-({}))", inner)),
-                UnaryOp::Not => Ok(format!("(not ({}))", inner)),
+                UnaryOp::Neg => Ok((format!("(-({}))", inner), PureDecType::Num)),
+                UnaryOp::Not => Ok((format!("(not ({}))", inner), PureDecType::Num)),
             }
         }
         Expr::Binary { op, left, right } => {
-            let l = lower_pure_expr(left)?;
-            let r = lower_pure_expr(right)?;
             if *op == BinaryOp::In {
                 return Err("'in' membership expression not supported in bare dec-pure".to_string());
             }
-            Ok(format!("({} {} {})", l, op.as_str(), r))
+            let (l, lty) = lower_typed_pure_expr(left, var_types, adapter_syms)?;
+            let (r, rty) = lower_typed_pure_expr(right, var_types, adapter_syms)?;
+            match op {
+                BinaryOp::Eq | BinaryOp::NotEq => {
+                    let eq_compatible = (lty == PureDecType::Num && rty == PureDecType::Num)
+                        || (lty == PureDecType::Text && rty == PureDecType::Text)
+                        || (lty == PureDecType::Window && rty == PureDecType::Window)
+                        || (lty.is_1d_num_seq()
+                            && rty.is_1d_num_seq()
+                            && lty.seq_kind() == rty.seq_kind());
+                    if !eq_compatible {
+                        return Err(
+                            "incompatible or >1D operand types for equality comparison in dec-pure lowering"
+                                .to_string(),
+                        );
+                    }
+                }
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+                | BinaryOp::And
+                | BinaryOp::Or => {
+                    if lty != PureDecType::Num || rty != PureDecType::Num {
+                        return Err(format!(
+                            "operator '{}' requires numeric/boolean operands in dec-pure lowering",
+                            op.as_str()
+                        ));
+                    }
+                }
+                BinaryOp::In => unreachable!(),
+            }
+            Ok((format!("({} {} {})", l, op.as_str(), r), PureDecType::Num))
         }
     }
 }

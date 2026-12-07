@@ -27,7 +27,7 @@ use cicode_front::compact_manual::{
 };
 use cicode_front::compactor::{CompactOptions, compact_remarks};
 use cicode_front::decompiler::decompile_prompt;
-use cicode_front::fmt::format_program;
+use cicode_front::fmt::format_program_with_registry;
 use cicode_front::parser::parse_source;
 use cicode_graph::digest::{CicodeManifest, build_manifest, verify_frozen_baseline};
 use cicode_graph::render::{to_dot, to_mermaid};
@@ -453,7 +453,7 @@ fn cmd_fmt(args: &[String]) -> Result<i32, String> {
         }
         return Ok(1);
     }
-    let formatted = format_program(&prog);
+    let formatted = format_program_with_registry(&prog, &reg);
     if check_only {
         if formatted == source {
             return Ok(0);
