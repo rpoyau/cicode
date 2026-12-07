@@ -33,6 +33,10 @@ impl RuntimeValue {
             JsonValue::Null => Self::Null,
             JsonValue::Bool(b) => Self::Bool(*b),
             JsonValue::Int(n) => Self::Int(*n),
+            JsonValue::BigInt(b) => match b.to_i128() {
+                Some(n) => Self::Int(n),
+                None => Self::Str(b.to_string()),
+            },
             JsonValue::Str(s) => {
                 if s == "__REMOVED__" {
                     Self::Removed

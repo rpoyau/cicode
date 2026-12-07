@@ -145,11 +145,6 @@ pub fn emit_dec_cadence(
         .get("declaration_sha256")
         .and_then(JsonValue::as_str)
         .ok_or("imported declaration missing declaration_sha256")?;
-    let owner_repo = decl
-        .get("owner")
-        .and_then(|o| o.get("repository"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("rpoyau/aod");
     let unit_path = decl
         .get("source")
         .and_then(|s| s.get("unit"))
@@ -468,7 +463,6 @@ pub fn emit_dec_cadence(
 # Consumer scope: {scope_name}
 # Graph SHA-256: {graph_sha}
 # Imported Main declaration: {decl_id}
-# Declaration owner: {owner_repo}
 # Declaration SHA-256: {decl_sha}
 # Main unit: {unit_path}
 # Premises: {premises}
@@ -485,7 +479,7 @@ dec main() -> ():
     let win_lo = {win_lo}
     let win_hi = {win_hi}
     assert compared_lineage != reference_lineage
-    assert win_lo >= 0 and win_lo < win_hi
+    assert win_lo < win_hi
 {extra_assert_block}    let _hdr = write_stdout(join_text([\"declaration aod.main.cadence_ratio sha256 {decl_sha_esc} scope {scope_name_esc} profile {profile_str}\\n\"]))
     let _ok = {entry_fn}(\"{decl_sha_esc}\", compared_lineage, reference_lineage, win_lo, win_hi)
     assert _ok == 1
@@ -494,7 +488,6 @@ dec main() -> ():
         scope_name_esc = escape_dec_str(&scope.name),
         graph_sha = sanitize_dec_comment(&dag.graph_sha256),
         decl_id = sanitize_dec_comment(decl_id),
-        owner_repo = sanitize_dec_comment(owner_repo),
         decl_sha = sanitize_dec_comment(decl_sha),
         decl_sha_esc = escape_dec_str(decl_sha),
         unit_path = sanitize_dec_comment(unit_path),

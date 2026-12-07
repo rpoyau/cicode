@@ -323,11 +323,11 @@ pub(crate) fn sanitize_dec_comment(s: &str) -> String {
 }
 
 /// Validates a non-empty ASCII D.E.C. identifier `[A-Za-z_][A-Za-z0-9_]*`
-/// (excluding all `dec.dec` lexer keywords and banned legacy boolean identifiers).
+/// (excluding `_` discard pattern, all `dec.dec` lexer keywords, and banned legacy boolean identifiers).
 pub fn is_valid_dec_ident(s: &str) -> bool {
     if matches!(
         s,
-        "dec"
+        "_" | "dec"
             | "let"
             | "use"
             | "struct"
@@ -583,6 +583,75 @@ pub(crate) fn lower_domain_bool_expr(expr: &Expr, env: &DomainPureEnv) -> Result
     }
 }
 
+/// Returns `true` if `sym` collides with `dec.dec` top-level entry/type names (`main`, `num`),
+/// `_cicode_*` / `__cicode_*` / `__Cicode*` generated helpers, backend-imported stdlib symbols,
+/// or any `dec.dec` builtin call intrinsic (`dec.dec:6515-6909`).
+pub fn is_reserved_adapter_symbol(sym: &str) -> bool {
+    crate::jit::is_reserved_cicode_ident(sym)
+        || matches!(
+            sym,
+            "main"
+                | "num"
+                | "exit_process"
+                | "join_text"
+                | "propagate_q4_full_state"
+                | "q4_flip_axis"
+                | "q4_hamming"
+                | "q4_shell_bin_mass"
+                | "q4_state_code"
+                | "q4_state_mass"
+                | "Q4Setup"
+                | "Q4Dist"
+                | "len"
+                | "mux"
+                | "sgn"
+                | "abs"
+                | "min"
+                | "max"
+                | "push"
+                | "gate"
+                | "walk"
+                | "fold"
+                | "each"
+                | "slice"
+                | "select"
+                | "concat"
+                | "set_at"
+                | "settle"
+                | "i32_le_nums"
+                | "u32_le_nums"
+                | "i64_le_nums"
+                | "u16_le_nums"
+                | "cli_args"
+                | "read_file"
+                | "write_executable_elf"
+                | "range_seq"
+                | "num_part"
+                | "den_part"
+                | "has_hinge"
+                | "structural_eq"
+                | "barrier_add"
+                | "trit_shift"
+                | "trit_lane"
+                | "write_file"
+                | "write_stdout"
+                | "read_stdin"
+                | "num_to_text"
+                | "sha256_hex"
+                | "exec_capture"
+                | "exec_status"
+                | "accept_stream"
+                | "connect_stream"
+                | "read_stream_line"
+                | "write_stream_all"
+                | "read_stream_frame"
+                | "write_stream_frame"
+                | "arena_used"
+                | "arena_mark"
+                | "arena_reset"
+        )
+}
+
 /// Validates and splits `adapter_entry = "local::<module>[::<submodule>...]::symbol"` fail-closed.
 pub(crate) fn parse_local_adapter_entry(spec: &str) -> Result<(String, String), String> {
     let parts: Vec<&str> = spec.split("::").collect();
@@ -591,14 +660,14 @@ pub(crate) fn parse_local_adapter_entry(spec: &str) -> Result<(String, String), 
         && parts[1..].iter().all(|seg| is_valid_dec_ident(seg))
         && !parts
             .last()
-            .is_some_and(|sym| sym.starts_with("__cicode_") || sym.starts_with("__Cicode"))
+            .is_some_and(|sym| is_reserved_adapter_symbol(sym))
     {
         let module = parts[1..parts.len() - 1].join("::");
         let sym = parts[parts.len() - 1].to_string();
         Ok((module, sym))
     } else {
         Err(format!(
-            "invalid adapter_entry '{}'; expected 'local::<module>::<fn>' with valid ASCII D.E.C. identifiers",
+            "invalid adapter_entry '{}'; expected 'local::<module>::<fn>' with valid non-reserved ASCII D.E.C. identifiers",
             spec
         ))
     }

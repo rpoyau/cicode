@@ -90,7 +90,7 @@ fn find_manual2_root() -> Option<PathBuf> {
 }
 
 fn find_jit_dec_bin() -> Option<PathBuf> {
-    for var in ["CICODE_DEC_BIN", "AOD_DEC_BIN"] {
+    for var in ["CICODE_DEC_BIN", "AOD_DEC_BIN", "DEC_BIN"] {
         if let Ok(env_p) = std::env::var(var) {
             if env_p.trim().is_empty() {
                 return None;
@@ -6185,6 +6185,7 @@ fn w6_pass4_leaf_final_closure_regressions() {
 
     // 2. `[P0-1]` Preserve 100% byte-identical `.dec` and `expected.stdout` on ALL committed Manual I & II files!
     let m1_cad_ci = aod_root.join("manual/cicode/cadence/cadence_import.ci");
+    let m1_cad_dec = aod_root.join("manual/cicode/cadence/cadence_import.dec");
     let m1_cad_exp = aod_root.join("manual/cicode/cadence/expected.stdout");
     let m1_cad_compiled = Command::new(cicode_bin())
         .args(["compile", "--target", "dec-cadence"])
@@ -6193,9 +6194,9 @@ fn w6_pass4_leaf_final_closure_regressions() {
         .unwrap();
     assert!(m1_cad_compiled.status.success());
     assert_eq!(
-        sha256_hex(&m1_cad_compiled.stdout),
-        "c5d907bc76df8da901596d24f792b9047ec1f00455b870f095572581fbbfc0c2",
-        "Manual I dec-cadence output drifted!"
+        m1_cad_compiled.stdout,
+        fs::read(&m1_cad_dec).unwrap(),
+        "Manual I dec-cadence output drifted from committed cadence_import.dec!"
     );
     let m1_cad_jit = Command::new(cicode_bin())
         .args(["jit", "--dec-bin"])
@@ -6231,6 +6232,7 @@ fn w6_pass4_leaf_final_closure_regressions() {
 
     if let Some(m2_root) = find_manual2_root() {
         let m2_cad_ci = m2_root.join("manual2/cicode/cadence/cadence_import.ci");
+        let m2_cad_dec = m2_root.join("manual2/cicode/cadence/cadence_import.dec");
         let m2_cad_exp = m2_root.join("manual2/cicode/cadence/expected.stdout");
         let m2_cad_compiled = Command::new(cicode_bin())
             .args(["compile", "--target", "dec-cadence"])
@@ -6239,9 +6241,9 @@ fn w6_pass4_leaf_final_closure_regressions() {
             .unwrap();
         assert!(m2_cad_compiled.status.success());
         assert_eq!(
-            sha256_hex(&m2_cad_compiled.stdout),
-            "754a343dd902ba209cd787412ca90c06f0f0da02b5bbfe5e2aba18b7066da19b",
-            "Manual II dec-cadence output drifted!"
+            m2_cad_compiled.stdout,
+            fs::read(&m2_cad_dec).unwrap(),
+            "Manual II dec-cadence output drifted from committed cadence_import.dec!"
         );
         let m2_cad_stage = tmp.path().join("m2_cad_stage");
         fs::create_dir_all(&m2_cad_stage).unwrap();
@@ -6967,6 +6969,1091 @@ fn w6_pass4_leaf_final_closure_regressions() {
             bad_ident,
             cad_bad_out.status.code(),
             String::from_utf8_lossy(&cad_bad_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn w7_pass5_cadence_byte_identity_ident_collisions_foreach_parity_and_bigrational_markov() {
+    let tmp = TempDirGuard::new("w7_pass5_remediation");
+
+    // =========================================================================
+    // 1. `[P1-1]` Offline compile/admit fail-closed checks: `_` discard, `_cicode_*`,
+    //    and `adapter_entry` symbol collisions with `main`/`num`/stdlib/all 45 `dec.dec` intrinsics!
+    // =========================================================================
+    let reserved_adapter_syms = [
+        "_",
+        "main",
+        "num",
+        "_cicode_parse_cli_arg",
+        "_cicode_hdr",
+        "__cicode_cli",
+        "__CicodeWhenOut_1",
+        "exit_process",
+        "join_text",
+        "propagate_q4_full_state",
+        "q4_flip_axis",
+        "q4_hamming",
+        "q4_shell_bin_mass",
+        "q4_state_code",
+        "q4_state_mass",
+        "Q4Setup",
+        "Q4Dist",
+        "len",
+        "mux",
+        "sgn",
+        "abs",
+        "min",
+        "max",
+        "push",
+        "gate",
+        "walk",
+        "fold",
+        "each",
+        "slice",
+        "select",
+        "concat",
+        "set_at",
+        "settle",
+        "i32_le_nums",
+        "u32_le_nums",
+        "i64_le_nums",
+        "u16_le_nums",
+        "cli_args",
+        "read_file",
+        "write_executable_elf",
+        "range_seq",
+        "num_part",
+        "den_part",
+        "has_hinge",
+        "structural_eq",
+        "barrier_add",
+        "trit_shift",
+        "trit_lane",
+        "write_file",
+        "write_stdout",
+        "read_stdin",
+        "num_to_text",
+        "sha256_hex",
+        "exec_capture",
+        "exec_status",
+        "accept_stream",
+        "connect_stream",
+        "read_stream_line",
+        "write_stream_all",
+        "read_stream_frame",
+        "write_stream_frame",
+        "arena_used",
+        "arena_mark",
+        "arena_reset",
+    ];
+    for sym in reserved_adapter_syms {
+        let p = tmp.path().join(format!("bad_adapter_{}.ci", sym));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope bad_adapter frozen:\n",
+                    "    given immutable value adapter_entry = \"local::helper_mod::{}\"\n",
+                    "    step guard:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_W7_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        derive from 1\n",
+                    "        yielding immutable count y\n",
+                    "    emit y\n",
+                    "    falsify when:\n",
+                    "        y < 0\n"
+                ),
+                sym
+            ),
+        )
+        .unwrap();
+        let comp = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-pure"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            !comp.status.success(),
+            "expected adapter_entry `local::helper_mod::{}` to fail closed in dec-pure",
+            sym
+        );
+        let comp_err = String::from_utf8_lossy(&comp.stderr);
+        assert!(
+            comp_err.contains("adapter_entry"),
+            "expected adapter_entry diagnostic for `{}`, got: {}",
+            sym,
+            comp_err
+        );
+    }
+
+    // `_` and `_cicode_*` fail closed as `given`, `yielding`, and `for each` bindings across backends,
+    // while non-reserved `_hdr` and `_ok` remain valid!
+    for bad_bind in ["_", "_cicode_parse_cli_arg", "_cicode_hdr"] {
+        for (idx, body_src) in [
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope bad_given frozen:\n",
+                    "    given immutable count {} = 5\n",
+                    "    step guard:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_W7_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        derive from {} + 1\n",
+                    "        yielding immutable count y\n",
+                    "    emit y\n",
+                    "    falsify when:\n",
+                    "        y < 0\n"
+                ),
+                bad_bind, bad_bind
+            ),
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope bad_yield frozen:\n",
+                    "    step guard:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_W7_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        derive from 5\n",
+                    "        yielding immutable count {}\n",
+                    "    emit {}\n",
+                    "    falsify when:\n",
+                    "        {} < 0\n"
+                ),
+                bad_bind, bad_bind, bad_bind
+            ),
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope bad_loop_var frozen:\n",
+                    "    step guard:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_W7_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        for each count {} over bounded [1, 2] at most 4:\n",
+                    "            derive from {} * 2\n",
+                    "            yielding immutable count y\n",
+                    "    emit y\n",
+                    "    falsify when:\n",
+                    "        y < 0\n"
+                ),
+                bad_bind, bad_bind
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = tmp.path().join(format!("bad_bind_{}_{}.ci", bad_bind, idx));
+            fs::write(&p, body_src).unwrap();
+            let comp = Command::new(cicode_bin())
+                .args(["compile", "--target", "dec-pure"])
+                .arg(&p)
+                .output()
+                .unwrap();
+            assert!(
+                !comp.status.success(),
+                "expected binding `{}` (case {}) to fail closed in dec-pure",
+                bad_bind,
+                idx
+            );
+            let comp_err = String::from_utf8_lossy(&comp.stderr);
+            assert!(
+                !comp_err.contains("MissingFalsificationHook"),
+                "unexpected MissingFalsificationHook for `{}` (case {}): {}",
+                bad_bind,
+                idx,
+                comp_err
+            );
+        }
+    }
+
+    let ok_underscore_ci = tmp.path().join("ok_single_underscore.ci");
+    fs::write(
+        &ok_underscore_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope ok_underscore frozen:\n",
+            "    given immutable count _hdr = 7\n",
+            "    step guard:\n",
+            "        verify _hdr == 7 strictly\n",
+            "        otherwise hold with HOLD_W7_GUARD\n",
+            "    step s1 after guard:\n",
+            "        derive from _hdr + 5\n",
+            "        yielding immutable count _ok\n",
+            "    emit _ok\n",
+            "    falsify when:\n",
+            "        _ok != 12\n"
+        ),
+    )
+    .unwrap();
+    let ok_underscore_comp = Command::new(cicode_bin())
+        .args(["compile", "--target", "dec-pure"])
+        .arg(&ok_underscore_ci)
+        .output()
+        .unwrap();
+    assert!(
+        ok_underscore_comp.status.success(),
+        "_hdr / _ok must remain valid: {}",
+        String::from_utf8_lossy(&ok_underscore_comp.stderr)
+    );
+
+    // =========================================================================
+    // 2. `[P1-2]` `Stmt::ForEach` parity & uninitialized-accumulator guard between `eval.rs` and `jit.rs`
+    // =========================================================================
+    for (bad_tag, seq_lit, loop_body) in [
+        (
+            "self_ref_empty",
+            "[]",
+            "            derive from x * 2 yielding immutable count s\n            then\n            derive from s + 1 yielding immutable count s\n",
+        ),
+        (
+            "self_ref_nonempty",
+            "[1, 2, 3]",
+            "            derive from x * 2 yielding immutable count s\n            then\n            derive from s + 1 yielding immutable count s\n",
+        ),
+        (
+            "post_verify_empty",
+            "[]",
+            "            derive from x * 2 yielding immutable count s\n            then\n            verify s >= 0 strictly otherwise hold with HOLD_NEG\n",
+        ),
+        (
+            "post_verify_nonempty",
+            "[1, 2, 3]",
+            "            derive from x * 2 yielding immutable count s\n            then\n            verify s >= 0 strictly otherwise hold with HOLD_NEG\n",
+        ),
+        (
+            "multi_stmt_uninit_empty",
+            "[]",
+            "            verify x >= 0 strictly otherwise hold with HOLD_NEG\n            derive from x * 2 yielding immutable count s\n",
+        ),
+        (
+            "multi_stmt_uninit_nonempty",
+            "[1, 2, 3]",
+            "            verify x >= 0 strictly otherwise hold with HOLD_NEG\n            derive from x * 2 yielding immutable count s\n",
+        ),
+        (
+            "scratch_uninit_nonempty",
+            "[1, 2, 3]",
+            "            derive from x * 2 yielding immutable count tmp\n            then\n            derive from tmp + 1 yielding immutable count s\n",
+        ),
+        (
+            "when_uninit_empty",
+            "[]",
+            "            when x >= 0:\n                derive from x * 2 yielding immutable count s\n            otherwise:\n                derive from 0 yielding immutable count s\n",
+        ),
+    ] {
+        let p = tmp.path().join(format!("fe_uninit_{}.ci", bad_tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope fe_uninit frozen:\n",
+                    "    step guard:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_W7_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        for each count x over bounded {} at most 8:\n",
+                    "{}",
+                    "    emit s\n",
+                    "    falsify when:\n",
+                    "        1 == 0\n"
+                ),
+                seq_lit, loop_body
+            ),
+        )
+        .unwrap();
+
+        let run_out = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            !run_out.status.success(),
+            "cicode run must fail closed on uninitialized accumulator case `{}` (stdout={})",
+            bad_tag,
+            String::from_utf8_lossy(&run_out.stdout)
+        );
+        assert!(
+            !String::from_utf8_lossy(&run_out.stderr).contains("MissingFalsificationHook"),
+            "unexpected MissingFalsificationHook on `{}`: {}",
+            bad_tag,
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+
+        let comp_out = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-pure"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            !comp_out.status.success(),
+            "cicode compile --target dec-pure must fail closed on uninitialized accumulator case `{}`",
+            bad_tag
+        );
+        assert!(
+            !String::from_utf8_lossy(&comp_out.stderr).contains("MissingFalsificationHook"),
+            "unexpected MissingFalsificationHook on compile `{}`: {}",
+            bad_tag,
+            String::from_utf8_lossy(&comp_out.stderr)
+        );
+    }
+
+    // Valid implicit additive fold with leading non-yielding `verify` guard on `[]` (`0`) and `[1, 2, 3]` (`12`),
+    // PLUS pre-bound accumulator with iteration-local scratch `tmp` (`acc = 0` on `[]`, `acc = 12` on `[1, 2, 3]`,
+    // `tmp` excluded from `step_outputs`, and reading `tmp` outside the loop fails closed!).
+    let mut valid_parity_cases: Vec<(PathBuf, i128)> = Vec::new();
+    for (tag, seq_lit, exp_val) in [("empty", "[]", 0_i128), ("nonempty", "[1, 2, 3]", 12_i128)] {
+        let guarded_fold = tmp.path().join(format!("fe_guarded_fold_{}.ci", tag));
+        fs::write(
+            &guarded_fold,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope fe_guarded_fold frozen:\n",
+                    "    step s1:\n",
+                    "        for each count x over bounded {} at most 8:\n",
+                    "            verify x >= 0 strictly otherwise hold with HOLD_NEG\n",
+                    "            then\n",
+                    "            derive from x * 2 yielding immutable count s\n",
+                    "    emit s\n",
+                    "    falsify when:\n",
+                    "        s < 0\n"
+                ),
+                seq_lit
+            ),
+        )
+        .unwrap();
+        let gf_run = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&guarded_fold)
+            .output()
+            .unwrap();
+        assert!(
+            gf_run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&gf_run.stderr)
+        );
+        let gf_doc = parse_json(&String::from_utf8(gf_run.stdout).unwrap()).unwrap();
+        assert_eq!(
+            gf_doc
+                .get("emits")
+                .and_then(|e| e.get("s"))
+                .and_then(JsonValue::as_int),
+            Some(exp_val)
+        );
+        valid_parity_cases.push((guarded_fold, exp_val));
+
+        let prebound_scratch = tmp.path().join(format!("fe_prebound_scratch_{}.ci", tag));
+        fs::write(
+            &prebound_scratch,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope fe_prebound_scratch frozen:\n",
+                    "    given count acc = 0\n",
+                    "    step guard:\n",
+                    "        verify acc == 0 strictly\n",
+                    "        otherwise hold with HOLD_W7_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        for each count x over bounded {} at most 8:\n",
+                    "            derive from x * 2 yielding immutable count tmp\n",
+                    "            then\n",
+                    "            derive from acc + tmp yielding count acc\n",
+                    "    emit acc\n",
+                    "    falsify when:\n",
+                    "        acc < 0\n"
+                ),
+                seq_lit
+            ),
+        )
+        .unwrap();
+        let ps_run = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&prebound_scratch)
+            .output()
+            .unwrap();
+        assert!(
+            ps_run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ps_run.stderr)
+        );
+        let ps_doc = parse_json(&String::from_utf8(ps_run.stdout).unwrap()).unwrap();
+        assert_eq!(
+            ps_doc
+                .get("emits")
+                .and_then(|e| e.get("acc"))
+                .and_then(JsonValue::as_int),
+            Some(exp_val)
+        );
+        for ev in ps_doc.get("events").and_then(JsonValue::as_array).unwrap() {
+            assert!(
+                ev.get("outputs").and_then(|o| o.get("tmp")).is_none(),
+                "iteration-local scratch `tmp` must not leak into step_outputs"
+            );
+        }
+        valid_parity_cases.push((prebound_scratch, exp_val));
+
+        // Attempting to `emit tmp` after the loop MUST fail closed in both `run` and `compile`/`jit`!
+        let leaked_tmp = tmp.path().join(format!("fe_leaked_tmp_{}.ci", tag));
+        fs::write(
+            &leaked_tmp,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope fe_leaked_tmp frozen:\n",
+                    "    given count acc = 0\n",
+                    "    step guard:\n",
+                    "        verify acc == 0 strictly\n",
+                    "        otherwise hold with HOLD_W7_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        for each count x over bounded {} at most 8:\n",
+                    "            derive from x * 2 yielding immutable count tmp\n",
+                    "            then\n",
+                    "            derive from acc + tmp yielding count acc\n",
+                    "    emit tmp\n",
+                    "    falsify when:\n",
+                    "        acc < 0\n"
+                ),
+                seq_lit
+            ),
+        )
+        .unwrap();
+        let lt_run = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&leaked_tmp)
+            .output()
+            .unwrap();
+        assert!(
+            !lt_run.status.success(),
+            "cicode run must reject reading out-of-scope iteration-local `tmp` on {}",
+            tag
+        );
+        assert!(
+            !String::from_utf8_lossy(&lt_run.stderr).contains("MissingFalsificationHook"),
+            "unexpected MissingFalsificationHook on `{}`: {}",
+            tag,
+            String::from_utf8_lossy(&lt_run.stderr)
+        );
+        let lt_comp = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-pure"])
+            .arg(&leaked_tmp)
+            .output()
+            .unwrap();
+        assert!(
+            !lt_comp.status.success(),
+            "cicode compile must reject reading out-of-scope iteration-local `tmp` on {}",
+            tag
+        );
+        assert!(
+            !String::from_utf8_lossy(&lt_comp.stderr).contains("MissingFalsificationHook"),
+            "unexpected MissingFalsificationHook on compile `{}`: {}",
+            tag,
+            String::from_utf8_lossy(&lt_comp.stderr)
+        );
+    }
+
+    // =========================================================================
+    // 3. `[P2-1]` Arbitrary-precision `BigUint`/`BigInt`/`BigRational` in `cicode analyze` & `cicode compare`
+    // =========================================================================
+    let big_setup_json = r#"{
+  "r05_q4": {
+    "model": "four-bit cube with single-axis flips",
+    "axes": [0, 1, 2, 3],
+    "origin_vertex": 0,
+    "initial_incoming_axis": null,
+    "window_steps": [0, 66],
+    "cases": {
+      "incoming_axis_memory": "exclude immediate reversal",
+      "immediate_reversal_control": "allow immediate reversal"
+    },
+    "path_law": "uniform over admissible axes at every step",
+    "observable": "Hamming weight of the final vertex",
+    "shell_order": [0, 1, 2, 3, 4]
+  },
+  "r07_current": {
+    "model": "conditional coupled-preparation first round",
+    "support": "ordered cyclic ring",
+    "rings": {
+      "1H": ["proton", "electron"],
+      "2H": ["proton", "neutron", "electron"],
+      "3H": ["proton", "neutron", "neutron", "electron"]
+    },
+    "duration_by_carrier": {
+      "proton": 100000000000000000000,
+      "neutron": 100000000000000000001,
+      "electron": 9
+    },
+    "initial_orientation_response": 0,
+    "initial_reflection_memory": 0,
+    "commit_offset": "r[i] * (r[i] + r[previous])",
+    "orientation_law": "independent signs on the carriers",
+    "sign_masses": {
+      "-1": "1/2",
+      "+1": "1/2"
+    },
+    "observable": "sum -sign[i] * r[i] where offset[i] < offset[next]",
+    "boundary": "post-formation oriented contacts at the prepared outer closure",
+    "window": "end of formation through the first outer commit"
+  }
+}
+"#;
+    let big_setup_path = tmp.path().join("big_setup_0_66.json");
+    let big_builtin_out = tmp.path().join("big_builtin_0_66_out.json");
+    fs::write(&big_setup_path, big_setup_json).unwrap();
+    let big_an = Command::new(cicode_bin())
+        .env_remove("AOD_MARKOV_BIN")
+        .args(["analyze", "--setup"])
+        .arg(&big_setup_path)
+        .args(["--contract", "aod.markov.full_state.v1", "-o"])
+        .arg(&big_builtin_out)
+        .output()
+        .unwrap();
+    assert!(
+        big_an.status.success(),
+        "builtin cicode analyze failed on [0, 66] + 10^20 durations: {}",
+        String::from_utf8_lossy(&big_an.stderr)
+    );
+    let big_doc = parse_json(&fs::read_to_string(&big_builtin_out).unwrap()).unwrap();
+    // 4^66 = 5444517870735015415413993718908291383296 (> i128::MAX = 170141183460469231731687303715884105727)
+    let rev_case = big_doc
+        .get("cases")
+        .and_then(JsonValue::as_array)
+        .and_then(|cs| cs.get(1))
+        .unwrap();
+    assert_eq!(
+        rev_case
+            .get("total_paths")
+            .and_then(JsonValue::as_bigint)
+            .map(|b| b.to_string()),
+        Some("5444517870735015415413993718908291383296".to_string())
+    );
+
+    // Also test [0, 100] + carrier durations > i128::MAX (`10^40`)!
+    let huge_setup_json = big_setup_json
+        .replace("[0, 66]", "[0, 100]")
+        .replace(
+            "100000000000000000000",
+            "10000000000000000000000000000000000000000",
+        )
+        .replace(
+            "100000000000000000001",
+            "10000000000000000000000000000000000000001",
+        );
+    let huge_setup_path = tmp.path().join("huge_setup_0_100.json");
+    let huge_builtin_out = tmp.path().join("huge_builtin_0_100_out.json");
+    fs::write(&huge_setup_path, &huge_setup_json).unwrap();
+    let huge_an = Command::new(cicode_bin())
+        .env_remove("AOD_MARKOV_BIN")
+        .args(["analyze", "--setup"])
+        .arg(&huge_setup_path)
+        .args(["--contract", "aod.markov.full_state.v1", "-o"])
+        .arg(&huge_builtin_out)
+        .output()
+        .unwrap();
+    assert!(
+        huge_an.status.success(),
+        "builtin cicode analyze failed on [0, 100] + 10^40 durations: {}",
+        String::from_utf8_lossy(&huge_an.stderr)
+    );
+    // Self-compare via `cicode compare` on `[0, 100]` (`4^100` denominator!) must pass without overflow!
+    let huge_self_cmp = Command::new(cicode_bin())
+        .args(["compare", "--setup"])
+        .arg(&huge_setup_path)
+        .arg("--left")
+        .arg(&huge_builtin_out)
+        .arg("--right")
+        .arg(&huge_builtin_out)
+        .output()
+        .unwrap();
+    assert!(
+        huge_self_cmp.status.success(),
+        "cicode compare failed on [0, 100]: {}",
+        String::from_utf8_lossy(&huge_self_cmp.stderr)
+    );
+
+    if let Some(markov_bin) = find_markov_bin(tmp.path()) {
+        for (tag, setup_p, builtin_p) in [
+            ("big_0_66", &big_setup_path, &big_builtin_out),
+            ("huge_0_100", &huge_setup_path, &huge_builtin_out),
+        ] {
+            let ref_out = tmp.path().join(format!("{}_markov_ref.json", tag));
+            let ref_run = Command::new(&markov_bin)
+                .args(["exact", "--contract", "aod.markov.full_state.v1", "--setup"])
+                .arg(setup_p)
+                .arg("--output")
+                .arg(&ref_out)
+                .output()
+                .unwrap();
+            assert!(
+                ref_run.status.success(),
+                "markov_ref exact failed on {}: {}",
+                tag,
+                String::from_utf8_lossy(&ref_run.stderr)
+            );
+            let b_doc = parse_json(&fs::read_to_string(builtin_p).unwrap()).unwrap();
+            let r_doc = parse_json(&fs::read_to_string(&ref_out).unwrap()).unwrap();
+            assert_eq!(
+                b_doc, r_doc,
+                "JSON parity mismatch vs markov_ref on {}",
+                tag
+            );
+
+            let ref_cmp = Command::new(&markov_bin)
+                .args(["compare", "--left"])
+                .arg(builtin_p)
+                .arg("--right")
+                .arg(&ref_out)
+                .arg("--require-full-states")
+                .output()
+                .unwrap();
+            assert!(
+                ref_cmp.status.success(),
+                "markov_ref compare --require-full-states failed on {}: {}",
+                tag,
+                String::from_utf8_lossy(&ref_cmp.stderr)
+            );
+
+            let ci_cmp = Command::new(cicode_bin())
+                .args(["compare", "--setup"])
+                .arg(setup_p)
+                .arg("--left")
+                .arg(builtin_p)
+                .arg("--right")
+                .arg(&ref_out)
+                .output()
+                .unwrap();
+            assert!(
+                ci_cmp.status.success(),
+                "cicode compare failed on {}: {}",
+                tag,
+                String::from_utf8_lossy(&ci_cmp.stderr)
+            );
+        }
+    } else if require_live_jit() {
+        panic!("CICODE_REQUIRE_DEC_JIT=1 requires markov_ref binary for live [P2-1] verification");
+    }
+
+    // =========================================================================
+    // 4. Live `dec jit` tests for `[P1-1]` (zero `exit 65` leaks + local builtin-named vars)
+    //    and `[P1-2]` (`ForEach` parity)!
+    // =========================================================================
+    let Some((dec_bin, aod_root)) = live_jit_env() else {
+        return;
+    };
+
+    // Also verify 100% parity against `python3 -B -m markov` on `[0, 66]` + `[0, 100]`!
+    for (tag, setup_p, builtin_p) in [
+        ("big_0_66", &big_setup_path, &big_builtin_out),
+        ("huge_0_100", &huge_setup_path, &huge_builtin_out),
+    ] {
+        let py_out = tmp.path().join(format!("{}_py_markov.json", tag));
+        let py_run = Command::new("python3")
+            .args([
+                "-B",
+                "-m",
+                "markov",
+                "exact",
+                "--contract",
+                "aod.markov.full_state.v1",
+                "--setup",
+            ])
+            .arg(setup_p)
+            .arg("--output")
+            .arg(&py_out)
+            .current_dir(&aod_root)
+            .output()
+            .unwrap();
+        assert!(
+            py_run.status.success(),
+            "python3 -B -m markov failed on {}: {}",
+            tag,
+            String::from_utf8_lossy(&py_run.stderr)
+        );
+        let b_doc = parse_json(&fs::read_to_string(builtin_p).unwrap()).unwrap();
+        let py_doc = parse_json(&fs::read_to_string(&py_out).unwrap()).unwrap();
+        assert_eq!(
+            b_doc, py_doc,
+            "JSON parity mismatch vs python3 -m markov on {}",
+            tag
+        );
+    }
+
+    // Live `cicode jit` rejects `_`, `_cicode_*`, and reserved `adapter_entry` symbols with `exit 66` (NEVER `exit 65`)!
+    for sym in [
+        "_",
+        "main",
+        "num",
+        "_cicode_parse_cli_arg",
+        "write_stdout",
+        "select",
+        "len",
+    ] {
+        let p = tmp.path().join(format!("bad_adapter_{}.ci", sym));
+        let jit_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            jit_out.status.code(),
+            Some(66),
+            "expected exit 66 (never 65) for bad adapter_entry `{}`, got {:?}: {}",
+            sym,
+            jit_out.status.code(),
+            String::from_utf8_lossy(&jit_out.stderr)
+        );
+    }
+    for bad_bind in ["_", "_cicode_parse_cli_arg", "_cicode_hdr"] {
+        for idx in 0..3 {
+            let p = tmp.path().join(format!("bad_bind_{}_{}.ci", bad_bind, idx));
+            let jit_out = Command::new(cicode_bin())
+                .args(["jit", "--dec-bin"])
+                .arg(&dec_bin)
+                .arg("-I")
+                .arg(&aod_root)
+                .arg(&p)
+                .output()
+                .unwrap();
+            assert_eq!(
+                jit_out.status.code(),
+                Some(66),
+                "expected exit 66 (never 65) for bad binding `{}` (case {}), got {:?}: {}",
+                bad_bind,
+                idx,
+                jit_out.status.code(),
+                String::from_utf8_lossy(&jit_out.stderr)
+            );
+        }
+    }
+
+    // Live `cicode jit` on local `let` variable names `select`, `len`, `write_stdout`, `num_to_text`,
+    // `cli_args`, `concat`, `main`, `num`, `_hdr`, `_ok` (including inside `when` and `for each`)!
+    let builtin_locals_ci = tmp.path().join("local_builtin_names.ci");
+    fs::write(
+        &builtin_locals_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope local_builtin_names frozen:\n",
+            "    given immutable count select = 3\n",
+            "    given immutable count len = 4\n",
+            "    given immutable count write_stdout = 5\n",
+            "    given immutable count main = 6\n",
+            "    given count num = 0\n",
+            "    step guard:\n",
+            "        verify select < len strictly\n",
+            "        otherwise hold with HOLD_W7_GUARD\n",
+            "    step s1 after guard:\n",
+            "        when select < len:\n",
+            "            derive from write_stdout + main yielding immutable count num_to_text\n",
+            "        otherwise:\n",
+            "            derive from 0 yielding immutable count num_to_text\n",
+            "        for each count cli_args over bounded [1, 2] at most 4:\n",
+            "            derive from num + cli_args + select + num_to_text yielding count num\n",
+            "    emit num\n",
+            "    falsify when:\n",
+            "        num != 31\n"
+        ),
+    )
+    .unwrap();
+    let bl_run = Command::new(cicode_bin())
+        .args(["run", "--json"])
+        .arg(&builtin_locals_ci)
+        .output()
+        .unwrap();
+    assert!(
+        bl_run.status.success(),
+        "cicode run failed on local_builtin_names: {}",
+        String::from_utf8_lossy(&bl_run.stderr)
+    );
+    let bl_doc = parse_json(&String::from_utf8(bl_run.stdout).unwrap()).unwrap();
+    assert_eq!(
+        bl_doc
+            .get("emits")
+            .and_then(|e| e.get("num"))
+            .and_then(JsonValue::as_int),
+        Some(31)
+    );
+    let bl_jit = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&builtin_locals_ci)
+        .output()
+        .unwrap();
+    assert!(
+        bl_jit.status.success(),
+        "cicode jit failed on local_builtin_names (code {:?}): {}",
+        bl_jit.status.code(),
+        String::from_utf8_lossy(&bl_jit.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&bl_jit.stdout).trim(), "31");
+
+    // Live `cicode jit` parity on `ok_underscore_ci` (`12`) and `valid_parity_cases`!
+    let ok_u_jit = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&ok_underscore_ci)
+        .output()
+        .unwrap();
+    assert!(ok_u_jit.status.success());
+    assert_eq!(String::from_utf8_lossy(&ok_u_jit.stdout).trim(), "12");
+
+    for (p, exp_val) in &valid_parity_cases {
+        let j_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(p)
+            .output()
+            .unwrap();
+        assert!(
+            j_out.status.success(),
+            "cicode jit failed on {}: {}",
+            p.display(),
+            String::from_utf8_lossy(&j_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&j_out.stdout).trim(),
+            exp_val.to_string()
+        );
+    }
+
+    // Live `cicode jit` returns `exit 66` on every uninitialized-accumulator / leaked-tmp `ForEach` case!
+    for bad_tag in [
+        "self_ref_empty",
+        "self_ref_nonempty",
+        "post_verify_empty",
+        "post_verify_nonempty",
+        "multi_stmt_uninit_empty",
+        "multi_stmt_uninit_nonempty",
+        "scratch_uninit_nonempty",
+        "when_uninit_empty",
+    ] {
+        let p = tmp.path().join(format!("fe_uninit_{}.ci", bad_tag));
+        let j_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            j_out.status.code(),
+            Some(66),
+            "expected exit 66 on uninitialized accumulator `{}`",
+            bad_tag
+        );
+    }
+    for tag in ["empty", "nonempty"] {
+        let p = tmp.path().join(format!("fe_leaked_tmp_{}.ci", tag));
+        let j_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            j_out.status.code(),
+            Some(66),
+            "expected exit 66 on out-of-scope iteration-local `tmp` `{}`",
+            tag
+        );
+    }
+
+    // 5. `[P0-1]` Byte-identical `dec-cadence` compilation against committed Manual I & II `cadence_import.dec`
+    //    AND `[P1-1]` `exit 66` (never `65`) for `_`, `_cicode_*`, and reserved `adapter_entry` in `dec-cadence`,
+    //    `dec-markov`, and `dec-timeline`!
+    let m1_cad_ci = aod_root.join("manual/cicode/cadence/cadence_import.ci");
+    let m1_cad_dec = aod_root.join("manual/cicode/cadence/cadence_import.dec");
+    let m1_cad_compiled = Command::new(cicode_bin())
+        .args(["compile", "--target", "dec-cadence"])
+        .arg(&m1_cad_ci)
+        .output()
+        .unwrap();
+    assert!(m1_cad_compiled.status.success());
+    assert_eq!(
+        m1_cad_compiled.stdout,
+        fs::read(&m1_cad_dec).unwrap(),
+        "[P0-1] Manual I dec-cadence output must match committed cadence_import.dec byte-for-byte"
+    );
+    if let Some(m2_root) = find_manual2_root() {
+        let m2_cad_ci = m2_root.join("manual2/cicode/cadence/cadence_import.ci");
+        let m2_cad_dec = m2_root.join("manual2/cicode/cadence/cadence_import.dec");
+        let m2_cad_compiled = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-cadence"])
+            .arg(&m2_cad_ci)
+            .output()
+            .unwrap();
+        assert!(m2_cad_compiled.status.success());
+        assert_eq!(
+            m2_cad_compiled.stdout,
+            fs::read(&m2_cad_dec).unwrap(),
+            "[P0-1] Manual II dec-cadence output must match committed cadence_import.dec byte-for-byte"
+        );
+    }
+
+    // Stage Manual I cadence tree in temp dir to test `dec-cadence` collisions cleanly without touching `aod_root`
+    let staged_cad = tmp.path().join("staged_m1_cad");
+    fs::create_dir_all(staged_cad.join("cicode/main")).unwrap();
+    fs::create_dir_all(staged_cad.join("manual/cicode/cadence")).unwrap();
+    for rel in [
+        "cicode/main/relational_cadence.ci",
+        "cicode/main/relational_cadence.declaration.json",
+        "manual/cicode/cadence/cadence_import.ci",
+        "manual/cicode/cadence/manual_one_cadence_adapter.dec",
+    ] {
+        fs::copy(aod_root.join(rel), staged_cad.join(rel)).unwrap();
+    }
+    let orig_m1_cad_src = fs::read_to_string(&m1_cad_ci).unwrap();
+    for bad_id in ["_", "_cicode_parse_cli_arg"] {
+        let cad_bad_yield = staged_cad
+            .join("manual/cicode/cadence")
+            .join(format!("cad_bad_yield_{}.ci", bad_id));
+        let mutated = orig_m1_cad_src
+            .replacen(
+                "yielding immutable cadence_outcome cadence_result",
+                &format!("yielding immutable cadence_outcome {}", bad_id),
+                1,
+            )
+            .replacen("emit cadence_result", &format!("emit {}", bad_id), 1);
+        assert_ne!(mutated, orig_m1_cad_src);
+        fs::write(&cad_bad_yield, mutated).unwrap();
+        let j_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&cad_bad_yield)
+            .output()
+            .unwrap();
+        assert_eq!(
+            j_out.status.code(),
+            Some(66),
+            "dec-cadence yield `{}` must fail closed with exit 66",
+            bad_id
+        );
+
+        let tl_bad = tmp.path().join(format!("tl_bad_{}.ci", bad_id));
+        fs::write(
+            &tl_bad,
+            format!(
+                concat!(
+                    "use lexicon core\nuse lexicon bip_timeline\n\n",
+                    "scope timeline_bad frozen:\n",
+                    "    given immutable bip_reference reference_clock = \"clk_a\"\n",
+                    "    given exact count event_id = 1\n",
+                    "    given exact count initial_due = 0\n",
+                    "    given exact count stride_bips = 5\n",
+                    "    given immutable trace observations = [2, 12]\n",
+                    "    step verify_recurrence:\n",
+                    "        verify stride_bips >= 1 and initial_due >= 0 strictly\n",
+                    "        otherwise hold with HOLD_INVALID_BIP_RECURRENCE\n",
+                    "    step run_schedule after verify_recurrence:\n",
+                    "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+                    "        yielding immutable bip_schedule {}\n",
+                    "    emit {}\n",
+                    "    falsify when:\n",
+                    "        stride_bips < 1\n"
+                ),
+                bad_id, bad_id
+            ),
+        )
+        .unwrap();
+        let tl_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&tl_bad)
+            .output()
+            .unwrap();
+        assert_eq!(
+            tl_out.status.code(),
+            Some(66),
+            "dec-timeline yield `{}` must fail closed with exit 66",
+            bad_id
+        );
+
+        let mk_bad = tmp.path().join(format!("mk_bad_{}.ci", bad_id));
+        fs::write(
+            &mk_bad,
+            format!(
+                concat!(
+                    "use lexicon core\nuse lexicon markov\n\n",
+                    "scope markov_bad frozen:\n",
+                    "    given immutable finite_model model\n",
+                    "    given immutable window cuts = (0, 4]\n",
+                    "    step guard:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_W7_GUARD\n",
+                    "    step walk after guard:\n",
+                    "        propagate model over cuts\n",
+                    "        yielding immutable distribution {}\n",
+                    "    emit {}\n",
+                    "    falsify when:\n",
+                    "        1 == 0\n"
+                ),
+                bad_id, bad_id
+            ),
+        )
+        .unwrap();
+        let mk_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&mk_bad)
+            .output()
+            .unwrap();
+        assert_eq!(
+            mk_out.status.code(),
+            Some(66),
+            "dec-markov yield `{}` must fail closed with exit 66: {}",
+            bad_id,
+            String::from_utf8_lossy(&mk_out.stderr)
+        );
+    }
+
+    for bad_cad_sym in ["main", "write_stdout", "select", "_cicode_parse_cli_arg"] {
+        let cad_bad_ad = staged_cad
+            .join("manual/cicode/cadence")
+            .join(format!("cad_bad_adapter_{}.ci", bad_cad_sym));
+        let mutated = orig_m1_cad_src.replacen(
+            "local::manual_one_cadence_adapter::run_manual_one_cadence",
+            &format!("local::manual_one_cadence_adapter::{}", bad_cad_sym),
+            1,
+        );
+        assert_ne!(mutated, orig_m1_cad_src);
+        fs::write(&cad_bad_ad, mutated).unwrap();
+        let j_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&cad_bad_ad)
+            .output()
+            .unwrap();
+        assert_eq!(
+            j_out.status.code(),
+            Some(66),
+            "dec-cadence adapter_entry `{}` must fail closed with exit 66",
+            bad_cad_sym
         );
     }
 }

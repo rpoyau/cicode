@@ -1,12 +1,17 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::bigint::{BigInt, BigUint};
+
 /// Strict float-free canonical JSON value (`BTreeMap` enforces deterministic key ordering).
+/// Canonical integer invariant: integers fitting in `i128` are represented as `JsonValue::Int(i128)`,
+/// while integers strictly outside `i128::MIN..=i128::MAX` use `JsonValue::BigInt(BigInt)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i128),
+    BigInt(BigInt),
     Str(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
@@ -25,6 +30,18 @@ impl JsonValue {
         Self::Object(map)
     }
 
+    pub fn from_bigint(b: BigInt) -> Self {
+        if let Some(n) = b.to_i128() {
+            Self::Int(n)
+        } else {
+            Self::BigInt(b)
+        }
+    }
+
+    pub fn from_biguint(u: BigUint) -> Self {
+        Self::from_bigint(BigInt::from_parts(1, u))
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
@@ -35,6 +52,15 @@ impl JsonValue {
     pub fn as_int(&self) -> Option<i128> {
         match self {
             Self::Int(n) => Some(*n),
+            Self::BigInt(b) => b.to_i128(),
+            _ => None,
+        }
+    }
+
+    pub fn as_bigint(&self) -> Option<BigInt> {
+        match self {
+            Self::Int(n) => Some(BigInt::from_i128(*n)),
+            Self::BigInt(b) => Some(b.clone()),
             _ => None,
         }
     }
@@ -84,6 +110,9 @@ impl JsonValue {
             Self::Int(n) => {
                 let _ = write!(out, "{}", n);
             }
+            Self::BigInt(b) => {
+                let _ = write!(out, "{}", b);
+            }
             Self::Str(s) => write_escaped_str(out, s),
             Self::Array(items) => {
                 out.push('[');
@@ -112,7 +141,9 @@ impl JsonValue {
 
     fn write_pretty(&self, out: &mut String, indent: usize) {
         match self {
-            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Str(_) => self.write_compact(out),
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::BigInt(_) | Self::Str(_) => {
+                self.write_compact(out)
+            }
             Self::Array(items) => {
                 if items.is_empty() {
                     out.push_str("[]");
@@ -365,10 +396,12 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid utf8 in int".to_string())?;
-        let n: i128 = s
-            .parse()
-            .map_err(|_| format!("integer out of i128 range: '{}'", s))?;
-        Ok(JsonValue::Int(n))
+        if let Ok(n) = s.parse::<i128>() {
+            Ok(JsonValue::Int(n))
+        } else {
+            let bi = BigInt::parse_strict(s)?;
+            Ok(JsonValue::from_bigint(bi))
+        }
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
@@ -430,6 +463,7 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::{JsonValue, parse_json};
+    use crate::bigint::BigInt;
 
     #[test]
     fn canonical_json_roundtrip_and_float_rejection() {
@@ -448,6 +482,37 @@ mod tests {
         );
         assert_eq!(parse_json(&canon).unwrap(), v);
         assert!(parse_json("{\"x\": 1.5}").is_err());
+    }
+
+    #[test]
+    fn arbitrary_precision_bigint_json_roundtrip_and_normalization() {
+        let big_pos = "10000000000000000000000000000000000000000";
+        let big_neg = "-10000000000000000000000000000000000000000";
+        let doc = parse_json(&format!(
+            "{{\"pos\": {}, \"neg\": {}, \"small\": 42}}",
+            big_pos, big_neg
+        ))
+        .unwrap();
+        assert_eq!(doc.get("small").and_then(JsonValue::as_int), Some(42));
+        assert_eq!(doc.get("pos").and_then(JsonValue::as_int), None);
+        assert_eq!(
+            doc.get("pos")
+                .and_then(JsonValue::as_bigint)
+                .map(|b| b.to_string()),
+            Some(big_pos.to_string())
+        );
+        assert_eq!(
+            doc.get("neg")
+                .and_then(JsonValue::as_bigint)
+                .map(|b| b.to_string()),
+            Some(big_neg.to_string())
+        );
+        assert_eq!(
+            JsonValue::from_bigint(BigInt::from_i128(42)),
+            JsonValue::Int(42)
+        );
+        let round = parse_json(&doc.to_pretty_string()).unwrap();
+        assert_eq!(round, doc);
     }
 
     #[test]

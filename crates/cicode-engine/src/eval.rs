@@ -174,6 +174,7 @@ fn execute_scope(
 ) -> Result<RunTrace, String> {
     let mut env: BTreeMap<String, RuntimeValue> = BTreeMap::new();
     let mut placeholder_givens: BTreeSet<String> = BTreeSet::new();
+    let mut out_of_scope_loop_locals: BTreeSet<String> = BTreeSet::new();
 
     // 1. Bind `given` premises from explicit inputs or default expressions.
     for g in &scope.givens {
@@ -223,6 +224,7 @@ fn execute_scope(
             opts,
             &placeholder_givens,
             &mut env,
+            &mut out_of_scope_loop_locals,
             &mut step_outputs,
             &mut actions_executed,
             &mut step_hold,
@@ -262,6 +264,7 @@ fn execute_scope(
     // 3. Evaluate `falsify when:` hooks if execution did not already hold.
     if hold_code.is_none() {
         for (fexpr, _) in &scope.falsifiers {
+            check_expr_no_out_of_scope_locals(fexpr, &env, &out_of_scope_loop_locals)?;
             if let Ok(RuntimeValue::Bool(true)) = eval_expr(fexpr, &env) {
                 hold_code = Some("HOLD_FALSIFIER_TRIGGERED".to_string());
                 hold_payload = Some(RuntimeValue::Str(fexpr.to_canonical_string()));
@@ -274,6 +277,7 @@ fn execute_scope(
     let mut emits = BTreeMap::new();
     if hold_code.is_none() {
         for (eexpr, _) in &scope.emits {
+            check_expr_no_out_of_scope_locals(eexpr, &env, &out_of_scope_loop_locals)?;
             let key = eexpr.to_canonical_string();
             let val = eval_expr(eexpr, &env).unwrap_or(RuntimeValue::Null);
             emits.insert(key, val);
@@ -303,6 +307,39 @@ fn execute_scope(
     Ok(trace)
 }
 
+fn check_expr_no_out_of_scope_locals(
+    expr: &Expr,
+    env: &BTreeMap<String, RuntimeValue>,
+    out_of_scope_loop_locals: &BTreeSet<String>,
+) -> Result<(), String> {
+    if out_of_scope_loop_locals.is_empty() {
+        return Ok(());
+    }
+    let mut ids = BTreeSet::new();
+    expr.collect_root_idents(&mut ids);
+    for id in ids {
+        if !env.contains_key(&id) && out_of_scope_loop_locals.contains(&id) {
+            return Err(format!(
+                "iteration-local loop binding '{}' cannot be read outside its 'for each' body",
+                id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn bind_yield_value(
+    name: &str,
+    val: RuntimeValue,
+    env: &mut BTreeMap<String, RuntimeValue>,
+    out_of_scope_loop_locals: &mut BTreeSet<String>,
+    step_outputs: &mut BTreeMap<String, RuntimeValue>,
+) {
+    out_of_scope_loop_locals.remove(name);
+    env.insert(name.to_string(), val.clone());
+    step_outputs.insert(name.to_string(), val);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_stmts(
     stmts: &[Stmt],
@@ -311,6 +348,7 @@ fn exec_stmts(
     opts: &RunOptions,
     placeholder_givens: &BTreeSet<String>,
     env: &mut BTreeMap<String, RuntimeValue>,
+    out_of_scope_loop_locals: &mut BTreeSet<String>,
     step_outputs: &mut BTreeMap<String, RuntimeValue>,
     actions_executed: &mut Vec<String>,
     step_hold: &mut Option<(String, Option<RuntimeValue>)>,
@@ -328,6 +366,7 @@ fn exec_stmts(
                     opts,
                     placeholder_givens,
                     env,
+                    out_of_scope_loop_locals,
                     step_outputs,
                     actions_executed,
                     step_hold,
@@ -335,7 +374,10 @@ fn exec_stmts(
             }
             Stmt::Hold { code, carrying, .. } => {
                 let payload = match carrying {
-                    Some(c) => Some(eval_expr(c, env)?),
+                    Some(c) => {
+                        check_expr_no_out_of_scope_locals(c, env, out_of_scope_loop_locals)?;
+                        Some(eval_expr(c, env)?)
+                    }
                     None => None,
                 };
                 actions_executed.push(format!("hold {}", code));
@@ -349,6 +391,7 @@ fn exec_stmts(
             } => {
                 let mut matched = false;
                 for (cond, body, _) in branches {
+                    check_expr_no_out_of_scope_locals(cond, env, out_of_scope_loop_locals)?;
                     if eval_expr(cond, env)?.as_bool().unwrap_or(false) {
                         exec_stmts(
                             body,
@@ -357,6 +400,7 @@ fn exec_stmts(
                             opts,
                             placeholder_givens,
                             env,
+                            out_of_scope_loop_locals,
                             step_outputs,
                             actions_executed,
                             step_hold,
@@ -374,6 +418,7 @@ fn exec_stmts(
                             opts,
                             placeholder_givens,
                             env,
+                            out_of_scope_loop_locals,
                             step_outputs,
                             actions_executed,
                             step_hold,
@@ -387,8 +432,13 @@ fn exec_stmts(
                 max_bound,
                 body,
                 otherwise_hold,
+                line,
                 ..
             } => {
+                check_expr_no_out_of_scope_locals(iter, env, out_of_scope_loop_locals)?;
+                if let Some((_, Some(c))) = otherwise_hold {
+                    check_expr_no_out_of_scope_locals(c, env, out_of_scope_loop_locals)?;
+                }
                 let val = eval_expr(iter, env)?;
                 let is_seq = matches!(
                     val,
@@ -398,6 +448,72 @@ fn exec_stmts(
                     RuntimeValue::List(xs) | RuntimeValue::Set(xs) | RuntimeValue::Tuple(xs) => xs,
                     _ => Vec::new(),
                 };
+
+                let mut scratch_vars: Vec<String> = Vec::new();
+                let mut implicit_fold_target: Option<String> = None;
+                if is_seq {
+                    if body.is_empty() {
+                        return Err(format!(
+                            "line {}: empty 'for each' body cannot be executed",
+                            line
+                        ));
+                    }
+                    let mut yielded_in_body = BTreeSet::new();
+                    collect_eval_non_diverging_yields(body, &mut yielded_in_body);
+                    if yielded_in_body.contains(var) {
+                        return Err(format!(
+                            "line {}: 'for each' loop variable '{}' collides with yielded accumulator",
+                            line, var
+                        ));
+                    }
+                    let mutated_prebound: Vec<String> = yielded_in_body
+                        .iter()
+                        .filter(|v| *v != var && env.contains_key(*v))
+                        .cloned()
+                        .collect();
+                    if mutated_prebound.len() > 1 {
+                        return Err(format!(
+                            "line {}: 'for each' updating multiple outer accumulators ({}) is unsupported",
+                            line,
+                            mutated_prebound.join(", ")
+                        ));
+                    }
+                    if eval_stmt_terminates_in_multi_yield(body) {
+                        return Err(format!(
+                            "line {}: 'for each' terminating in multi-yield statement is unsupported",
+                            line
+                        ));
+                    }
+                    let user_target_var = find_eval_stmts_yield_var(body);
+                    if mutated_prebound.len() == 1
+                        && user_target_var.as_deref() != Some(mutated_prebound[0].as_str())
+                    {
+                        return Err(format!(
+                            "line {}: 'for each' body updates outer accumulator '{}' without yielding it as the step result",
+                            line, mutated_prebound[0]
+                        ));
+                    }
+                    if mutated_prebound.is_empty() {
+                        implicit_fold_target =
+                            detect_implicit_additive_fold_target(body, var, env, opts);
+                        if !yielded_in_body.is_empty() && implicit_fold_target.is_none() {
+                            let bad_acc = user_target_var.unwrap_or_else(|| {
+                                yielded_in_body.iter().next().cloned().unwrap_or_default()
+                            });
+                            return Err(format!(
+                                "line {}: 'for each' accumulator '{}' must be initialized before multi-clause, multi-statement, self-referential, or conditional loop body",
+                                line, bad_acc
+                            ));
+                        }
+                    } else {
+                        let acc_var = &mutated_prebound[0];
+                        scratch_vars = yielded_in_body
+                            .into_iter()
+                            .filter(|v| v != acc_var && v != var)
+                            .collect();
+                    }
+                }
+
                 if let Some(limit) = max_bound {
                     if (items.len() as i128) > *limit {
                         let code = otherwise_hold
@@ -408,19 +524,25 @@ fn exec_stmts(
                         return Ok(());
                     }
                 }
-                let implicit_fold_target = if is_seq {
-                    detect_implicit_additive_fold_target(body, var, env, opts)
-                } else {
-                    None
-                };
+
                 let mut fold_acc = RuntimeValue::Int(0);
                 if let Some(utv) = &implicit_fold_target {
-                    env.insert(utv.clone(), RuntimeValue::Int(0));
-                    step_outputs.insert(utv.clone(), RuntimeValue::Int(0));
+                    bind_yield_value(
+                        utv,
+                        RuntimeValue::Int(0),
+                        env,
+                        out_of_scope_loop_locals,
+                        step_outputs,
+                    );
+                }
+                for sv in &scratch_vars {
+                    out_of_scope_loop_locals.insert(sv.clone());
                 }
                 let prev = env.get(var).cloned();
+                let was_var_oos = out_of_scope_loop_locals.remove(var);
                 for item in items {
                     env.insert(var.clone(), item);
+                    out_of_scope_loop_locals.remove(var);
                     if let Some(utv) = &implicit_fold_target {
                         env.remove(utv);
                     }
@@ -431,32 +553,48 @@ fn exec_stmts(
                         opts,
                         placeholder_givens,
                         env,
+                        out_of_scope_loop_locals,
                         step_outputs,
                         actions_executed,
                         step_hold,
                     )?;
+                    for sv in &scratch_vars {
+                        env.remove(sv);
+                        step_outputs.remove(sv);
+                        out_of_scope_loop_locals.insert(sv.clone());
+                    }
                     if step_hold.is_some() {
                         break;
                     }
                     if let Some(utv) = &implicit_fold_target {
-                        if let Some(iter_val) = env.get(utv).cloned() {
-                            if matches!(iter_val, RuntimeValue::Int(_) | RuntimeValue::Ratio(_)) {
-                                let acc_rat = fold_acc
-                                    .as_rational()
-                                    .ok_or("invalid fold accumulator state")?;
-                                let iter_rat = iter_val
-                                    .as_rational()
-                                    .ok_or("invalid fold iteration value")?;
-                                let sum = acc_rat.checked_add(iter_rat)?;
-                                fold_acc = if sum.is_integer() {
-                                    RuntimeValue::Int(sum.num())
-                                } else {
-                                    RuntimeValue::Ratio(sum)
-                                };
-                                env.insert(utv.clone(), fold_acc.clone());
-                                step_outputs.insert(utv.clone(), fold_acc.clone());
-                            }
-                        }
+                        let iter_val = env.get(utv).cloned().ok_or_else(|| {
+                            format!(
+                                "line {}: 'for each' body failed to bind accumulator '{}'",
+                                line, utv
+                            )
+                        })?;
+                        let iter_rat = iter_val.as_rational().ok_or_else(|| {
+                            format!(
+                                "line {}: 'for each' body accumulator '{}' must evaluate to exact numeric",
+                                line, utv
+                            )
+                        })?;
+                        let acc_rat = fold_acc
+                            .as_rational()
+                            .ok_or("invalid fold accumulator state")?;
+                        let sum = acc_rat.checked_add(iter_rat)?;
+                        fold_acc = if sum.is_integer() {
+                            RuntimeValue::Int(sum.num())
+                        } else {
+                            RuntimeValue::Ratio(sum)
+                        };
+                        bind_yield_value(
+                            utv,
+                            fold_acc.clone(),
+                            env,
+                            out_of_scope_loop_locals,
+                            step_outputs,
+                        );
                     }
                 }
                 match prev {
@@ -465,6 +603,9 @@ fn exec_stmts(
                     }
                     None => {
                         env.remove(var);
+                        if was_var_oos {
+                            out_of_scope_loop_locals.insert(var.clone());
+                        }
                     }
                 }
             }
@@ -483,6 +624,7 @@ fn exec_stmts(
                         opts,
                         placeholder_givens,
                         env,
+                        out_of_scope_loop_locals,
                         step_outputs,
                         actions_executed,
                         step_hold,
@@ -492,6 +634,144 @@ fn exec_stmts(
         }
     }
     Ok(())
+}
+
+fn eval_stmt_diverges_on_hold(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Hold { .. } => true,
+        Stmt::Quarantine { body, .. } => eval_stmts_diverge_on_hold(body),
+        Stmt::When {
+            branches,
+            otherwise: Some(ob),
+            ..
+        } => {
+            !branches.is_empty()
+                && branches
+                    .iter()
+                    .all(|(_, b, _)| eval_stmts_diverge_on_hold(b))
+                && eval_stmts_diverge_on_hold(ob)
+        }
+        _ => false,
+    }
+}
+
+fn eval_stmts_diverge_on_hold(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(eval_stmt_diverges_on_hold)
+}
+
+fn collect_eval_non_diverging_yields(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    if eval_stmts_diverge_on_hold(stmts) {
+        return;
+    }
+    for s in stmts {
+        match s {
+            Stmt::ActionChain { clauses, .. } => {
+                for (_, cl) in clauses {
+                    for b in &cl.yields {
+                        out.insert(b.name.clone());
+                    }
+                }
+            }
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (_, b, _) in branches {
+                    collect_eval_non_diverging_yields(b, out);
+                }
+                if let Some(ob) = otherwise {
+                    collect_eval_non_diverging_yields(ob, out);
+                }
+            }
+            Stmt::ForEach { body, .. } | Stmt::Quarantine { body, .. } => {
+                collect_eval_non_diverging_yields(body, out);
+            }
+            Stmt::Hold { .. } | Stmt::WhileLoop { .. } => {}
+        }
+    }
+}
+
+fn eval_stmt_terminates_in_multi_yield(stmts: &[Stmt]) -> bool {
+    let Some(last_stmt) = stmts.last() else {
+        return false;
+    };
+    if eval_stmt_diverges_on_hold(last_stmt) {
+        return false;
+    }
+    match last_stmt {
+        Stmt::When {
+            branches,
+            otherwise,
+            ..
+        } => {
+            let mut out = BTreeSet::new();
+            for (_, b, _) in branches {
+                if !eval_stmts_diverge_on_hold(b) {
+                    collect_eval_non_diverging_yields(b, &mut out);
+                }
+            }
+            if let Some(ob) = otherwise {
+                if !eval_stmts_diverge_on_hold(ob) {
+                    collect_eval_non_diverging_yields(ob, &mut out);
+                }
+            }
+            out.len() > 1
+        }
+        Stmt::ActionChain { clauses, .. } => {
+            clauses.last().is_some_and(|(_, cl)| cl.yields.len() > 1)
+        }
+        _ => false,
+    }
+}
+
+fn find_eval_stmt_yield_var(stmt: &Stmt) -> Option<String> {
+    if eval_stmt_diverges_on_hold(stmt) {
+        return None;
+    }
+    match stmt {
+        Stmt::When {
+            branches,
+            otherwise,
+            ..
+        } => {
+            for (_, body, _) in branches {
+                if let Some(v) = find_eval_stmts_yield_var(body) {
+                    return Some(v);
+                }
+            }
+            if let Some(ob) = otherwise {
+                return find_eval_stmts_yield_var(ob);
+            }
+            None
+        }
+        Stmt::ForEach { body, .. } | Stmt::Quarantine { body, .. } => {
+            find_eval_stmts_yield_var(body)
+        }
+        Stmt::ActionChain { clauses, .. } => {
+            let mut last = None;
+            for (_, cl) in clauses {
+                if let Some(b) = cl.yields.last() {
+                    last = Some(b.name.clone());
+                }
+            }
+            last
+        }
+        _ => None,
+    }
+}
+
+fn find_eval_stmts_yield_var(stmts: &[Stmt]) -> Option<String> {
+    if eval_stmts_diverge_on_hold(stmts) {
+        return None;
+    }
+    let mut last = None;
+    for s in stmts {
+        if let Some(v) = find_eval_stmt_yield_var(s) {
+            last = Some(v);
+        }
+    }
+    last
 }
 
 fn collect_eval_body_idents(stmts: &[Stmt], out: &mut BTreeSet<String>) {
@@ -563,6 +843,11 @@ fn detect_implicit_additive_fold_target(
         return None;
     };
     let (_, last_cl) = clauses.last()?;
+    if !clauses[..clauses.len() - 1].iter().all(|(_, cl)| {
+        matches!(cl.verb.as_str(), "verify" | "check" | "require") && cl.yields.is_empty()
+    }) {
+        return None;
+    }
     if matches!(last_cl.verb.as_str(), "verify" | "check" | "require") || last_cl.yields.len() != 1
     {
         return None;
@@ -570,14 +855,6 @@ fn detect_implicit_additive_fold_target(
     let utv = &last_cl.yields[0].name;
     if utv == loop_var || env.contains_key(utv) || opts.inputs.contains_key(utv) {
         return None;
-    }
-    // Reject if any earlier clause in the chain mutates a pre-bound outer variable.
-    for (_, cl) in clauses {
-        for b in &cl.yields {
-            if b.name != *utv && env.contains_key(&b.name) {
-                return None;
-            }
-        }
     }
     let mut referenced = BTreeSet::new();
     collect_eval_body_idents(body, &mut referenced);
@@ -606,10 +883,21 @@ fn exec_action(
     opts: &RunOptions,
     placeholder_givens: &BTreeSet<String>,
     env: &mut BTreeMap<String, RuntimeValue>,
+    out_of_scope_loop_locals: &mut BTreeSet<String>,
     step_outputs: &mut BTreeMap<String, RuntimeValue>,
     actions_executed: &mut Vec<String>,
     step_hold: &mut Option<(String, Option<RuntimeValue>)>,
 ) -> Result<(), String> {
+    if let Some(dobj) = &cl.direct_object {
+        check_expr_no_out_of_scope_locals(dobj, env, out_of_scope_loop_locals)?;
+    }
+    for (_, arg) in &cl.prepositions {
+        check_expr_no_out_of_scope_locals(arg, env, out_of_scope_loop_locals)?;
+    }
+    if let Some((_, Some(c))) = &cl.otherwise_hold {
+        check_expr_no_out_of_scope_locals(c, env, out_of_scope_loop_locals)?;
+    }
+
     let effect = active
         .verbs
         .get(&cl.verb)
@@ -659,8 +947,7 @@ fn exec_action(
             } else {
                 default_value_for_binding(&cl.verb, &b.noun_type, &b.name, env)
             };
-            env.insert(b.name.clone(), val.clone());
-            step_outputs.insert(b.name.clone(), val);
+            bind_yield_value(&b.name, val, env, out_of_scope_loop_locals, step_outputs);
         }
         return Ok(());
     }
@@ -688,8 +975,7 @@ fn exec_action(
         }
         for b in &cl.yields {
             let val = RuntimeValue::Record(rec.clone());
-            env.insert(b.name.clone(), val.clone());
-            step_outputs.insert(b.name.clone(), val);
+            bind_yield_value(&b.name, val, env, out_of_scope_loop_locals, step_outputs);
         }
         return Ok(());
     }
@@ -709,8 +995,13 @@ fn exec_action(
         crate::schedule::eval_schedule_verb(&cl.verb, dobj_val.as_ref(), &prep_vals)
     {
         for b in &cl.yields {
-            env.insert(b.name.clone(), domain_val.clone());
-            step_outputs.insert(b.name.clone(), domain_val.clone());
+            bind_yield_value(
+                &b.name,
+                domain_val.clone(),
+                env,
+                out_of_scope_loop_locals,
+                step_outputs,
+            );
         }
         return Ok(());
     }
@@ -718,8 +1009,13 @@ fn exec_action(
     if cl.verb == "propagate" {
         let dist_val = eval_markov_propagate(dobj_val.as_ref(), &prep_vals)?;
         for b in &cl.yields {
-            env.insert(b.name.clone(), dist_val.clone());
-            step_outputs.insert(b.name.clone(), dist_val.clone());
+            bind_yield_value(
+                &b.name,
+                dist_val.clone(),
+                env,
+                out_of_scope_loop_locals,
+                step_outputs,
+            );
         }
         return Ok(());
     }
@@ -727,8 +1023,13 @@ fn exec_action(
     if cl.verb == "repeat_bip" {
         let sched_val = eval_bip_timeline_repeat(dobj_val.as_ref(), &prep_vals)?;
         for b in &cl.yields {
-            env.insert(b.name.clone(), sched_val.clone());
-            step_outputs.insert(b.name.clone(), sched_val.clone());
+            bind_yield_value(
+                &b.name,
+                sched_val.clone(),
+                env,
+                out_of_scope_loop_locals,
+                step_outputs,
+            );
         }
         return Ok(());
     }
@@ -747,8 +1048,7 @@ fn exec_action(
                     .get(&b.name)
                     .cloned()
                     .unwrap_or_else(|| src_val.clone());
-                env.insert(b.name.clone(), val.clone());
-                step_outputs.insert(b.name.clone(), val);
+                bind_yield_value(&b.name, val, env, out_of_scope_loop_locals, step_outputs);
             }
             return Ok(());
         }
@@ -783,8 +1083,7 @@ fn exec_action(
                             .get(&b.name)
                             .cloned()
                             .unwrap_or_else(|| evaled.clone());
-                        env.insert(b.name.clone(), val.clone());
-                        step_outputs.insert(b.name.clone(), val);
+                        bind_yield_value(&b.name, val, env, out_of_scope_loop_locals, step_outputs);
                     }
                     return Ok(());
                 }
@@ -799,8 +1098,7 @@ fn exec_action(
         } else {
             default_value_for_binding(&cl.verb, &b.noun_type, &b.name, env)
         };
-        env.insert(b.name.clone(), val.clone());
-        step_outputs.insert(b.name.clone(), val);
+        bind_yield_value(&b.name, val, env, out_of_scope_loop_locals, step_outputs);
     }
     Ok(())
 }

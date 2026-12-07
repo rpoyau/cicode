@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use cicode_core::exact::Rational;
+use cicode_core::bigint::{BigInt, BigRational, BigUint};
 use cicode_core::json::{JsonValue, parse_json};
 use cicode_core::lexicon::LexiconRegistry;
 use cicode_core::sha256::sha256_hex;
@@ -310,16 +310,8 @@ struct Q4SetupSpec {
     cases_ordered: Vec<(String, bool)>, // (name, exclude_reversal)
 }
 
-fn parse_strict_canonical_rational(s: &str) -> Result<Rational, String> {
-    let r = Rational::parse(s)?;
-    if r.to_string() != s {
-        return Err(format!(
-            "non-canonical rational string {:?} (expected {:?})",
-            s,
-            r.to_string()
-        ));
-    }
-    Ok(r)
+fn parse_strict_canonical_rational(s: &str) -> Result<BigRational, String> {
+    BigRational::parse_canonical_strict(s)
 }
 
 fn validate_exact_root_keys(root: &JsonValue, strict_fixture_v1: bool) -> Result<(), String> {
@@ -525,96 +517,103 @@ pub fn propagate_q4_exact_states(
     exclude_reversal: bool,
 ) -> Result<
     (
-        Vec<(usize, Option<usize>, i128, Rational)>,
-        [i128; 5],
-        [Rational; 5],
-        i128,
+        Vec<(usize, Option<usize>, BigUint, BigRational)>,
+        [BigUint; 5],
+        [BigRational; 5],
+        BigUint,
     ),
     String,
 > {
-    let mut none_counts = [0_i128; 16];
-    let mut dir_counts = [0_i128; 64];
-    let mut none_mass = [Rational::ZERO; 16];
-    let mut dir_mass = [Rational::ZERO; 64];
-    none_counts[origin_vertex] = 1;
-    none_mass[origin_vertex] = Rational::ONE;
-
-    for _ in 0..steps {
-        let mut next_counts = [0_i128; 64];
-        let mut next_mass = [Rational::ZERO; 64];
-        let k_first = Rational::from_int(axes.len() as i128);
-        for v in 0..16 {
-            if none_counts[v] > 0 {
-                let dm = none_mass[v].checked_div(k_first)?;
-                for &a in axes {
-                    let nv = v ^ (1 << a);
-                    next_counts[nv * 4 + a] = next_counts[nv * 4 + a]
-                        .checked_add(none_counts[v])
-                        .ok_or("Q4 path count overflow")?;
-                    next_mass[nv * 4 + a] = next_mass[nv * 4 + a].checked_add(dm)?;
-                }
-            }
-            for prev_a in 0..4 {
-                let c = dir_counts[v * 4 + prev_a];
-                if c > 0 {
-                    let elig: Vec<usize> = axes
-                        .iter()
-                        .copied()
-                        .filter(|&a| !(exclude_reversal && a == prev_a))
-                        .collect();
-                    if elig.is_empty() {
-                        return Err("empty admissible move set".to_string());
-                    }
-                    let dm = dir_mass[v * 4 + prev_a]
-                        .checked_div(Rational::from_int(elig.len() as i128))?;
-                    for a in elig {
-                        let nv = v ^ (1 << a);
-                        next_counts[nv * 4 + a] = next_counts[nv * 4 + a]
-                            .checked_add(c)
-                            .ok_or("Q4 path count overflow")?;
-                        next_mass[nv * 4 + a] = next_mass[nv * 4 + a].checked_add(dm)?;
-                    }
-                }
-            }
+    if steps == 0 {
+        let mut labelled = Vec::with_capacity(16);
+        let mut shell_counts: [BigUint; 5] = std::array::from_fn(|_| BigUint::zero());
+        let mut shell_masses: [BigRational; 5] = std::array::from_fn(|_| BigRational::zero());
+        for v in 0usize..16 {
+            let h = v.count_ones() as usize;
+            let (c, m) = if v == origin_vertex {
+                (BigUint::one(), BigRational::one())
+            } else {
+                (BigUint::zero(), BigRational::zero())
+            };
+            shell_counts[h] = shell_counts[h].add_ref(&c);
+            shell_masses[h] = shell_masses[h].add_ref(&m);
+            labelled.push((v, None, c, m));
         }
-        none_counts = [0_i128; 16];
-        none_mass = [Rational::ZERO; 16];
-        dir_counts = next_counts;
-        dir_mass = next_mass;
+        return Ok((labelled, shell_counts, shell_masses, BigUint::one()));
     }
 
-    let mut labelled = Vec::new();
-    let mut shell_counts = [0_i128; 5];
-    let mut shell_masses = [Rational::ZERO; 5];
-    let mut total_paths = 0_i128;
+    if axes.is_empty() {
+        return Err("empty admissible move set".to_string());
+    }
+    let init_prob = BigRational::from_u64_ratio(1, axes.len() as u64)?;
+    let mut dir_counts = vec![BigUint::zero(); 64];
+    let mut dir_mass = vec![BigRational::zero(); 64];
+    for &a in axes {
+        let nv = origin_vertex ^ (1 << a);
+        let dst = nv * 4 + a;
+        dir_counts[dst] = dir_counts[dst].add_u32(1);
+        dir_mass[dst] = dir_mass[dst].add_ref(&init_prob);
+    }
 
-    if steps == 0 {
-        for v in 0usize..16 {
-            let h = v.count_ones() as usize;
-            shell_counts[h] = shell_counts[h]
-                .checked_add(none_counts[v])
-                .ok_or("Q4 shell count overflow")?;
-            shell_masses[h] = shell_masses[h].checked_add(none_mass[v])?;
-            total_paths = total_paths
-                .checked_add(none_counts[v])
-                .ok_or("Q4 total_paths overflow")?;
-            labelled.push((v, None, none_counts[v], none_mass[v]));
-        }
-    } else {
-        for v in 0usize..16 {
-            let h = v.count_ones() as usize;
-            for a in 0usize..4 {
-                let c = dir_counts[v * 4 + a];
-                let m = dir_mass[v * 4 + a];
-                shell_counts[h] = shell_counts[h]
-                    .checked_add(c)
-                    .ok_or("Q4 shell count overflow")?;
-                shell_masses[h] = shell_masses[h].checked_add(m)?;
-                total_paths = total_paths
-                    .checked_add(c)
-                    .ok_or("Q4 total_paths overflow")?;
-                labelled.push((v, Some(a), c, m));
+    if steps > 1 {
+        let mut transitions: Vec<Option<(Vec<usize>, BigRational)>> = vec![None; 64];
+        for v in 0..16 {
+            for prev_a in 0..4 {
+                if !axes.contains(&prev_a) {
+                    continue;
+                }
+                let elig: Vec<usize> = axes
+                    .iter()
+                    .copied()
+                    .filter(|&a| !(exclude_reversal && a == prev_a))
+                    .collect();
+                if !elig.is_empty() {
+                    let bp = BigRational::from_u64_ratio(1, elig.len() as u64)?;
+                    let dsts: Vec<usize> =
+                        elig.into_iter().map(|a| (v ^ (1 << a)) * 4 + a).collect();
+                    transitions[v * 4 + prev_a] = Some((dsts, bp));
+                }
             }
+        }
+
+        for _ in 1..steps {
+            let mut next_counts = vec![BigUint::zero(); 64];
+            let mut next_mass = vec![BigRational::zero(); 64];
+            for src in 0..64 {
+                if dir_counts[src].is_zero() {
+                    continue;
+                }
+                let (dsts, bp) = transitions[src]
+                    .as_ref()
+                    .ok_or_else(|| "empty admissible move set".to_string())?;
+                let dm = dir_mass[src].mul_ref(bp);
+                for &dst in dsts {
+                    next_counts[dst] = next_counts[dst].add_ref(&dir_counts[src]);
+                    next_mass[dst] = next_mass[dst].add_ref(&dm);
+                }
+            }
+            dir_counts = next_counts;
+            dir_mass = next_mass;
+        }
+    }
+
+    let mut labelled = Vec::with_capacity(64);
+    let mut shell_counts: [BigUint; 5] = std::array::from_fn(|_| BigUint::zero());
+    let mut shell_masses: [BigRational; 5] = std::array::from_fn(|_| BigRational::zero());
+    let mut total_paths = BigUint::zero();
+
+    for v in 0usize..16 {
+        let h = v.count_ones() as usize;
+        for a in 0usize..4 {
+            let idx = v * 4 + a;
+            let c = dir_counts[idx].clone();
+            let m = dir_mass[idx].clone();
+            if !c.is_zero() {
+                shell_counts[h] = shell_counts[h].add_ref(&c);
+                shell_masses[h] = shell_masses[h].add_ref(&m);
+                total_paths = total_paths.add_ref(&c);
+            }
+            labelled.push((v, Some(a), c, m));
         }
     }
 
@@ -626,25 +625,20 @@ fn q4_adjacent_step_tv(
     axes: &[usize],
     shell_order: &[usize],
     step_t: usize,
-) -> Result<Rational, String> {
+) -> Result<BigRational, String> {
     let next_t = step_t.checked_add(1).ok_or("TV step overflow")?;
     let (_, _, mu_t, _) = propagate_q4_exact_states(origin_vertex, axes, step_t, true)?;
     let (_, _, mu_next, _) = propagate_q4_exact_states(origin_vertex, axes, next_t, true)?;
-    let binom = [1_i128, 4, 6, 4, 1];
-    let two = Rational::from_int(2);
-    let mut l1 = Rational::ZERO;
+    let binom = [1_u64, 4, 6, 4, 1];
+    let half = BigRational::from_u64_ratio(1, 2)?;
+    let mut l1 = BigRational::zero();
     for &sh in shell_order {
-        let stat = Rational::new(binom[sh], 16)?;
-        let avg = mu_t[sh].checked_add(mu_next[sh])?.checked_div(two)?;
-        let diff = avg.checked_sub(stat)?;
-        let abs_diff = if diff.num() < 0 {
-            diff.checked_neg()?
-        } else {
-            diff
-        };
-        l1 = l1.checked_add(abs_diff)?;
+        let stat = BigRational::from_u64_ratio(binom[sh], 16)?;
+        let avg = mu_t[sh].add_ref(&mu_next[sh]).mul_ref(&half);
+        let diff = avg.sub_ref(&stat).abs();
+        l1 = l1.add_ref(&diff);
     }
-    l1.checked_div(two)
+    Ok(l1.mul_ref(&half))
 }
 
 fn evaluate_current_cases(
@@ -718,12 +712,12 @@ fn evaluate_current_cases(
             );
         }
     }
-    let mut durations: BTreeMap<String, i128> = BTreeMap::new();
+    let mut durations: BTreeMap<String, BigInt> = BTreeMap::new();
     for (k, v) in dur_map {
         let d = v
-            .as_int()
+            .as_bigint()
             .ok_or_else(|| format!("carrier '{}' duration must be a positive integer", k))?;
-        if d <= 0 {
+        if !d.is_positive() {
             return Err(format!("carrier '{}' duration must be > 0, got {}", k, d));
         }
         durations.insert(k.clone(), d);
@@ -749,13 +743,13 @@ fn evaluate_current_cases(
             .and_then(JsonValue::as_str)
             .ok_or("sign_masses missing '+1'")?,
     )?;
-    if p_minus < Rational::ZERO
-        || p_plus < Rational::ZERO
-        || p_minus.checked_add(p_plus)? != Rational::ONE
+    if p_minus.is_negative()
+        || p_plus.is_negative()
+        || p_minus.add_ref(&p_plus) != BigRational::one()
     {
         return Err("sign_masses must be nonnegative and sum to 1".to_string());
     }
-    let half = Rational::new(1, 2)?;
+    let half = BigRational::from_u64_ratio(1, 2)?;
     if strict_fixture_v1 && (p_minus != half || p_plus != half) {
         return Err(
             "$.r07_current.sign_masses: contract aod.markov.fixture.v1 requires ('1/2', '1/2')"
@@ -837,81 +831,84 @@ fn evaluate_current_cases(
 
     let mut out_cases = Vec::with_capacity(validated_rings.len());
     for (isotope, clist) in validated_rings {
-        let r_vec: Vec<i128> = clist.iter().map(|c| durations[c]).collect();
+        let r_vec: Vec<BigInt> = clist.iter().map(|c| durations[c].clone()).collect();
         let n = r_vec.len();
         let mut offsets = Vec::with_capacity(n);
         for i in 0..n {
-            let prev = r_vec[(i + n - 1) % n];
-            let sum_r = r_vec[i]
-                .checked_add(prev)
-                .ok_or("carrier offset sum overflow")?;
-            let off = r_vec[i]
-                .checked_mul(sum_r)
-                .ok_or("carrier offset product overflow")?;
+            let prev = &r_vec[(i + n - 1) % n];
+            let sum_r = r_vec[i].add_ref(prev);
+            let off = r_vec[i].mul_ref(&sum_r);
             offsets.push(off);
         }
         let active_indices: Vec<usize> = (0..n)
             .filter(|&i| offsets[i] < offsets[(i + 1) % n])
             .collect();
 
-        let total_paths: i128 = 1_i128
+        let total_paths_u64 = 1_u64
             .checked_shl(n as u32)
             .ok_or("ring path count shift overflow")?;
-        let mut bin_counts: BTreeMap<i128, i128> = BTreeMap::new();
-        let mut bin_masses: BTreeMap<i128, Rational> = BTreeMap::new();
+        let total_paths = BigUint::from_u64(total_paths_u64);
+        let mut bin_counts: BTreeMap<BigInt, BigUint> = BTreeMap::new();
+        let mut bin_masses: BTreeMap<BigInt, BigRational> = BTreeMap::new();
 
         for mask in 0..(1_usize << n) {
-            let mut path_mass = Rational::ONE;
-            let mut signs = vec![0_i128; n];
-            for bit in 0..n {
+            let mut path_mass = BigRational::one();
+            let mut signs = vec![0_i8; n];
+            for (bit, sign_slot) in signs.iter_mut().enumerate() {
                 if ((mask >> bit) & 1) == 0 {
-                    signs[bit] = -1;
-                    path_mass = path_mass.checked_mul(p_minus)?;
+                    *sign_slot = -1;
+                    path_mass = path_mass.mul_ref(&p_minus);
                 } else {
-                    signs[bit] = 1;
-                    path_mass = path_mass.checked_mul(p_plus)?;
+                    *sign_slot = 1;
+                    path_mass = path_mass.mul_ref(&p_plus);
                 }
             }
-            let mut j_sum = 0_i128;
+            let mut j_sum = BigInt::zero();
             for &idx in &active_indices {
-                let term = signs[idx]
-                    .checked_mul(r_vec[idx])
-                    .ok_or("ring current term overflow")?;
-                j_sum = j_sum.checked_sub(term).ok_or("ring current sum overflow")?;
+                // observable: sum -sign[i] * r[i]
+                if signs[idx] > 0 {
+                    j_sum = j_sum.sub_ref(&r_vec[idx]);
+                } else {
+                    j_sum = j_sum.add_ref(&r_vec[idx]);
+                }
             }
-            let cnt_entry = bin_counts.entry(j_sum).or_insert(0);
-            *cnt_entry = cnt_entry.checked_add(1).ok_or("ring bin count overflow")?;
-            let cur_m = bin_masses.get(&j_sum).copied().unwrap_or(Rational::ZERO);
-            bin_masses.insert(j_sum, cur_m.checked_add(path_mass)?);
+            let cnt_entry = bin_counts
+                .entry(j_sum.clone())
+                .or_insert_with(BigUint::zero);
+            *cnt_entry = cnt_entry.add_u32(1);
+            let mass_entry = bin_masses.entry(j_sum).or_insert_with(BigRational::zero);
+            *mass_entry = mass_entry.add_ref(&path_mass);
         }
 
-        let mut mean = Rational::ZERO;
-        let mut mass_sum = Rational::ZERO;
-        for (&j, &m) in &bin_masses {
-            mass_sum = mass_sum.checked_add(m)?;
-            mean = mean.checked_add(Rational::from_int(j).checked_mul(m)?)?;
+        let mut mean = BigRational::zero();
+        let mut mass_sum = BigRational::zero();
+        for (j, m) in &bin_masses {
+            mass_sum = mass_sum.add_ref(m);
+            let j_rat = BigRational::from_bigint(j.clone());
+            mean = mean.add_ref(&j_rat.mul_ref(m));
         }
-        if mass_sum != Rational::ONE {
+        if mass_sum != BigRational::one() {
             return Err(format!(
                 "current/{}: probability mass does not sum to 1",
                 isotope
             ));
         }
-        let mut variance = Rational::ZERO;
-        for (&j, &m) in &bin_masses {
-            let diff = Rational::from_int(j).checked_sub(mean)?;
-            let sq = diff.checked_mul(diff)?;
-            variance = variance.checked_add(sq.checked_mul(m)?)?;
+        let mut variance = BigRational::zero();
+        for (j, m) in &bin_masses {
+            let j_rat = BigRational::from_bigint(j.clone());
+            let diff = j_rat.sub_ref(&mean);
+            let sq = diff.mul_ref(&diff);
+            variance = variance.add_ref(&sq.mul_ref(m));
         }
 
         let bins_json: Vec<JsonValue> = bin_counts
             .iter()
-            .map(|(&label, &cnt)| {
-                let m = bin_masses[&label];
+            .map(|(label, cnt)| {
+                let m = &bin_masses[label];
                 JsonValue::from_entries(vec![
-                    ("count", JsonValue::Int(cnt)),
-                    ("label", JsonValue::Int(label)),
-                    ("mass", JsonValue::Str(m.to_string())),
+                    ("count", JsonValue::from_biguint(cnt.clone())),
+                    ("label", JsonValue::from_bigint(label.clone())),
+                    ("mass", JsonValue::Str(m.to_canonical_string())),
                 ])
             })
             .collect();
@@ -919,9 +916,9 @@ fn evaluate_current_cases(
         out_cases.push(JsonValue::from_entries(vec![
             ("bins", JsonValue::Array(bins_json)),
             ("case", JsonValue::Str(format!("current/{}", isotope))),
-            ("mean", JsonValue::Str(mean.to_string())),
-            ("total_paths", JsonValue::Int(total_paths)),
-            ("variance", JsonValue::Str(variance.to_string())),
+            ("mean", JsonValue::Str(mean.to_canonical_string())),
+            ("total_paths", JsonValue::from_biguint(total_paths)),
+            ("variance", JsonValue::Str(variance.to_canonical_string())),
         ]));
     }
 
@@ -943,16 +940,19 @@ pub fn evaluate_fixture_v1(raw_text: &str, setup_sha256: &str) -> Result<JsonVal
             .iter()
             .map(|&sh| {
                 JsonValue::from_entries(vec![
-                    ("count", JsonValue::Int(shell_counts[sh])),
+                    ("count", JsonValue::from_biguint(shell_counts[sh].clone())),
                     ("label", JsonValue::Int(sh as i128)),
-                    ("mass", JsonValue::Str(shell_masses[sh].to_string())),
+                    (
+                        "mass",
+                        JsonValue::Str(shell_masses[sh].to_canonical_string()),
+                    ),
                 ])
             })
             .collect();
         cases_out.push(JsonValue::from_entries(vec![
             ("bins", JsonValue::Array(bins)),
             ("case", JsonValue::Str(format!("q4/{}", cname))),
-            ("total_paths", JsonValue::Int(total_paths)),
+            ("total_paths", JsonValue::from_biguint(total_paths)),
         ]));
     }
 
@@ -976,11 +976,11 @@ pub fn evaluate_fixture_v1(raw_text: &str, setup_sha256: &str) -> Result<JsonVal
             JsonValue::Array(vec![
                 JsonValue::from_entries(vec![
                     ("step", JsonValue::Int(4)),
-                    ("value", JsonValue::Str(tv4.to_string())),
+                    ("value", JsonValue::Str(tv4.to_canonical_string())),
                 ]),
                 JsonValue::from_entries(vec![
                     ("step", JsonValue::Int(10)),
-                    ("value", JsonValue::Str(tv10.to_string())),
+                    ("value", JsonValue::Str(tv10.to_canonical_string())),
                 ]),
             ]),
         ),
@@ -1013,7 +1013,7 @@ pub fn evaluate_full_state_v1(
         let full_states_json: Vec<JsonValue> = labelled
             .into_iter()
             .map(|(v, prev_a, cnt, m)| {
-                if cnt > 0 {
+                if !cnt.is_zero() {
                     reachable_states += 1;
                 }
                 let axis_val = match prev_a {
@@ -1021,9 +1021,9 @@ pub fn evaluate_full_state_v1(
                     None => JsonValue::Null,
                 };
                 JsonValue::from_entries(vec![
-                    ("count", JsonValue::Int(cnt)),
+                    ("count", JsonValue::from_biguint(cnt)),
                     ("incoming_axis", axis_val),
-                    ("mass", JsonValue::Str(m.to_string())),
+                    ("mass", JsonValue::Str(m.to_canonical_string())),
                     ("shell", JsonValue::Int(v.count_ones() as i128)),
                     ("vertex", JsonValue::Int(v as i128)),
                 ])
@@ -1034,9 +1034,12 @@ pub fn evaluate_full_state_v1(
             .iter()
             .map(|&sh| {
                 JsonValue::from_entries(vec![
-                    ("count", JsonValue::Int(shell_counts[sh])),
+                    ("count", JsonValue::from_biguint(shell_counts[sh].clone())),
                     ("label", JsonValue::Int(sh as i128)),
-                    ("mass", JsonValue::Str(shell_masses[sh].to_string())),
+                    (
+                        "mass",
+                        JsonValue::Str(shell_masses[sh].to_canonical_string()),
+                    ),
                 ])
             })
             .collect();
@@ -1045,7 +1048,7 @@ pub fn evaluate_full_state_v1(
             ("case", JsonValue::Str(format!("q4/{}", cname))),
             ("full_states", JsonValue::Array(full_states_json)),
             ("reachable_states", JsonValue::Int(reachable_states)),
-            ("total_paths", JsonValue::Int(total_paths)),
+            ("total_paths", JsonValue::from_biguint(total_paths)),
         ]));
     }
 
@@ -1071,11 +1074,11 @@ pub fn evaluate_full_state_v1(
             JsonValue::Array(vec![
                 JsonValue::from_entries(vec![
                     ("step", JsonValue::Int(4)),
-                    ("value", JsonValue::Str(tv4.to_string())),
+                    ("value", JsonValue::Str(tv4.to_canonical_string())),
                 ]),
                 JsonValue::from_entries(vec![
                     ("step", JsonValue::Int(10)),
-                    ("value", JsonValue::Str(tv10.to_string())),
+                    ("value", JsonValue::Str(tv10.to_canonical_string())),
                 ]),
             ]),
         ),
@@ -1127,6 +1130,7 @@ fn dumps_compact_ascii(val: &JsonValue) -> String {
             JsonValue::Bool(true) => out.push_str("true"),
             JsonValue::Bool(false) => out.push_str("false"),
             JsonValue::Int(n) => out.push_str(&n.to_string()),
+            JsonValue::BigInt(b) => out.push_str(&b.to_string()),
             JsonValue::Str(s) => out.push_str(&escape_json_ascii(s)),
             JsonValue::Array(items) => {
                 out.push('[');
@@ -1171,7 +1175,7 @@ fn validate_emp_state_json_value(
     allow_bool: bool,
 ) -> Result<(), String> {
     match val {
-        JsonValue::Int(_) => Ok(()),
+        JsonValue::Int(_) | JsonValue::BigInt(_) => Ok(()),
         JsonValue::Bool(b) => {
             if !allow_bool {
                 Err(format!(
@@ -1287,15 +1291,15 @@ fn validate_emp_history_list(
                     return Err(format!("{}.window: expected [start_cut, end_cut]", path));
                 }
                 let w0 = w_arr[0]
-                    .as_int()
+                    .as_bigint()
                     .ok_or_else(|| format!("{}.window[0]: expected integer", path))?;
                 let w1 = w_arr[1]
-                    .as_int()
+                    .as_bigint()
                     .ok_or_else(|| format!("{}.window[1]: expected integer", path))?;
                 if w0 > w1 {
                     return Err(format!("{}.window: start_cut > end_cut", path));
                 }
-                JsonValue::Array(vec![JsonValue::Int(w0), JsonValue::Int(w1)])
+                JsonValue::Array(vec![JsonValue::from_bigint(w0), JsonValue::from_bigint(w1)])
             }
         };
 
@@ -1521,7 +1525,7 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
     }
 
     let mut state_rows_obj = JsonValue::obj();
-    let mut train_probs: Vec<Option<Vec<Rational>>> = vec![None; n_states];
+    let mut train_probs: Vec<Option<Vec<BigRational>>> = vec![None; n_states];
 
     for (si, st) in ordered_states.iter().enumerate() {
         let exp_n = train_exp[si];
@@ -1547,12 +1551,13 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
             let mut probs = Vec::with_capacity(n_states);
             let mut tc_obj = JsonValue::obj();
             let mut tm_obj = JsonValue::obj();
+            let exp_bu = BigUint::from_u128(exp_n as u128);
             for (di, dst) in ordered_states.iter().enumerate() {
                 let cnt = train_trans[si][di];
-                let p = Rational::new(cnt, exp_n)?;
+                let p = BigRational::new(BigInt::from_i128(cnt), exp_bu.clone())?;
                 if cnt > 0 {
                     tc_obj.insert(dst.clone(), JsonValue::Int(cnt));
-                    tm_obj.insert(dst.clone(), JsonValue::Str(p.to_string()));
+                    tm_obj.insert(dst.clone(), JsonValue::Str(p.to_canonical_string()));
                 }
                 probs.push(p);
             }
@@ -1576,7 +1581,7 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
     let mut total_held_transitions = 0_i128;
     let mut supported_held_transitions = 0_i128;
     let mut undefined_held_transitions = 0_i128;
-    let mut brier_losses: Vec<Rational> = Vec::new();
+    let mut brier_losses: Vec<BigRational> = Vec::new();
     let mut encountered_undefined: BTreeSet<String> = BTreeSet::new();
 
     for rec in &held_norm {
@@ -1603,15 +1608,15 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
                     supported_held_transitions = supported_held_transitions
                         .checked_add(1)
                         .ok_or("supported_held_transitions overflow")?;
-                    let mut step_loss = Rational::ZERO;
+                    let mut step_loss = BigRational::zero();
                     for (k, pk) in row_p.iter().enumerate() {
                         let ind = if k == di {
-                            Rational::ONE
+                            BigRational::one()
                         } else {
-                            Rational::ZERO
+                            BigRational::zero()
                         };
-                        let diff = ind.checked_sub(*pk)?;
-                        step_loss = step_loss.checked_add(diff.checked_mul(diff)?)?;
+                        let diff = ind.sub_ref(pk);
+                        step_loss = step_loss.add_ref(&diff.mul_ref(&diff));
                     }
                     brier_losses.push(step_loss);
                 }
@@ -1619,7 +1624,7 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
         }
     }
 
-    let half = Rational::new(1, 2)?;
+    let half = BigRational::from_u64_ratio(1, 2)?;
     let mut per_state_obj = JsonValue::obj();
     for (si, st) in ordered_states.iter().enumerate() {
         let n_tr = train_exp[si];
@@ -1648,8 +1653,8 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
                 ]),
             );
         } else if n_ho == 0 {
-            let denom = n_tr.checked_mul(4).ok_or("variance bound denom overflow")?;
-            let var_b = Rational::new(1, denom)?;
+            let denom = BigUint::from_u128(n_tr as u128).mul_u32(4);
+            let var_b = BigRational::new(BigInt::one(), denom)?;
             per_state_obj.insert(
                 st.clone(),
                 JsonValue::from_entries(vec![
@@ -1660,7 +1665,7 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
                     ),
                     (
                         "max_sampling_variance_bound",
-                        JsonValue::Str(var_b.to_string()),
+                        JsonValue::Str(var_b.to_canonical_string()),
                     ),
                     ("row_status", JsonValue::Str("supported".to_string())),
                     ("state", JsonValue::Str(st.clone())),
@@ -1670,21 +1675,18 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
             );
         } else {
             let row_p = train_probs[si].as_ref().unwrap();
-            let mut l1 = Rational::ZERO;
+            let mut l1 = BigRational::zero();
+            let ho_bu = BigUint::from_u128(n_ho as u128);
             for (di, pk) in row_p.iter().enumerate() {
-                let ho_p = Rational::new(held_trans[si][di], n_ho)?;
-                let diff = ho_p.checked_sub(*pk)?;
-                let abs_d = if diff.num() < 0 {
-                    diff.checked_neg()?
-                } else {
-                    diff
-                };
-                l1 = l1.checked_add(abs_d)?;
+                let ho_p = BigRational::new(BigInt::from_i128(held_trans[si][di]), ho_bu.clone())?;
+                let abs_d = ho_p.sub_ref(pk).abs();
+                l1 = l1.add_ref(&abs_d);
             }
-            let tv_res = l1.checked_mul(half)?;
-            let tr_vb = Rational::new(1, n_tr.checked_mul(4).ok_or("variance denom overflow")?)?;
-            let ho_vb = Rational::new(1, n_ho.checked_mul(4).ok_or("variance denom overflow")?)?;
-            let var_b = tr_vb.checked_add(ho_vb)?;
+            let tv_res = l1.mul_ref(&half);
+            let tr_vb =
+                BigRational::new(BigInt::one(), BigUint::from_u128(n_tr as u128).mul_u32(4))?;
+            let ho_vb = BigRational::new(BigInt::one(), ho_bu.mul_u32(4))?;
+            let var_b = tr_vb.add_ref(&ho_vb);
             per_state_obj.insert(
                 st.clone(),
                 JsonValue::from_entries(vec![
@@ -1692,37 +1694,38 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
                     ("held_out_transition_counts", JsonValue::Object(ho_counts)),
                     (
                         "max_sampling_variance_bound",
-                        JsonValue::Str(var_b.to_string()),
+                        JsonValue::Str(var_b.to_canonical_string()),
                     ),
                     ("row_status", JsonValue::Str("supported".to_string())),
                     ("state", JsonValue::Str(st.clone())),
                     ("train_exposure_count", JsonValue::Int(n_tr)),
-                    ("tv_residual", JsonValue::Str(tv_res.to_string())),
+                    ("tv_residual", JsonValue::Str(tv_res.to_canonical_string())),
                 ]),
             );
         }
     }
 
     let (mean_brier_str, brier_var_str) = if supported_held_transitions > 0 {
-        let mut sum_b = Rational::ZERO;
+        let mut sum_b = BigRational::zero();
         for b in &brier_losses {
-            sum_b = sum_b.checked_add(*b)?;
+            sum_b = sum_b.add_ref(b);
         }
-        let mean_b = sum_b.checked_div(Rational::from_int(supported_held_transitions))?;
+        let mean_b = sum_b.checked_div(&BigRational::from_i128(supported_held_transitions))?;
         let var_s = if supported_held_transitions > 1 {
-            let mut sq_sum = Rational::ZERO;
+            let mut sq_sum = BigRational::zero();
             for b in &brier_losses {
-                let d = b.checked_sub(mean_b)?;
-                sq_sum = sq_sum.checked_add(d.checked_mul(d)?)?;
+                let d = b.sub_ref(&mean_b);
+                sq_sum = sq_sum.add_ref(&d.mul_ref(&d));
             }
-            let denom = supported_held_transitions
-                .checked_mul(supported_held_transitions - 1)
-                .ok_or("sample variance denominator overflow")?;
-            sq_sum.checked_div(Rational::from_int(denom))?.to_string()
+            let n_bi = BigInt::from_i128(supported_held_transitions);
+            let denom = n_bi.mul_ref(&BigInt::from_i128(supported_held_transitions - 1));
+            sq_sum
+                .checked_div(&BigRational::from_bigint(denom))?
+                .to_canonical_string()
         } else {
             "undefined".to_string()
         };
-        (mean_b.to_string(), var_s)
+        (mean_b.to_canonical_string(), var_s)
     } else {
         ("undefined".to_string(), "undefined".to_string())
     };
@@ -1840,6 +1843,7 @@ fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String>
 fn encode_typed_state_token(v: &JsonValue, support_kind: &str) -> Result<String, String> {
     match (support_kind, v) {
         ("int", JsonValue::Int(n)) => Ok(format!("i:{}", n)),
+        ("int", JsonValue::BigInt(b)) => Ok(format!("i:{}", b)),
         ("str", JsonValue::Str(s)) => Ok(format!("s:{}:{}", s.len(), s)),
         (expected, actual) => Err(format!(
             "state token {:?} violates declared support type '{}'",
@@ -2028,19 +2032,20 @@ fn evaluate_empirical_v1_legacy_support_type(
             ]));
         } else {
             let counts = &row_counts[state_key];
-            let mut sum_m = Rational::ZERO;
+            let mut sum_m = BigRational::zero();
             let mut trans_list = Vec::new();
+            let exp_bu = BigUint::from_u128(exposure as u128);
             for (tok_key, raw_val) in &ordered_support {
                 let cnt = counts.get(tok_key).copied().unwrap_or(0);
-                let mass = Rational::new(cnt, exposure)?;
-                sum_m = sum_m.checked_add(mass)?;
+                let mass = BigRational::new(BigInt::from_i128(cnt), exp_bu.clone())?;
+                sum_m = sum_m.add_ref(&mass);
                 trans_list.push(JsonValue::from_entries(vec![
                     ("count", JsonValue::Int(cnt)),
-                    ("mass", JsonValue::Str(mass.to_string())),
+                    ("mass", JsonValue::Str(mass.to_canonical_string())),
                     ("target", raw_val.clone()),
                 ]));
             }
-            if sum_m != Rational::ONE {
+            if sum_m != BigRational::one() {
                 return Err("internal empirical row normalization failure".to_string());
             }
             rows_json.push(JsonValue::from_entries(vec![
@@ -2114,10 +2119,10 @@ pub struct CompareRequest {
 #[derive(Clone, Debug)]
 pub struct ProducerLaw {
     pub producer: String,
-    /// Ordered map `"(<vertex>,<axis_or_null>)" -> exact Rational mass`
-    pub full_states: BTreeMap<(usize, Option<usize>), Rational>,
+    /// Ordered map `"(<vertex>,<axis_or_null>)" -> exact BigRational mass`
+    pub full_states: BTreeMap<(usize, Option<usize>), BigRational>,
     /// 5-bin Hamming shell masses `[s0, s1, s2, s3, s4]`
-    pub shells: [Rational; 5],
+    pub shells: [BigRational; 5],
     /// True ONLY when the artifact explicitly declares a shell-only observable/contract with zero full-state maps.
     pub declares_shell_only: bool,
 }
@@ -2352,8 +2357,8 @@ pub fn run_compare(req: &CompareRequest) -> Result<JsonValue, String> {
             return Err("full-state key domain mismatch between producers".to_string());
         }
         for key in all_keys {
-            let lv = left.full_states[&key];
-            let rv = right.full_states[&key];
+            let lv = &left.full_states[&key];
+            let rv = &right.full_states[&key];
             if lv != rv {
                 let label = match key.1 {
                     Some(a) => format!("({},{})", key.0, a),
@@ -2366,8 +2371,8 @@ pub fn run_compare(req: &CompareRequest) -> Result<JsonValue, String> {
                     ),
                     ("hamming_shell", JsonValue::Int(key.0.count_ones() as i128)),
                     ("label", JsonValue::Str(label)),
-                    ("left_mass", JsonValue::Str(lv.to_string())),
-                    ("right_mass", JsonValue::Str(rv.to_string())),
+                    ("left_mass", JsonValue::Str(lv.to_canonical_string())),
+                    ("right_mass", JsonValue::Str(rv.to_canonical_string())),
                     ("source_span", source_span_info.clone()),
                 ]));
                 break;
@@ -2397,8 +2402,14 @@ pub fn run_compare(req: &CompareRequest) -> Result<JsonValue, String> {
                     JsonValue::Str("hamming_shell_projection".to_string()),
                 ),
                 ("label", JsonValue::Int(sh as i128)),
-                ("left_mass", JsonValue::Str(left.shells[sh].to_string())),
-                ("right_mass", JsonValue::Str(right.shells[sh].to_string())),
+                (
+                    "left_mass",
+                    JsonValue::Str(left.shells[sh].to_canonical_string()),
+                ),
+                (
+                    "right_mass",
+                    JsonValue::Str(right.shells[sh].to_canonical_string()),
+                ),
                 ("source_span", source_span_info.clone()),
             ]));
             break;
@@ -2474,7 +2485,7 @@ fn parse_state_label_str(raw: &str) -> Result<(usize, Option<usize>), String> {
     Ok((v, prev_a))
 }
 
-fn parse_json_state_entry(s: &JsonValue) -> Result<((usize, Option<usize>), Rational), String> {
+fn parse_json_state_entry(s: &JsonValue) -> Result<((usize, Option<usize>), BigRational), String> {
     let key = if let Some(v_val) = s.get("vertex") {
         let v = v_val.as_int().ok_or("state 'vertex' must be integer")?;
         if !(0..=15).contains(&v) {
@@ -2542,12 +2553,12 @@ fn parse_json_state_entry(s: &JsonValue) -> Result<((usize, Option<usize>), Rati
         }
     }
 
-    let m = Rational::parse(
+    let m = BigRational::parse_relaxed(
         s.get("mass")
             .and_then(JsonValue::as_str)
             .ok_or("state missing rational mass string")?,
     )?;
-    if m < Rational::ZERO {
+    if m.is_negative() {
         return Err("negative state probability mass rejected".to_string());
     }
     Ok((key, m))
@@ -2579,8 +2590,8 @@ fn extract_shell_index_from_bin(b: &JsonValue) -> Result<usize, String> {
 }
 
 fn validate_probability_law(
-    full_states: &BTreeMap<(usize, Option<usize>), Rational>,
-    shells: &[Rational; 5],
+    full_states: &BTreeMap<(usize, Option<usize>), BigRational>,
+    shells: &[BigRational; 5],
     seen_shells: &[bool; 5],
     expected_steps: Option<usize>,
     declares_shell_only: bool,
@@ -2592,14 +2603,14 @@ fn validate_probability_law(
             source_desc
         ));
     }
-    let mut sum_shells = Rational::ZERO;
-    for (sh, &m) in shells.iter().enumerate() {
-        if m < Rational::ZERO {
+    let mut sum_shells = BigRational::zero();
+    for (sh, m) in shells.iter().enumerate() {
+        if m.is_negative() {
             return Err(format!("{} has negative mass at shell {}", source_desc, sh));
         }
-        sum_shells = sum_shells.checked_add(m)?;
+        sum_shells = sum_shells.add_ref(m);
     }
-    if sum_shells != Rational::ONE {
+    if sum_shells != BigRational::one() {
         return Err(format!(
             "{} shell masses sum to {}, expected 1",
             source_desc, sum_shells
@@ -2671,20 +2682,20 @@ fn validate_probability_law(
     }
 
     // Enforce state non-negativity, unit sum, and exact state-to-shell projection consistency!
-    let mut sum_states = Rational::ZERO;
-    let mut projected_shells = [Rational::ZERO; 5];
-    for (&(v, _), &m) in full_states {
-        if m < Rational::ZERO {
+    let mut sum_states = BigRational::zero();
+    let mut projected_shells: [BigRational; 5] = std::array::from_fn(|_| BigRational::zero());
+    for (&(v, _), m) in full_states {
+        if m.is_negative() {
             return Err(format!(
                 "{} contains negative state probability mass",
                 source_desc
             ));
         }
-        sum_states = sum_states.checked_add(m)?;
+        sum_states = sum_states.add_ref(m);
         let h = v.count_ones() as usize;
-        projected_shells[h] = projected_shells[h].checked_add(m)?;
+        projected_shells[h] = projected_shells[h].add_ref(m);
     }
-    if sum_states != Rational::ONE {
+    if sum_states != BigRational::one() {
         return Err(format!(
             "{} full-state distribution sums to {}, expected 1",
             source_desc, sum_states
@@ -2813,8 +2824,8 @@ fn load_producer_law(
                     let m_str = v_val
                         .as_str()
                         .ok_or("state map value must be rational mass string")?;
-                    let m = Rational::parse(m_str)?;
-                    if m < Rational::ZERO {
+                    let m = BigRational::parse_relaxed(m_str)?;
+                    if m.is_negative() {
                         return Err("negative state probability mass rejected".to_string());
                     }
                     if full_states.insert(key, m).is_some() {
@@ -2855,7 +2866,7 @@ fn load_producer_law(
                 )
             })?;
 
-        let mut shells = [Rational::ZERO; 5];
+        let mut shells: [BigRational; 5] = std::array::from_fn(|_| BigRational::zero());
         let mut seen_shells = [false; 5];
         if let Some(b_arr) = bins_val.as_array() {
             for b in b_arr {
@@ -2867,12 +2878,12 @@ fn load_producer_law(
                         path.display()
                     ));
                 }
-                let m = Rational::parse(
+                let m = BigRational::parse_relaxed(
                     b.get("mass")
                         .and_then(JsonValue::as_str)
                         .ok_or("shell bin missing rational mass string")?,
                 )?;
-                if m < Rational::ZERO {
+                if m.is_negative() {
                     return Err("negative shell mass rejected".to_string());
                 }
                 shells[sh] = m;
@@ -2900,12 +2911,12 @@ fn load_producer_law(
                         path.display()
                     ));
                 }
-                let m = Rational::parse(
+                let m = BigRational::parse_relaxed(
                     v_val
                         .as_str()
                         .ok_or("shell map value must be rational mass string")?,
                 )?;
-                if m < Rational::ZERO {
+                if m.is_negative() {
                     return Err("negative shell mass rejected".to_string());
                 }
                 shells[sh] = m;
@@ -2945,7 +2956,7 @@ fn parse_dec_markov_stdout(
     expected_steps: Option<usize>,
 ) -> Result<ProducerLaw, String> {
     let mut full_states = BTreeMap::new();
-    let mut shells = [Rational::ZERO; 5];
+    let mut shells: [BigRational; 5] = std::array::from_fn(|_| BigRational::zero());
     let mut seen_shells = [false; 5];
     for line in text.lines() {
         let line = line.trim();
@@ -2976,8 +2987,8 @@ fn parse_dec_markov_stdout(
                 }
                 Some(a)
             };
-            let m = Rational::parse(mass_str)?;
-            if m < Rational::ZERO {
+            let m = BigRational::parse_relaxed(mass_str)?;
+            if m.is_negative() {
                 return Err("negative native state mass".to_string());
             }
             if full_states.insert((v, prev_a), m).is_some() {
@@ -3002,8 +3013,8 @@ fn parse_dec_markov_stdout(
                     h, source_desc
                 ));
             }
-            let m = Rational::parse(mass_str)?;
-            if m < Rational::ZERO {
+            let m = BigRational::parse_relaxed(mass_str)?;
+            if m.is_negative() {
                 return Err("negative native shell mass".to_string());
             }
             shells[h] = m;

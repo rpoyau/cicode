@@ -160,7 +160,7 @@ pub fn emit_with_catalog(
         let (_, op) = catalog
             .resolve_lowering(&scope.name, setup, metric)
             .map_err(|_| format!("line {}: unbound metric '{metric}' for {setup}", step.line))?;
-        if !crate::is_valid_dec_ident(&op) {
+        if !crate::is_valid_dec_ident(&op) || crate::is_reserved_adapter_symbol(&op) {
             return Err(format!(
                 "line {}: invalid D.E.C. operation identifier '{}' in dec-native-manual catalog",
                 step.line, op

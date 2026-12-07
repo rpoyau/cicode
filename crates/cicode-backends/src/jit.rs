@@ -136,14 +136,14 @@ fn stmts_have_foundation_null(stmts: &[Stmt]) -> bool {
     false
 }
 
-fn is_reserved_cicode_ident(name: &str) -> bool {
-    name.starts_with("__cicode_") || name.starts_with("__Cicode") || name == "_cicode_parse_cli_arg"
+pub fn is_reserved_cicode_ident(name: &str) -> bool {
+    name.starts_with("_cicode_") || name.starts_with("__cicode_") || name.starts_with("__Cicode")
 }
 
 fn check_no_reserved_ident(name: &str) -> Result<(), String> {
     if is_reserved_cicode_ident(name) {
         return Err(format!(
-            "reserved internal identifier '{}' starting with '__cicode_' / '__Cicode' is forbidden in dec-pure lowering",
+            "reserved internal identifier '{}' starting with '_cicode_' / '__cicode_' / '__Cicode' is forbidden in dec-pure lowering",
             name
         ));
     }
@@ -1049,6 +1049,12 @@ fn lower_pure_step_stmts(
 
                 let mut yielded_in_body = BTreeSet::new();
                 collect_non_diverging_yields(body, &mut yielded_in_body);
+                if yielded_in_body.contains(var) {
+                    return Err(format!(
+                        "line {}: 'for each' loop variable '{}' collides with yielded accumulator",
+                        line, var
+                    ));
+                }
                 let mutated_prebound: Vec<String> = yielded_in_body
                     .iter()
                     .filter(|v| var_types.contains_key(*v))
@@ -1139,15 +1145,12 @@ fn lower_pure_step_stmts(
                         }
                     }
                 }
-                let mentions_utv = user_target_var
-                    .as_ref()
-                    .is_some_and(|utv| body_mentions_ident(body, utv));
-                let explicit_acc_mode = pre_bound || mentions_utv;
+                let explicit_acc_mode = pre_bound;
 
                 if let Some(utv) = &user_target_var {
                     if !explicit_acc_mode && !is_implicit_additive_fold_body(body, utv) {
                         return Err(format!(
-                            "line {}: 'for each' accumulator '{}' must be initialized before multi-statement or conditional loop body in dec-pure",
+                            "line {}: 'for each' accumulator '{}' must be initialized before multi-clause, multi-statement, self-referential, or conditional loop body in dec-pure",
                             line, utv
                         ));
                     }
@@ -1505,8 +1508,12 @@ fn is_implicit_additive_fold_body(stmts: &[Stmt], target_var: &str) -> bool {
     let Some((_, last_cl)) = clauses.last() else {
         return false;
     };
-    !matches!(last_cl.verb.as_str(), "verify" | "check" | "require")
-        && last_cl.yields.last().is_some_and(|b| b.name == target_var)
+    clauses[..clauses.len() - 1].iter().all(|(_, cl)| {
+        matches!(cl.verb.as_str(), "verify" | "check" | "require") && cl.yields.is_empty()
+    }) && !matches!(last_cl.verb.as_str(), "verify" | "check" | "require")
+        && last_cl.yields.len() == 1
+        && last_cl.yields[0].name == target_var
+        && !body_mentions_ident(stmts, target_var)
 }
 
 fn body_mentions_ident(stmts: &[Stmt], target: &str) -> bool {
