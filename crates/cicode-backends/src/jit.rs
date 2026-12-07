@@ -1269,7 +1269,7 @@ struct AdmittedUnitRecord {
     prepared: PreparedUnit,
     work_dir: PathBuf,
     manifest_path: PathBuf,
-    emitted_ready_in_session: bool,
+    emitted_code_sha256: Option<String>,
 }
 
 pub struct JitSession {
@@ -1295,13 +1295,44 @@ impl JitSession {
         let seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
         let process_id = std::process::id();
         let session_id = format!("cicode-jit-pid{}-s{}", process_id, seq);
+        let zero_sha = "0".repeat(64);
 
         // 1. Validate `--evidence` destination writability upfront (`evidence / evidence_io`, exit 73).
         if let Some(ep) = &config.evidence_path {
             validate_evidence_destination(ep)?;
         }
 
-        // 2. Resolve and probe live `dec jit` backend capability (never fall back to AOT!).
+        // 2. Validate optional default target if explicitly configured.
+        if let Some(t) = config.default_target {
+            if !t.is_jit_executable() {
+                let err = JitError {
+                    phase: "admit".to_string(),
+                    code: "unsupported_target".to_string(),
+                    exit_code: 66,
+                    message: format!(
+                        "target '{}' is not a native JIT executable target",
+                        t.as_str()
+                    ),
+                };
+                if let Some(ep) = &config.evidence_path {
+                    let hint_sha = resolve_dec_bin(config.dec_bin.as_deref())
+                        .and_then(|p| fs::read(p).ok())
+                        .map(|b| sha256_hex(&b))
+                        .unwrap_or_else(|| zero_sha.clone());
+                    write_early_failure_stream(
+                        ep,
+                        &session_id,
+                        process_id,
+                        &hint_sha,
+                        &hint_sha,
+                        &err,
+                    )?;
+                }
+                return Err(err);
+            }
+        }
+
+        // 3. Resolve and probe live `dec jit` backend capability (never fall back to AOT!).
         let Some(dec_bin) = resolve_dec_bin(config.dec_bin.as_deref()) else {
             let err = JitError {
                 phase: "dispatch".to_string(),
@@ -1311,14 +1342,14 @@ impl JitSession {
                     .to_string(),
             };
             if let Some(ep) = &config.evidence_path {
-                let _ = write_early_failure_stream(
+                write_early_failure_stream(
                     ep,
                     &session_id,
                     process_id,
-                    &"0".repeat(64),
-                    &"0".repeat(64),
+                    &zero_sha,
+                    &zero_sha,
                     &err,
-                );
+                )?;
             }
             return Err(err);
         };
@@ -1331,24 +1362,40 @@ impl JitSession {
                 message: format!("JIT backend binary does not exist: {}", dec_bin.display()),
             };
             if let Some(ep) = &config.evidence_path {
-                let _ = write_early_failure_stream(
+                write_early_failure_stream(
                     ep,
                     &session_id,
                     process_id,
-                    &"0".repeat(64),
-                    &"0".repeat(64),
+                    &zero_sha,
+                    &zero_sha,
                     &err,
-                );
+                )?;
             }
             return Err(err);
         }
 
-        let compiler_bytes = fs::read(&dec_bin).map_err(|e| JitError {
-            phase: "dispatch".to_string(),
-            code: "dispatch_unavailable".to_string(),
-            exit_code: 70,
-            message: format!("cannot read JIT backend {}: {}", dec_bin.display(), e),
-        })?;
+        let compiler_bytes = match fs::read(&dec_bin) {
+            Ok(b) => b,
+            Err(e) => {
+                let err = JitError {
+                    phase: "dispatch".to_string(),
+                    code: "dispatch_unavailable".to_string(),
+                    exit_code: 70,
+                    message: format!("cannot read JIT backend {}: {}", dec_bin.display(), e),
+                };
+                if let Some(ep) = &config.evidence_path {
+                    write_early_failure_stream(
+                        ep,
+                        &session_id,
+                        process_id,
+                        &zero_sha,
+                        &zero_sha,
+                        &err,
+                    )?;
+                }
+                return Err(err);
+            }
+        };
         let compiler_sha256 = sha256_hex(&compiler_bytes);
 
         let probe = Command::new(&dec_bin).arg("jit").output();
@@ -1370,28 +1417,41 @@ impl JitSession {
                 ),
             };
             if let Some(ep) = &config.evidence_path {
-                let _ = write_early_failure_stream(
+                write_early_failure_stream(
                     ep,
                     &session_id,
                     process_id,
                     &compiler_sha256,
                     &compiler_sha256,
                     &err,
-                );
+                )?;
             }
             return Err(err);
         }
 
-        fs::create_dir_all(&config.cache_dir).map_err(|e| JitError {
-            phase: "materialize".to_string(),
-            code: "materialization_failed".to_string(),
-            exit_code: 70,
-            message: format!(
-                "failed to create JIT cache directory {}: {}",
-                config.cache_dir.display(),
-                e
-            ),
-        })?;
+        if let Err(e) = fs::create_dir_all(&config.cache_dir) {
+            let err = JitError {
+                phase: "materialize".to_string(),
+                code: "materialization_failed".to_string(),
+                exit_code: 70,
+                message: format!(
+                    "failed to create JIT cache directory {}: {}",
+                    config.cache_dir.display(),
+                    e
+                ),
+            };
+            if let Some(ep) = &config.evidence_path {
+                write_early_failure_stream(
+                    ep,
+                    &session_id,
+                    process_id,
+                    &compiler_sha256,
+                    &compiler_sha256,
+                    &err,
+                )?;
+            }
+            return Err(err);
+        }
 
         let aod_root = resolve_aod_root(config.aod_root.as_deref());
         Ok(Self {
@@ -1421,6 +1481,20 @@ impl JitSession {
         self.closed
     }
 
+    pub fn fail_invalid_handle(&mut self, message: impl Into<String>) -> JitError {
+        let bad_call = self.last_call_id + 1;
+        let err = JitError {
+            phase: "dispatch".to_string(),
+            code: "invalid_handle".to_string(),
+            exit_code: 66,
+            message: message.into(),
+        };
+        if !self.closed {
+            self.record_terminal_failure(&err, None, Some(bad_call));
+        }
+        err
+    }
+
     pub fn admit(&mut self, ci_path: &Path) -> Result<JitUnitHandle, JitError> {
         let req = JitAdmitRequest::new(ci_path);
         self.admit_with_options(&req)
@@ -1440,6 +1514,22 @@ impl JitSession {
         }
 
         let effective_target = req.target.or(self.config.default_target);
+        if let Some(t) = effective_target {
+            if !t.is_jit_executable() {
+                let err = JitError {
+                    phase: "admit".to_string(),
+                    code: "unsupported_target".to_string(),
+                    exit_code: 66,
+                    message: format!(
+                        "target '{}' is not a native JIT executable target",
+                        t.as_str()
+                    ),
+                };
+                self.record_terminal_failure(&err, None, None);
+                return Err(err);
+            }
+        }
+
         let prepared = match prepare_unit(
             &req.ci_path,
             self.config.lex_dir.as_deref(),
@@ -1475,37 +1565,39 @@ impl JitSession {
 
         // Stage `main.dec` and local `.dec` adapters idempotently inside the content-addressed unit slot.
         if !work_dir.join("main.dec").is_file() {
-            fs::create_dir_all(&work_dir).map_err(|e| JitError {
-                phase: "materialize".to_string(),
-                code: "materialization_failed".to_string(),
-                exit_code: 70,
-                message: format!("failed to prepare cache slot {}: {}", work_dir.display(), e),
-            })?;
-            for (rel_name, (_, bytes, _)) in &prepared.local_dec_files {
-                let dst = work_dir.join(rel_name);
-                if let Some(p) = dst.parent() {
-                    let _ = fs::create_dir_all(p);
+            let pid = self.process_id;
+            let stage_res: Result<(), String> = (|| {
+                fs::create_dir_all(&work_dir).map_err(|e| {
+                    format!("failed to prepare cache slot {}: {}", work_dir.display(), e)
+                })?;
+                for (rel_name, (_, bytes, _)) in &prepared.local_dec_files {
+                    let dst = work_dir.join(rel_name);
+                    if let Some(p) = dst.parent() {
+                        fs::create_dir_all(p).map_err(|e| {
+                            format!("failed to prepare adapter dir {}: {}", p.display(), e)
+                        })?;
+                    }
+                    fs::write(&dst, bytes).map_err(|e| {
+                        format!("failed to stage adapter {}: {}", dst.display(), e)
+                    })?;
                 }
-                fs::write(&dst, bytes).map_err(|e| JitError {
+                let tmp_dec = work_dir.join(format!(".tmp-main-{}.dec", pid));
+                fs::write(&tmp_dec, prepared.dec_source.as_bytes())
+                    .map_err(|e| format!("failed to stage main.dec: {}", e))?;
+                fs::rename(&tmp_dec, work_dir.join("main.dec"))
+                    .map_err(|e| format!("failed to publish staged main.dec: {}", e))?;
+                Ok(())
+            })();
+            if let Err(msg) = stage_res {
+                let err = JitError {
                     phase: "materialize".to_string(),
                     code: "materialization_failed".to_string(),
                     exit_code: 70,
-                    message: format!("failed to stage adapter {}: {}", dst.display(), e),
-                })?;
+                    message: msg,
+                };
+                self.record_terminal_failure(&err, Some(&unit_id), None);
+                return Err(err);
             }
-            let tmp_dec = work_dir.join(format!(".tmp-main-{}.dec", self.process_id));
-            fs::write(&tmp_dec, prepared.dec_source.as_bytes()).map_err(|e| JitError {
-                phase: "materialize".to_string(),
-                code: "materialization_failed".to_string(),
-                exit_code: 70,
-                message: format!("failed to stage main.dec: {}", e),
-            })?;
-            fs::rename(&tmp_dec, work_dir.join("main.dec")).map_err(|e| JitError {
-                phase: "materialize".to_string(),
-                code: "materialization_failed".to_string(),
-                exit_code: 70,
-                message: format!("failed to publish staged main.dec: {}", e),
-            })?;
         }
 
         let scope_name = prepared.scope_name.clone();
@@ -1515,7 +1607,7 @@ impl JitSession {
                 prepared,
                 work_dir,
                 manifest_path,
-                emitted_ready_in_session: false,
+                emitted_code_sha256: None,
             });
 
         Ok(JitUnitHandle {
@@ -1558,7 +1650,9 @@ impl JitSession {
 
         let unit_id = handle.unit_id.clone();
         let cached_manifest = load_cached_manifest(&self.units[&unit_id].manifest_path);
-        let cache_status = if cached_manifest.is_some() {
+        let cache_status = if cached_manifest.is_some()
+            || self.units[&unit_id].emitted_code_sha256.is_some()
+        {
             "hit".to_string()
         } else {
             "miss".to_string()
@@ -1611,6 +1705,7 @@ impl JitSession {
             .first()
             .and_then(|r| r.get("runtime_sha256"))
             .and_then(JsonValue::as_str)
+            .filter(|s| is_sha256_hex(s))
         {
             self.runtime_sha256 = rt_sha.to_string();
         }
@@ -1635,7 +1730,17 @@ impl JitSession {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("runtime_trap")
                 .to_string();
-            let exit_code = out.status.code().unwrap_or(74);
+            let exit_code = canonical_failure_exit_code(&phase, &code, out.status.code());
+            let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let message = if !stderr_msg.is_empty() {
+                stderr_msg
+            } else {
+                fail_row
+                    .get("message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("dec jit reported failure")
+                    .to_string()
+            };
 
             // If `dec jit` entered native code before trapping (`phase == "execute"`), record `compiled`/`ready`/`entered` first!
             if phase == "execute" {
@@ -1643,120 +1748,213 @@ impl JitSession {
                     .iter()
                     .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("compiled"))
                 {
-                    self.ensure_compiled_and_ready_emitted(&unit_id, comp_row, &cache_status)?;
-                    let call_id = self.last_call_id + 1;
-                    self.last_call_id = call_id;
-                    self.entry_count += 1;
-                    let code_sha = comp_row
+                    if let Some(code_sha) = comp_row
                         .get("code_sha256")
                         .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    self.push_entered_event(&unit_id, call_id, &code_sha, dec_sub_pid, &cache_status);
-                    let err = JitError {
-                        phase,
-                        code,
-                        exit_code,
-                        message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                    };
-                    self.record_terminal_failure(&err, Some(&unit_id), Some(call_id));
-                    return Err(err);
+                        .filter(|s| is_sha256_hex(s))
+                    {
+                        let code_sha = code_sha.to_string();
+                        self.ensure_compiled_and_ready_emitted(&unit_id, comp_row, &cache_status)?;
+                        let call_id = self.last_call_id + 1;
+                        self.last_call_id = call_id;
+                        self.entry_count += 1;
+                        self.push_entered_event(
+                            &unit_id,
+                            call_id,
+                            &code_sha,
+                            dec_sub_pid,
+                            &cache_status,
+                        );
+                        let err = JitError {
+                            phase,
+                            code,
+                            exit_code,
+                            message,
+                        };
+                        self.record_terminal_failure(&err, Some(&unit_id), Some(call_id));
+                        return Err(err);
+                    }
                 }
+                let corrupt_err = JitError {
+                    phase: "evidence".to_string(),
+                    code: "evidence_io".to_string(),
+                    exit_code: 73,
+                    message: format!("execute failure sub-witness missing valid compiled event: {}", message),
+                };
+                self.record_terminal_failure(&corrupt_err, Some(&unit_id), None);
+                return Err(corrupt_err);
             }
             let err = JitError {
                 phase,
                 code,
                 exit_code,
-                message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                message,
             };
             self.record_terminal_failure(&err, Some(&unit_id), None);
             return Err(err);
         }
 
         if !out.status.success() {
+            let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let comp_opt = sub_rows
+                .iter()
+                .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("compiled"));
+            let ent_ok = sub_rows.iter().any(|r| {
+                r.get("event").and_then(JsonValue::as_str) == Some("entered")
+                    && r.get("actual_backend").and_then(JsonValue::as_str) == Some("jit")
+            });
+            if let Some(comp_row) = comp_opt {
+                if let Some(code_sha) = comp_row
+                    .get("code_sha256")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| is_sha256_hex(s))
+                {
+                    if ent_ok {
+                        let code_sha = code_sha.to_string();
+                        self.ensure_compiled_and_ready_emitted(&unit_id, comp_row, &cache_status)?;
+                        let call_id = self.last_call_id + 1;
+                        self.last_call_id = call_id;
+                        self.entry_count += 1;
+                        self.push_entered_event(
+                            &unit_id,
+                            call_id,
+                            &code_sha,
+                            dec_sub_pid,
+                            &cache_status,
+                        );
+                        let err = JitError {
+                            phase: "execute".to_string(),
+                            code: "runtime_trap".to_string(),
+                            exit_code: 74,
+                            message: stderr_msg,
+                        };
+                        self.record_terminal_failure(&err, Some(&unit_id), Some(call_id));
+                        return Err(err);
+                    }
+                }
+            }
             let err = JitError {
-                phase: "execute".to_string(),
-                code: "runtime_trap".to_string(),
-                exit_code: out.status.code().unwrap_or(74),
-                message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                phase: "dispatch".to_string(),
+                code: "dispatch_unavailable".to_string(),
+                exit_code: 70,
+                message: if stderr_msg.is_empty() {
+                    format!("dec jit exited with status {:?}", out.status.code())
+                } else {
+                    stderr_msg
+                },
             };
             self.record_terminal_failure(&err, Some(&unit_id), None);
             return Err(err);
         }
 
-        let comp_row = sub_rows
+        let Some(comp_row) = sub_rows
             .iter()
             .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("compiled"))
-            .ok_or_else(|| JitError {
+        else {
+            let err = JitError {
                 phase: "materialize".to_string(),
                 code: "materialization_failed".to_string(),
                 exit_code: 70,
                 message: "dec jit omitted compiled event".to_string(),
-            })?;
-        let ent_row = sub_rows
-            .iter()
-            .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("entered"))
-            .ok_or_else(|| JitError {
-                phase: "dispatch".to_string(),
-                code: "dispatch_unavailable".to_string(),
-                exit_code: 70,
-                message: "dec jit omitted native entered event".to_string(),
-            })?;
-        if ent_row.get("actual_backend").and_then(JsonValue::as_str) != Some("jit") {
-            return Err(JitError {
-                phase: "dispatch".to_string(),
-                code: "dispatch_unavailable".to_string(),
-                exit_code: 70,
-                message: "backend did not execute via native jit".to_string(),
-            });
-        }
-        let ret_row = sub_rows
-            .iter()
-            .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("returned"))
-            .ok_or_else(|| JitError {
-                phase: "execute".to_string(),
-                code: "runtime_trap".to_string(),
-                exit_code: 74,
-                message: "dec jit omitted returned event".to_string(),
-            })?;
+            };
+            self.record_terminal_failure(&err, Some(&unit_id), None);
+            return Err(err);
+        };
 
-        let code_sha256 = comp_row
+        let Some(code_sha256) = comp_row
             .get("code_sha256")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| JitError {
+            .filter(|s| is_sha256_hex(s))
+            .map(ToString::to_string)
+        else {
+            let err = JitError {
                 phase: "materialize".to_string(),
                 code: "materialization_failed".to_string(),
                 exit_code: 70,
                 message: "missing native code_sha256".to_string(),
-            })?
-            .to_string();
+            };
+            self.record_terminal_failure(&err, Some(&unit_id), None);
+            return Err(err);
+        };
+
+        // Verify deterministic `code_sha256` on warm cache hit (both on-disk manifest and in-session record)!
+        let expected_warm_sha = cached_manifest
+            .as_ref()
+            .and_then(|m| m.get("code_sha256"))
+            .and_then(JsonValue::as_str)
+            .map(ToString::to_string)
+            .or_else(|| self.units[&unit_id].emitted_code_sha256.clone());
+        if let Some(prev_code_sha) = expected_warm_sha {
+            if prev_code_sha != code_sha256 {
+                let err = JitError {
+                    phase: "materialize".to_string(),
+                    code: "materialization_failed".to_string(),
+                    exit_code: 70,
+                    message: format!(
+                        "non-deterministic JIT code_sha256 on warm cache hit ({} != {})",
+                        prev_code_sha, code_sha256
+                    ),
+                };
+                self.record_terminal_failure(&err, Some(&unit_id), None);
+                return Err(err);
+            }
+        }
+
+        let Some(ent_row) = sub_rows
+            .iter()
+            .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("entered"))
+        else {
+            let err = JitError {
+                phase: "dispatch".to_string(),
+                code: "dispatch_unavailable".to_string(),
+                exit_code: 70,
+                message: "dec jit omitted native entered event".to_string(),
+            };
+            self.record_terminal_failure(&err, Some(&unit_id), None);
+            return Err(err);
+        };
+        if ent_row.get("actual_backend").and_then(JsonValue::as_str) != Some("jit") {
+            let err = JitError {
+                phase: "dispatch".to_string(),
+                code: "dispatch_unavailable".to_string(),
+                exit_code: 70,
+                message: "backend did not execute via native jit".to_string(),
+            };
+            self.record_terminal_failure(&err, Some(&unit_id), None);
+            return Err(err);
+        }
+
+        let Some(ret_row) = sub_rows
+            .iter()
+            .find(|r| r.get("event").and_then(JsonValue::as_str) == Some("returned"))
+        else {
+            self.ensure_compiled_and_ready_emitted(&unit_id, comp_row, &cache_status)?;
+            let call_id = self.last_call_id + 1;
+            self.last_call_id = call_id;
+            self.entry_count += 1;
+            self.push_entered_event(&unit_id, call_id, &code_sha256, dec_sub_pid, &cache_status);
+            let err = JitError {
+                phase: "execute".to_string(),
+                code: "runtime_trap".to_string(),
+                exit_code: 74,
+                message: "dec jit omitted returned event".to_string(),
+            };
+            self.record_terminal_failure(&err, Some(&unit_id), Some(call_id));
+            return Err(err);
+        };
+
         let entry_symbol = comp_row
             .get("entry")
             .and_then(JsonValue::as_str)
             .unwrap_or("main")
             .to_string();
-        let return_value = ret_row.get("value").cloned().unwrap_or(JsonValue::Null);
+        let return_value = ret_row.get("value").cloned().unwrap_or_else(|| {
+            JsonValue::from_entries(vec![("kind", JsonValue::Str("unit".to_string()))])
+        });
 
-        // Verify deterministic `code_sha256` on warm cache hit, or persist manifest on cold cache miss!
-        if let Some(prev_manifest) = &cached_manifest {
-            if let Some(prev_code_sha) = prev_manifest
-                .get("code_sha256")
-                .and_then(JsonValue::as_str)
-            {
-                if prev_code_sha != code_sha256 {
-                    return Err(JitError {
-                        phase: "materialize".to_string(),
-                        code: "materialization_failed".to_string(),
-                        exit_code: 70,
-                        message: format!(
-                            "non-deterministic JIT code_sha256 on warm cache hit ({} != {})",
-                            prev_code_sha, code_sha256
-                        ),
-                    });
-                }
-            }
-        } else {
-            let manifest_doc = build_cache_manifest_json(&self.units[&unit_id].prepared, &unit_id, comp_row);
+        if cached_manifest.is_none() {
+            let manifest_doc =
+                build_cache_manifest_json(&self.units[&unit_id].prepared, &unit_id, comp_row);
             let mpath = &self.units[&unit_id].manifest_path;
             let tmp_m = mpath.with_extension(format!("tmp-{}", self.process_id));
             if fs::write(&tmp_m, format!("{}\n", manifest_doc.to_pretty_string())).is_ok() {
@@ -1826,8 +2024,7 @@ impl JitSession {
         comp_row: &JsonValue,
         cache_status: &str,
     ) -> Result<(), JitError> {
-        let already = self.units[unit_id].emitted_ready_in_session;
-        if already {
+        if self.units[unit_id].emitted_code_sha256.is_some() {
             return Ok(());
         }
         let prep = &self.units[unit_id].prepared;
@@ -1919,7 +2116,7 @@ impl JitSession {
                 JsonValue::Str(self.session_id.clone()),
             ),
             ("cicode_unit_id", JsonValue::Str(unit_id.to_string())),
-            ("code_sha256", JsonValue::Str(code_sha)),
+            ("code_sha256", JsonValue::Str(code_sha.clone())),
             ("event", JsonValue::Str("ready".to_string())),
             ("process_id", JsonValue::Int(self.process_id as i128)),
             ("run_id", JsonValue::Str(self.session_id.clone())),
@@ -1932,7 +2129,7 @@ impl JitSession {
         self.mid_events.push(compiled_ev);
         self.mid_events.push(ready_ev);
         if let Some(u) = self.units.get_mut(unit_id) {
-            u.emitted_ready_in_session = true;
+            u.emitted_code_sha256 = Some(code_sha);
         }
         Ok(())
     }
@@ -1985,31 +2182,8 @@ impl JitSession {
         call_id: Option<u64>,
     ) {
         self.failure_exit = Some(err.exit_code);
-        let mut fields = vec![
-            ("acceptance_id", JsonValue::Str("JIT".to_string())),
-            (
-                "cicode_acceptance_id",
-                JsonValue::Str("CICODE_JIT".to_string()),
-            ),
-            (
-                "cicode_session_id",
-                JsonValue::Str(self.session_id.clone()),
-            ),
-            ("code", JsonValue::Str(err.code.clone())),
-            ("event", JsonValue::Str("failure".to_string())),
-            ("message", JsonValue::Str(err.message.clone())),
-            ("phase", JsonValue::Str(err.phase.clone())),
-            ("run_id", JsonValue::Str(self.session_id.clone())),
-            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
-            ("seq", JsonValue::Int(0)),
-        ];
-        if let Some(uid) = unit_id {
-            fields.push(("unit_id", JsonValue::Str(uid.to_string())));
-        }
-        if let Some(cid) = call_id {
-            fields.push(("call_id", JsonValue::Int(cid as i128)));
-        }
-        self.mid_events.push(JsonValue::from_entries(fields));
+        self.mid_events
+            .push(build_failure_event(&self.session_id, err, unit_id, call_id));
         if let Some(ep) = self.config.evidence_path.clone() {
             if !self.evidence_flushed {
                 let _ = self.flush_evidence_stream(&ep);
@@ -2019,71 +2193,166 @@ impl JitSession {
     }
 
     fn flush_evidence_stream(&self, dest: &Path) -> Result<(), JitError> {
-        let mut all_rows = Vec::with_capacity(self.mid_events.len() + 2);
-        all_rows.push(JsonValue::from_entries(vec![
-            ("acceptance_id", JsonValue::Str("JIT".to_string())),
-            (
-                "cicode_acceptance_id",
-                JsonValue::Str("CICODE_JIT".to_string()),
-            ),
-            (
-                "cicode_session_id",
-                JsonValue::Str(self.session_id.clone()),
-            ),
-            ("compiler_sha256", JsonValue::Str(self.compiler_sha256.clone())),
-            ("event", JsonValue::Str("start".to_string())),
-            ("process_id", JsonValue::Int(self.process_id as i128)),
-            ("requested_backend", JsonValue::Str("jit".to_string())),
-            ("run_id", JsonValue::Str(self.session_id.clone())),
-            ("runtime_sha256", JsonValue::Str(self.runtime_sha256.clone())),
-            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
-            ("seq", JsonValue::Int(0)),
-            ("target_abi", JsonValue::Str(JIT_ABI_V1.to_string())),
-        ]));
-        all_rows.extend(self.mid_events.iter().cloned());
-
-        let (status, exit_val) = match self.failure_exit {
-            Some(code) => ("error", code as i128),
-            None => ("ok", 0_i128),
-        };
-        all_rows.push(JsonValue::from_entries(vec![
-            ("acceptance_id", JsonValue::Str("JIT".to_string())),
-            (
-                "cicode_acceptance_id",
-                JsonValue::Str("CICODE_JIT".to_string()),
-            ),
-            (
-                "cicode_session_id",
-                JsonValue::Str(self.session_id.clone()),
-            ),
-            ("entry_count", JsonValue::Int(self.entry_count as i128)),
-            ("event", JsonValue::Str("end".to_string())),
-            ("exit", JsonValue::Int(exit_val)),
-            ("return_count", JsonValue::Int(self.return_count as i128)),
-            ("run_id", JsonValue::Str(self.session_id.clone())),
-            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
-            ("seq", JsonValue::Int(0)),
-            ("status", JsonValue::Str(status.to_string())),
-        ]));
-
-        let mut encoded = String::new();
-        for (idx, mut row) in all_rows.into_iter().enumerate() {
-            if let JsonValue::Object(map) = &mut row {
-                map.insert("seq".to_string(), JsonValue::Int(idx as i128));
-            }
-            encoded.push_str(&row.to_canonical_string());
-            encoded.push('\n');
-        }
-
-        atomic_publish_files(None, &[(dest.to_path_buf(), encoded.into_bytes())]).map_err(|e| {
-            JitError {
-                phase: "evidence".to_string(),
-                code: "evidence_io".to_string(),
-                exit_code: 73,
-                message: e,
-            }
-        })
+        publish_evidence_rows(
+            dest,
+            &self.session_id,
+            self.process_id,
+            &self.compiler_sha256,
+            &self.runtime_sha256,
+            &self.mid_events,
+            self.entry_count,
+            self.return_count,
+            self.failure_exit,
+        )
     }
+}
+
+impl Drop for JitSession {
+    fn drop(&mut self) {
+        if let Some(ep) = self.config.evidence_path.clone() {
+            if !self.evidence_flushed {
+                let _ = self.flush_evidence_stream(&ep);
+                self.evidence_flushed = true;
+            }
+        }
+    }
+}
+
+/// Validates writability of `evidence_path` (`evidence / evidence_io`, exit 73 on failure) and
+/// atomically writes a canonical 3-row `aod.dec.jit.events.v1` failure stream (`start`, `failure`, `end`)
+/// for CLI errors occurring before `JitSession::open`.
+pub fn emit_pre_session_failure_evidence(
+    evidence_path: &Path,
+    dec_bin_hint: Option<&Path>,
+    phase: &str,
+    code: &str,
+    exit_code: i32,
+    message: &str,
+) -> Result<(), JitError> {
+    validate_evidence_destination(evidence_path)?;
+    let seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let process_id = std::process::id();
+    let session_id = format!("cicode-jit-pid{}-s{}", process_id, seq);
+    let compiler_sha = resolve_dec_bin(dec_bin_hint)
+        .and_then(|p| fs::read(p).ok())
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_else(|| "0".repeat(64));
+    let err = JitError {
+        phase: phase.to_string(),
+        code: code.to_string(),
+        exit_code,
+        message: message.to_string(),
+    };
+    write_early_failure_stream(
+        evidence_path,
+        &session_id,
+        process_id,
+        &compiler_sha,
+        &compiler_sha,
+        &err,
+    )
+}
+
+fn build_failure_event(
+    session_id: &str,
+    err: &JitError,
+    unit_id: Option<&str>,
+    call_id: Option<u64>,
+) -> JsonValue {
+    let mut fields = vec![
+        ("acceptance_id", JsonValue::Str("JIT".to_string())),
+        (
+            "cicode_acceptance_id",
+            JsonValue::Str("CICODE_JIT".to_string()),
+        ),
+        ("cicode_session_id", JsonValue::Str(session_id.to_string())),
+        ("code", JsonValue::Str(err.code.clone())),
+        ("event", JsonValue::Str("failure".to_string())),
+        ("message", JsonValue::Str(err.message.clone())),
+        ("phase", JsonValue::Str(err.phase.clone())),
+        ("run_id", JsonValue::Str(session_id.to_string())),
+        ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+        ("seq", JsonValue::Int(0)),
+    ];
+    if let Some(uid) = unit_id {
+        fields.push(("unit_id", JsonValue::Str(uid.to_string())));
+    }
+    if let Some(cid) = call_id {
+        fields.push(("call_id", JsonValue::Int(cid as i128)));
+    }
+    JsonValue::from_entries(fields)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_evidence_rows(
+    dest: &Path,
+    session_id: &str,
+    process_id: u32,
+    compiler_sha: &str,
+    runtime_sha: &str,
+    mid_events: &[JsonValue],
+    entry_count: u64,
+    return_count: u64,
+    failure_exit: Option<i32>,
+) -> Result<(), JitError> {
+    let mut all_rows = Vec::with_capacity(mid_events.len() + 2);
+    all_rows.push(JsonValue::from_entries(vec![
+        ("acceptance_id", JsonValue::Str("JIT".to_string())),
+        (
+            "cicode_acceptance_id",
+            JsonValue::Str("CICODE_JIT".to_string()),
+        ),
+        ("cicode_session_id", JsonValue::Str(session_id.to_string())),
+        ("compiler_sha256", JsonValue::Str(compiler_sha.to_string())),
+        ("event", JsonValue::Str("start".to_string())),
+        ("process_id", JsonValue::Int(process_id as i128)),
+        ("requested_backend", JsonValue::Str("jit".to_string())),
+        ("run_id", JsonValue::Str(session_id.to_string())),
+        ("runtime_sha256", JsonValue::Str(runtime_sha.to_string())),
+        ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+        ("seq", JsonValue::Int(0)),
+        ("target_abi", JsonValue::Str(JIT_ABI_V1.to_string())),
+    ]));
+    all_rows.extend(mid_events.iter().cloned());
+
+    let (status, exit_val) = match failure_exit {
+        Some(code) => ("error", code as i128),
+        None => ("ok", 0_i128),
+    };
+    all_rows.push(JsonValue::from_entries(vec![
+        ("acceptance_id", JsonValue::Str("JIT".to_string())),
+        (
+            "cicode_acceptance_id",
+            JsonValue::Str("CICODE_JIT".to_string()),
+        ),
+        ("cicode_session_id", JsonValue::Str(session_id.to_string())),
+        ("entry_count", JsonValue::Int(entry_count as i128)),
+        ("event", JsonValue::Str("end".to_string())),
+        ("exit", JsonValue::Int(exit_val)),
+        ("return_count", JsonValue::Int(return_count as i128)),
+        ("run_id", JsonValue::Str(session_id.to_string())),
+        ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
+        ("seq", JsonValue::Int(0)),
+        ("status", JsonValue::Str(status.to_string())),
+    ]));
+
+    let mut encoded = String::new();
+    for (idx, mut row) in all_rows.into_iter().enumerate() {
+        if let JsonValue::Object(map) = &mut row {
+            map.insert("seq".to_string(), JsonValue::Int(idx as i128));
+        }
+        encoded.push_str(&row.to_canonical_string());
+        encoded.push('\n');
+    }
+
+    atomic_publish_files(None, &[(dest.to_path_buf(), encoded.into_bytes())]).map_err(|e| {
+        JitError {
+            phase: "evidence".to_string(),
+            code: "evidence_io".to_string(),
+            exit_code: 73,
+            message: e,
+        }
+    })
 }
 
 fn validate_evidence_destination(ep: &Path) -> Result<(), JitError> {
@@ -2129,63 +2398,44 @@ fn write_early_failure_stream(
     compiler_sha: &str,
     runtime_sha: &str,
     err: &JitError,
-) -> Result<(), String> {
-    let rows = [
-        JsonValue::from_entries(vec![
-            ("acceptance_id", JsonValue::Str("JIT".to_string())),
-            (
-                "cicode_acceptance_id",
-                JsonValue::Str("CICODE_JIT".to_string()),
-            ),
-            ("cicode_session_id", JsonValue::Str(session_id.to_string())),
-            ("compiler_sha256", JsonValue::Str(compiler_sha.to_string())),
-            ("event", JsonValue::Str("start".to_string())),
-            ("process_id", JsonValue::Int(process_id as i128)),
-            ("requested_backend", JsonValue::Str("jit".to_string())),
-            ("run_id", JsonValue::Str(session_id.to_string())),
-            ("runtime_sha256", JsonValue::Str(runtime_sha.to_string())),
-            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
-            ("seq", JsonValue::Int(0)),
-            ("target_abi", JsonValue::Str(JIT_ABI_V1.to_string())),
-        ]),
-        JsonValue::from_entries(vec![
-            ("acceptance_id", JsonValue::Str("JIT".to_string())),
-            (
-                "cicode_acceptance_id",
-                JsonValue::Str("CICODE_JIT".to_string()),
-            ),
-            ("cicode_session_id", JsonValue::Str(session_id.to_string())),
-            ("code", JsonValue::Str(err.code.clone())),
-            ("event", JsonValue::Str("failure".to_string())),
-            ("message", JsonValue::Str(err.message.clone())),
-            ("phase", JsonValue::Str(err.phase.clone())),
-            ("run_id", JsonValue::Str(session_id.to_string())),
-            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
-            ("seq", JsonValue::Int(1)),
-        ]),
-        JsonValue::from_entries(vec![
-            ("acceptance_id", JsonValue::Str("JIT".to_string())),
-            (
-                "cicode_acceptance_id",
-                JsonValue::Str("CICODE_JIT".to_string()),
-            ),
-            ("cicode_session_id", JsonValue::Str(session_id.to_string())),
-            ("entry_count", JsonValue::Int(0)),
-            ("event", JsonValue::Str("end".to_string())),
-            ("exit", JsonValue::Int(err.exit_code as i128)),
-            ("return_count", JsonValue::Int(0)),
-            ("run_id", JsonValue::Str(session_id.to_string())),
-            ("schema", JsonValue::Str(JIT_EVENTS_SCHEMA.to_string())),
-            ("seq", JsonValue::Int(2)),
-            ("status", JsonValue::Str("error".to_string())),
-        ]),
-    ];
-    let mut out = String::new();
-    for r in &rows {
-        out.push_str(&r.to_canonical_string());
-        out.push('\n');
+) -> Result<(), JitError> {
+    let fail_ev = build_failure_event(session_id, err, None, None);
+    publish_evidence_rows(
+        ep,
+        session_id,
+        process_id,
+        compiler_sha,
+        runtime_sha,
+        &[fail_ev],
+        0,
+        0,
+        Some(err.exit_code),
+    )
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn canonical_failure_exit_code(phase: &str, code: &str, raw_exit: Option<i32>) -> i32 {
+    match phase {
+        "usage" => 64,
+        "compile" => 65,
+        "admit" => 66,
+        "dispatch" => {
+            if code == "dispatch_unavailable" {
+                70
+            } else {
+                66
+            }
+        }
+        "materialize" => 70,
+        "evidence" => 73,
+        "execute" => 74,
+        _ => raw_exit.filter(|&c| c > 0).unwrap_or(74),
     }
-    atomic_publish_files(None, &[(ep.to_path_buf(), out.into_bytes())])
 }
 
 fn compute_cache_unit_id(

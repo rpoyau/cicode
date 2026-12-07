@@ -8,7 +8,8 @@ use std::process;
 
 use cicode_backends::dec_markov::MarkovLoweringParams;
 use cicode_backends::jit::{
-    DecAotRequest, JitAdmitRequest, JitConfig, JitSession, run_dec_aot,
+    DecAotRequest, JitAdmitRequest, JitConfig, JitSession, emit_pre_session_failure_evidence,
+    run_dec_aot,
 };
 use cicode_backends::markov_analysis::{
     AnalyzeRequest, CompareRequest, atomic_publish_files, run_analyze, run_compare,
@@ -1210,16 +1211,97 @@ fn cmd_compile(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn prescan_jit_cli_hints(
+    args: &[String],
+    allow_double_dash: bool,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut evidence_path: Option<PathBuf> = None;
+    let mut dec_bin_hint: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if allow_double_dash && tok == "--" {
+            break;
+        }
+        match tok {
+            "--evidence" => {
+                if let Some(val) = args.get(i + 1) {
+                    if !(allow_double_dash && val == "--") {
+                        evidence_path = Some(PathBuf::from(val));
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            "--dec-bin" => {
+                if let Some(val) = args.get(i + 1) {
+                    if !(allow_double_dash && val == "--") {
+                        dec_bin_hint = Some(PathBuf::from(val));
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            "--target" | "-t" | "--cache-dir" | "-I" | "--aod-root" | "--stage-dir"
+            | "--catalog" | "--setup" | "--lexicon-dir" | "--operand" | "--repeat" | "--plan"
+            | "-o" | "--output" => {
+                if let Some(val) = args.get(i + 1) {
+                    if !(allow_double_dash && val == "--") {
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (evidence_path, dec_bin_hint)
+}
+
+fn parse_jit_target(raw: &str) -> Result<Target, String> {
+    let t = Target::parse(raw)?;
+    if !t.is_jit_executable() {
+        return Err(format!(
+            "target '{}' is not a native JIT executable target",
+            t.as_str()
+        ));
+    }
+    Ok(t)
+}
+
+fn finish_pre_session_jit_error(
+    cmd_label: &str,
+    evidence_path: Option<&Path>,
+    dec_bin_hint: Option<&Path>,
+    phase: &str,
+    code: &str,
+    exit_code: i32,
+    message: impl Into<String>,
+) -> Result<i32, String> {
+    let msg = message.into();
+    if let Some(ep) = evidence_path {
+        if let Err(ev_err) =
+            emit_pre_session_failure_evidence(ep, dec_bin_hint, phase, code, exit_code, &msg)
+        {
+            eprintln!("{}: error {}", cmd_label, ev_err);
+            return Ok(ev_err.exit_code);
+        }
+    }
+    eprintln!("{}: error [{} / {}]: {}", cmd_label, phase, code, msg);
+    Ok(exit_code)
+}
+
 fn cmd_jit(args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) == Some("session") {
         return cmd_jit_session(&args[1..]);
     }
 
+    let (mut evidence_path, mut dec_bin) = prescan_jit_cli_hints(args, true);
+
     let mut file: Option<PathBuf> = None;
     let mut target_str: Option<String> = None;
-    let mut evidence_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
-    let mut dec_bin: Option<PathBuf> = None;
     let mut aod_root: Option<PathBuf> = None;
     let mut stage_dir: Option<PathBuf> = None;
     let mut cat_path: Option<PathBuf> = None;
@@ -1239,93 +1321,276 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
             }
             "--target" | "-t" => {
                 i += 1;
-                target_str = Some(args.get(i).ok_or("--target requires value")?.clone());
+                let Some(val) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--target requires value",
+                    );
+                };
+                target_str = Some(val.clone());
             }
             "--evidence" => {
                 i += 1;
-                evidence_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--evidence requires path")?,
-                ));
+                let Some(val) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--evidence requires path",
+                    );
+                };
+                evidence_path = Some(PathBuf::from(val));
             }
             "--cache-dir" => {
                 i += 1;
-                cache_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--cache-dir requires path")?,
-                ));
+                let Some(val) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--cache-dir requires path",
+                    );
+                };
+                cache_dir = Some(PathBuf::from(val));
             }
             "--dec-bin" => {
                 i += 1;
-                dec_bin = Some(PathBuf::from(args.get(i).ok_or("--dec-bin requires path")?));
+                let Some(val) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--dec-bin requires path",
+                    );
+                };
+                dec_bin = Some(PathBuf::from(val));
             }
             "-I" | "--aod-root" => {
                 i += 1;
-                aod_root = Some(PathBuf::from(
-                    args.get(i).ok_or("-I/--aod-root requires path")?,
-                ));
+                let Some(val) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "-I/--aod-root requires path",
+                    );
+                };
+                aod_root = Some(PathBuf::from(val));
             }
             "--stage-dir" => {
                 i += 1;
-                stage_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--stage-dir requires path")?,
-                ));
+                let Some(val) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--stage-dir requires path",
+                    );
+                };
+                stage_dir = Some(PathBuf::from(val));
             }
             "--catalog" => {
                 i += 1;
-                cat_path = Some(PathBuf::from(args.get(i).ok_or("--catalog requires path")?));
+                let Some(val) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--catalog requires path",
+                    );
+                };
+                cat_path = Some(PathBuf::from(val));
             }
             "--setup" => {
                 i += 1;
-                setup_path = Some(PathBuf::from(args.get(i).ok_or("--setup requires path")?));
+                let Some(val) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--setup requires path",
+                    );
+                };
+                setup_path = Some(PathBuf::from(val));
             }
             "--lexicon-dir" => {
                 i += 1;
-                lex_dir = Some(PathBuf::from(args.get(i).ok_or("--lexicon-dir requires path")?));
+                let Some(val) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--lexicon-dir requires path",
+                    );
+                };
+                lex_dir = Some(PathBuf::from(val));
             }
             "--operand" => {
                 i += 1;
-                let kv = args.get(i).ok_or("--operand requires key=value")?;
-                let (k, v) = kv
-                    .split_once('=')
-                    .ok_or_else(|| format!("invalid --operand '{}'; expected key=value", kv))?;
+                let Some(kv) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--operand requires key=value",
+                    );
+                };
+                let Some((k, v)) = kv.split_once('=').filter(|(k, _)| !k.trim().is_empty()) else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        format!("invalid --operand '{}'; expected key=value", kv),
+                    );
+                };
                 operands.insert(k.to_string(), v.to_string());
             }
             "--repeat" => {
                 i += 1;
-                repeat_calls = args
-                    .get(i)
-                    .ok_or("--repeat requires positive integer")?
-                    .parse()
-                    .map_err(|_| "invalid --repeat integer")?;
-                if repeat_calls == 0 {
-                    return Err("--repeat must be >= 1".to_string());
+                let Some(raw_rep) = args.get(i).filter(|v| v.as_str() != "--") else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--repeat requires positive integer",
+                    );
+                };
+                let Ok(parsed_rep) = raw_rep.parse::<usize>() else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        format!("invalid --repeat integer '{}'", raw_rep),
+                    );
+                };
+                if parsed_rep == 0 {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--repeat must be >= 1",
+                    );
                 }
+                repeat_calls = parsed_rep;
             }
             "--json" => json = true,
             s if s.starts_with('-') => {
-                eprintln!("cicode jit: error [usage / invalid_arguments]: unknown option '{}'", s);
-                return Ok(64);
+                return finish_pre_session_jit_error(
+                    "cicode jit",
+                    evidence_path.as_deref(),
+                    dec_bin.as_deref(),
+                    "usage",
+                    "invalid_arguments",
+                    64,
+                    format!("unknown option '{}'", s),
+                );
             }
-            s => file = Some(PathBuf::from(s)),
+            s => {
+                if file.is_some() {
+                    return finish_pre_session_jit_error(
+                        "cicode jit",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        format!("unexpected extra argument '{}' (pass '--' before guest args)", s),
+                    );
+                }
+                file = Some(PathBuf::from(s));
+            }
         }
         i += 1;
     }
 
     let Some(file) = file else {
-        eprintln!("cicode jit: error [usage / invalid_arguments]: missing <file.ci>");
-        return Ok(64);
+        return finish_pre_session_jit_error(
+            "cicode jit",
+            evidence_path.as_deref(),
+            dec_bin.as_deref(),
+            "usage",
+            "invalid_arguments",
+            64,
+            "missing <file.ci>",
+        );
     };
 
     let target = match target_str.as_deref() {
-        Some(ts) => match Target::parse(ts) {
+        Some(ts) => match parse_jit_target(ts) {
             Ok(t) => Some(t),
             Err(msg) => {
-                eprintln!("cicode jit: error [admit / unsupported_target]: {}", msg);
-                return Ok(66);
+                return finish_pre_session_jit_error(
+                    "cicode jit",
+                    evidence_path.as_deref(),
+                    dec_bin.as_deref(),
+                    "admit",
+                    "unsupported_target",
+                    66,
+                    msg,
+                );
             }
         },
         None => None,
     };
-    let catalog = load_catalog(cat_path.as_deref())?;
+
+    let catalog = match load_catalog(cat_path.as_deref()) {
+        Ok(c) => c,
+        Err(msg) => {
+            return finish_pre_session_jit_error(
+                "cicode jit",
+                evidence_path.as_deref(),
+                dec_bin.as_deref(),
+                "usage",
+                "invalid_arguments",
+                64,
+                msg,
+            );
+        }
+    };
 
     let mut cfg = JitConfig {
         dec_bin,
@@ -1417,10 +1682,10 @@ fn cmd_jit(args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_jit_session(args: &[String]) -> Result<i32, String> {
+    let (mut evidence_path, mut dec_bin) = prescan_jit_cli_hints(args, false);
+
     let mut plan_path: Option<PathBuf> = None;
-    let mut evidence_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
-    let mut dec_bin: Option<PathBuf> = None;
     let mut aod_root: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
 
@@ -1429,99 +1694,227 @@ fn cmd_jit_session(args: &[String]) -> Result<i32, String> {
         match args[i].as_str() {
             "--plan" => {
                 i += 1;
-                plan_path = Some(PathBuf::from(args.get(i).ok_or("--plan requires path")?));
+                let Some(val) = args.get(i) else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit session",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--plan requires path",
+                    );
+                };
+                plan_path = Some(PathBuf::from(val));
             }
             "--evidence" => {
                 i += 1;
-                evidence_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--evidence requires path")?,
-                ));
+                let Some(val) = args.get(i) else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit session",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--evidence requires path",
+                    );
+                };
+                evidence_path = Some(PathBuf::from(val));
             }
             "--cache-dir" => {
                 i += 1;
-                cache_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--cache-dir requires path")?,
-                ));
+                let Some(val) = args.get(i) else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit session",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--cache-dir requires path",
+                    );
+                };
+                cache_dir = Some(PathBuf::from(val));
             }
             "--dec-bin" => {
                 i += 1;
-                dec_bin = Some(PathBuf::from(args.get(i).ok_or("--dec-bin requires path")?));
+                let Some(val) = args.get(i) else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit session",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "--dec-bin requires path",
+                    );
+                };
+                dec_bin = Some(PathBuf::from(val));
             }
             "-I" | "--aod-root" => {
                 i += 1;
-                aod_root = Some(PathBuf::from(
-                    args.get(i).ok_or("-I/--aod-root requires path")?,
-                ));
+                let Some(val) = args.get(i) else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit session",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "-I/--aod-root requires path",
+                    );
+                };
+                aod_root = Some(PathBuf::from(val));
             }
             "-o" | "--output" => {
                 i += 1;
-                output_path = Some(PathBuf::from(args.get(i).ok_or("-o requires path")?));
+                let Some(val) = args.get(i) else {
+                    return finish_pre_session_jit_error(
+                        "cicode jit session",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "usage",
+                        "invalid_arguments",
+                        64,
+                        "-o requires path",
+                    );
+                };
+                output_path = Some(PathBuf::from(val));
             }
             s => {
-                eprintln!(
-                    "cicode jit session: error [usage / invalid_arguments]: unknown option '{}'",
-                    s
+                return finish_pre_session_jit_error(
+                    "cicode jit session",
+                    evidence_path.as_deref(),
+                    dec_bin.as_deref(),
+                    "usage",
+                    "invalid_arguments",
+                    64,
+                    format!("unknown option '{}'", s),
                 );
-                return Ok(64);
             }
         }
         i += 1;
     }
 
-    let plan_path = plan_path.ok_or("jit session requires --plan <plan.json>")?;
-    let plan_text = fs::read_to_string(&plan_path)
-        .map_err(|e| format!("failed to read {}: {}", plan_path.display(), e))?;
-    let plan = parse_json(&plan_text)?;
+    let Some(plan_path) = plan_path else {
+        return finish_pre_session_jit_error(
+            "cicode jit session",
+            evidence_path.as_deref(),
+            dec_bin.as_deref(),
+            "usage",
+            "invalid_arguments",
+            64,
+            "jit session requires --plan <plan.json>",
+        );
+    };
+    let plan_text = match fs::read_to_string(&plan_path) {
+        Ok(t) => t,
+        Err(e) => {
+            return finish_pre_session_jit_error(
+                "cicode jit session",
+                evidence_path.as_deref(),
+                dec_bin.as_deref(),
+                "usage",
+                "invalid_arguments",
+                64,
+                format!("failed to read {}: {}", plan_path.display(), e),
+            );
+        }
+    };
+    let plan = match parse_json(&plan_text) {
+        Ok(p) => p,
+        Err(msg) => {
+            return finish_pre_session_jit_error(
+                "cicode jit session",
+                evidence_path.as_deref(),
+                dec_bin.as_deref(),
+                "usage",
+                "invalid_arguments",
+                64,
+                format!("invalid plan JSON {}: {}", plan_path.display(), msg),
+            );
+        }
+    };
     let plan_base = plan_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let mut cfg = JitConfig {
-        dec_bin,
-        aod_root,
-        evidence_path,
-        ..JitConfig::default()
+    let Some(units_arr) = plan.get("units").and_then(JsonValue::as_array) else {
+        return finish_pre_session_jit_error(
+            "cicode jit session",
+            evidence_path.as_deref(),
+            dec_bin.as_deref(),
+            "usage",
+            "invalid_arguments",
+            64,
+            "session plan missing 'units' array",
+        );
     };
-    if let Some(cd) = cache_dir {
-        cfg.cache_dir = cd;
-    }
-    if let Some(cat_rel) = plan.get("catalog").and_then(JsonValue::as_str) {
-        let cp = resolve_plan_rel(plan_base, cat_rel);
-        cfg.catalog = load_catalog(Some(&cp))?;
-    }
-
-    let mut session = match JitSession::open(cfg) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("cicode jit session: error {}", err);
-            return Ok(err.exit_code);
-        }
+    let Some(calls_arr) = plan.get("calls").and_then(JsonValue::as_array) else {
+        return finish_pre_session_jit_error(
+            "cicode jit session",
+            evidence_path.as_deref(),
+            dec_bin.as_deref(),
+            "usage",
+            "invalid_arguments",
+            64,
+            "session plan missing 'calls' array",
+        );
     };
+    if calls_arr.is_empty() {
+        return finish_pre_session_jit_error(
+            "cicode jit session",
+            evidence_path.as_deref(),
+            dec_bin.as_deref(),
+            "usage",
+            "invalid_arguments",
+            64,
+            "session plan 'calls' array must be non-empty",
+        );
+    }
 
-    let units_arr = plan
-        .get("units")
-        .and_then(JsonValue::as_array)
-        .ok_or("session plan missing 'units' array")?;
-    let calls_arr = plan
-        .get("calls")
-        .and_then(JsonValue::as_array)
-        .ok_or("session plan missing 'calls' array")?;
-
-    let mut handles = BTreeMap::new();
+    let mut parsed_units: Vec<(String, JitAdmitRequest)> = Vec::with_capacity(units_arr.len());
     for u in units_arr {
-        let alias = u
-            .get("id")
-            .and_then(JsonValue::as_str)
-            .ok_or("session unit missing 'id'")?
-            .to_string();
-        let file_str = u
-            .get("file")
-            .and_then(JsonValue::as_str)
-            .ok_or("session unit missing 'file'")?;
+        let Some(alias) = u.get("id").and_then(JsonValue::as_str) else {
+            return finish_pre_session_jit_error(
+                "cicode jit session",
+                evidence_path.as_deref(),
+                dec_bin.as_deref(),
+                "usage",
+                "invalid_arguments",
+                64,
+                "session unit missing 'id'",
+            );
+        };
+        let Some(file_str) = u.get("file").and_then(JsonValue::as_str) else {
+            return finish_pre_session_jit_error(
+                "cicode jit session",
+                evidence_path.as_deref(),
+                dec_bin.as_deref(),
+                "usage",
+                "invalid_arguments",
+                64,
+                "session unit missing 'file'",
+            );
+        };
         let mut req = JitAdmitRequest::new(resolve_plan_rel(plan_base, file_str));
         if let Some(ts) = u.get("target").and_then(JsonValue::as_str) {
-            req.target = Some(Target::parse(ts)?);
+            match parse_jit_target(ts) {
+                Ok(t) => req.target = Some(t),
+                Err(msg) => {
+                    return finish_pre_session_jit_error(
+                        "cicode jit session",
+                        evidence_path.as_deref(),
+                        dec_bin.as_deref(),
+                        "admit",
+                        "unsupported_target",
+                        66,
+                        msg,
+                    );
+                }
+            }
         }
         if let Some(sd) = u.get("stage_dir").and_then(JsonValue::as_str) {
             req.stage_dir = Some(resolve_plan_rel(plan_base, sd));
@@ -1540,29 +1933,21 @@ fn cmd_jit_session(args: &[String]) -> Result<i32, String> {
                 req.operands.insert(k.clone(), s);
             }
         }
-        match session.admit_with_options(&req) {
-            Ok(h) => {
-                handles.insert(alias, h);
-            }
-            Err(err) => {
-                eprintln!("cicode jit session: error {}", err);
-                return Ok(err.exit_code);
-            }
-        }
+        parsed_units.push((alias.to_string(), req));
     }
 
-    let mut call_records = Vec::new();
+    let mut parsed_calls: Vec<(String, Vec<String>)> = Vec::with_capacity(calls_arr.len());
     for c in calls_arr {
-        let alias = c
-            .get("unit")
-            .and_then(JsonValue::as_str)
-            .ok_or("session call missing 'unit'")?;
-        let Some(handle) = handles.get(alias) else {
-            eprintln!(
-                "cicode jit session: error [dispatch / invalid_handle]: unknown unit alias '{}'",
-                alias
+        let Some(alias) = c.get("unit").and_then(JsonValue::as_str) else {
+            return finish_pre_session_jit_error(
+                "cicode jit session",
+                evidence_path.as_deref(),
+                dec_bin.as_deref(),
+                "usage",
+                "invalid_arguments",
+                64,
+                "session call missing 'unit'",
             );
-            return Ok(66);
         };
         let call_args: Vec<String> = c
             .get("args")
@@ -1577,11 +1962,73 @@ fn cmd_jit_session(args: &[String]) -> Result<i32, String> {
                     .collect()
             })
             .unwrap_or_default();
+        parsed_calls.push((alias.to_string(), call_args));
+    }
 
-        match session.invoke(handle, &call_args) {
+    let catalog = if let Some(cat_rel) = plan.get("catalog").and_then(JsonValue::as_str) {
+        let cp = resolve_plan_rel(plan_base, cat_rel);
+        match load_catalog(Some(&cp)) {
+            Ok(c) => c,
+            Err(msg) => {
+                return finish_pre_session_jit_error(
+                    "cicode jit session",
+                    evidence_path.as_deref(),
+                    dec_bin.as_deref(),
+                    "usage",
+                    "invalid_arguments",
+                    64,
+                    msg,
+                );
+            }
+        }
+    } else {
+        CompactCatalog::builtin_manuals()
+    };
+
+    let mut cfg = JitConfig {
+        dec_bin,
+        aod_root,
+        evidence_path,
+        catalog,
+        ..JitConfig::default()
+    };
+    if let Some(cd) = cache_dir {
+        cfg.cache_dir = cd;
+    }
+
+    let mut session = match JitSession::open(cfg) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("cicode jit session: error {}", err);
+            return Ok(err.exit_code);
+        }
+    };
+
+    let mut handles = BTreeMap::new();
+    for (alias, req) in parsed_units {
+        match session.admit_with_options(&req) {
+            Ok(h) => {
+                handles.insert(alias, h);
+            }
+            Err(err) => {
+                eprintln!("cicode jit session: error {}", err);
+                return Ok(err.exit_code);
+            }
+        }
+    }
+
+    let mut call_records = Vec::new();
+    for (alias, call_args) in &parsed_calls {
+        let Some(handle) = handles.get(alias) else {
+            let err = session.fail_invalid_handle(format!("unknown unit alias '{}'", alias));
+            eprintln!("cicode jit session: error {}", err);
+            return Ok(err.exit_code);
+        };
+
+        match session.invoke(handle, call_args) {
             Ok(res) => {
                 call_records.push(JsonValue::from_entries(vec![
-                    ("alias", JsonValue::Str(alias.to_string())),
+                    ("alias", JsonValue::Str(alias.clone())),
                     ("cache_status", JsonValue::Str(res.cache_status)),
                     ("call_id", JsonValue::Int(res.call_id as i128)),
                     ("code_sha256", JsonValue::Str(res.code_sha256)),

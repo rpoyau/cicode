@@ -1,9 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use cicode_backends::jit::{JitAdmitRequest, JitConfig, JitSession};
+use cicode_backends::jit::{JIT_ABI_V1, JIT_EVENTS_SCHEMA, JitAdmitRequest, JitConfig, JitSession};
 use cicode_core::json::{JsonValue, parse_json};
 use cicode_core::lexicon::LexiconRegistry;
 use cicode_core::sha256::sha256_hex;
@@ -41,40 +43,298 @@ fn cicode_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cicode"))
 }
 
-fn find_jit_dec_bin() -> Option<PathBuf> {
-    if let Ok(env_p) = std::env::var("AOD_DEC_BIN") {
-        let p = PathBuf::from(env_p);
-        if p.is_file() {
-            return Some(p);
+fn require_live_jit() -> bool {
+    std::env::var("CICODE_REQUIRE_DEC_JIT").ok().as_deref() == Some("1")
+}
+
+fn require_manual2() -> bool {
+    std::env::var("CICODE_REQUIRE_MANUAL2").ok().as_deref() == Some("1")
+}
+
+fn find_aod_root() -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("AOD_ROOT") {
+        if !env_p.trim().is_empty() {
+            let p = PathBuf::from(env_p);
+            if p.join("dec/src/dec.dec").is_file() {
+                return Some(fs::canonicalize(&p).unwrap_or(p));
+            }
+            return None;
         }
     }
-    let default_r08 =
-        PathBuf::from("/home/antigravity/rpoyau/r08_swarm_delivery/aod_compiler/dec_r08");
-    if default_r08.is_file() {
-        return Some(default_r08);
-    }
-    let default_integrated =
-        PathBuf::from("/home/antigravity/rpoyau/r04_swarm_delivery/toolchain/dec_integrated");
-    if default_integrated.is_file() {
-        return Some(default_integrated);
+    let sibling = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../aod");
+    if sibling.join("dec/src/dec.dec").is_file() {
+        return Some(fs::canonicalize(&sibling).unwrap_or(sibling));
     }
     None
 }
 
-fn find_r08_request_root() -> Option<PathBuf> {
-    let p = PathBuf::from(
-        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/4d9716c0-ddc7-4283-8d2a-05194b4bbd24/scratch/r08_request",
-    );
-    if p.is_dir() { Some(p) } else { None }
+fn find_manual2_root() -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("AOD_MANUAL2_ROOT") {
+        if !env_p.trim().is_empty() {
+            let p = PathBuf::from(env_p);
+            if p.join("manual2/dec/calculus.dec").is_file() {
+                return Some(fs::canonicalize(&p).unwrap_or(p));
+            }
+            return None;
+        }
+    }
+    let sibling = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../aod-manual-volume-2");
+    if sibling.join("manual2/dec/calculus.dec").is_file() {
+        return Some(fs::canonicalize(&sibling).unwrap_or(sibling));
+    }
+    None
 }
 
-fn find_delivery_root() -> Option<PathBuf> {
-    let p = PathBuf::from("/home/antigravity/rpoyau/r08_swarm_delivery/cicode");
-    if p.join("relational_cadence.ci").is_file() {
-        Some(p)
-    } else {
-        None
+fn find_jit_dec_bin() -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("AOD_DEC_BIN") {
+        if env_p.trim().is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(fs::canonicalize(&p).unwrap_or(p));
+        }
+        return None;
     }
+    let fallback = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../aod/_build/bin/dec");
+    if fallback.is_file() {
+        return Some(fs::canonicalize(&fallback).unwrap_or(fallback));
+    }
+    None
+}
+
+fn live_jit_env() -> Option<(PathBuf, PathBuf)> {
+    let dec_bin = find_jit_dec_bin();
+    let aod_root = find_aod_root();
+    if require_live_jit() {
+        if dec_bin.is_none() {
+            panic!(
+                "CICODE_REQUIRE_DEC_JIT=1 set, but no D.E.C. binary found via AOD_DEC_BIN or ../../../aod/_build/bin/dec"
+            );
+        }
+        if aod_root.is_none() {
+            panic!(
+                "CICODE_REQUIRE_DEC_JIT=1 set, but no AOD root found via AOD_ROOT or ../../../aod (missing dec/src/dec.dec)"
+            );
+        }
+        if require_manual2() && find_manual2_root().is_none() {
+            panic!(
+                "CICODE_REQUIRE_MANUAL2=1 set, but no Manual II root found via AOD_MANUAL2_ROOT or ../../../aod-manual-volume-2"
+            );
+        }
+    }
+    dec_bin.zip(aod_root)
+}
+
+fn live_manual2_root() -> Option<PathBuf> {
+    let m2 = find_manual2_root();
+    if m2.is_none()
+        && (require_manual2()
+            || (require_live_jit() && std::env::var_os("AOD_MANUAL2_ROOT").is_some()))
+    {
+        panic!(
+            "Manual II root required via AOD_MANUAL2_ROOT / CICODE_REQUIRE_MANUAL2=1 (missing manual2/dec/calculus.dec)"
+        );
+    }
+    m2
+}
+
+fn write_executable_script(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn assert_valid_jit_witness(
+    ev_path: &Path,
+    expected_status: &str,
+    expected_exit: i128,
+) -> Vec<JsonValue> {
+    assert!(
+        ev_path.is_file(),
+        "expected JIT evidence file to exist at {}",
+        ev_path.display()
+    );
+    let raw = fs::read_to_string(ev_path).unwrap();
+    let rows: Vec<JsonValue> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| parse_json(l).unwrap_or_else(|e| panic!("invalid JSONL row in {}: {}", ev_path.display(), e)))
+        .collect();
+    assert!(
+        rows.len() >= 2,
+        "incomplete evidence stream in {} ({} rows)",
+        ev_path.display(),
+        rows.len()
+    );
+
+    let start = &rows[0];
+    assert_eq!(start.get("event").and_then(JsonValue::as_str), Some("start"));
+    let run_id = start
+        .get("run_id")
+        .and_then(JsonValue::as_str)
+        .expect("missing start.run_id");
+    assert!(!run_id.is_empty());
+    assert_eq!(
+        start.get("requested_backend").and_then(JsonValue::as_str),
+        Some("jit")
+    );
+    assert_eq!(
+        start.get("target_abi").and_then(JsonValue::as_str),
+        Some(JIT_ABI_V1)
+    );
+    let start_pid = start
+        .get("process_id")
+        .and_then(JsonValue::as_int)
+        .expect("missing start.process_id");
+    assert!(start_pid >= 1);
+    assert!(
+        start
+            .get("compiler_sha256")
+            .and_then(JsonValue::as_str)
+            .is_some_and(is_hex64)
+    );
+    assert!(
+        start
+            .get("runtime_sha256")
+            .and_then(JsonValue::as_str)
+            .is_some_and(is_hex64)
+    );
+
+    let mut units: BTreeMap<String, String> = BTreeMap::new();
+    let mut ready: BTreeSet<String> = BTreeSet::new();
+    let mut pending: BTreeMap<i128, String> = BTreeMap::new();
+    let mut entries: i128 = 0;
+    let mut returns: i128 = 0;
+    let mut last_call: i128 = 0;
+    let mut saw_failure = false;
+
+    for (idx, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.get("schema").and_then(JsonValue::as_str),
+            Some(JIT_EVENTS_SCHEMA)
+        );
+        assert_eq!(
+            row.get("acceptance_id").and_then(JsonValue::as_str),
+            Some("JIT")
+        );
+        assert_eq!(
+            row.get("cicode_acceptance_id").and_then(JsonValue::as_str),
+            Some("CICODE_JIT")
+        );
+        assert_eq!(row.get("run_id").and_then(JsonValue::as_str), Some(run_id));
+        assert_eq!(row.get("seq").and_then(JsonValue::as_int), Some(idx as i128));
+        if idx == 0 {
+            continue;
+        }
+        let ev = row
+            .get("event")
+            .and_then(JsonValue::as_str)
+            .expect("missing event kind");
+        if saw_failure {
+            assert_eq!(ev, "end", "no event except `end` may follow `failure`");
+        }
+        match ev {
+            "compiled" => {
+                let uid = row.get("unit_id").and_then(JsonValue::as_str).unwrap();
+                let csha = row.get("code_sha256").and_then(JsonValue::as_str).unwrap();
+                assert!(is_hex64(uid), "bad compiled unit_id {}", uid);
+                assert!(is_hex64(csha), "bad compiled code_sha256 {}", csha);
+                if let Some(prev) = units.get(uid) {
+                    assert_eq!(prev, csha, "recompiled unit code_sha256 mutated");
+                }
+                units.insert(uid.to_string(), csha.to_string());
+            }
+            "ready" => {
+                let uid = row.get("unit_id").and_then(JsonValue::as_str).unwrap();
+                let csha = row.get("code_sha256").and_then(JsonValue::as_str).unwrap();
+                assert_eq!(units.get(uid).map(String::as_str), Some(csha));
+                assert_eq!(row.get("process_id").and_then(JsonValue::as_int), Some(start_pid));
+                assert_eq!(
+                    row.get("target_abi").and_then(JsonValue::as_str),
+                    Some(JIT_ABI_V1)
+                );
+                ready.insert(uid.to_string());
+            }
+            "entered" => {
+                let uid = row.get("unit_id").and_then(JsonValue::as_str).unwrap();
+                let csha = row.get("code_sha256").and_then(JsonValue::as_str).unwrap();
+                let cid = row.get("call_id").and_then(JsonValue::as_int).unwrap();
+                assert!(ready.contains(uid), "entered before ready");
+                assert_eq!(units.get(uid).map(String::as_str), Some(csha));
+                assert_eq!(
+                    row.get("actual_backend").and_then(JsonValue::as_str),
+                    Some("jit")
+                );
+                assert_eq!(row.get("process_id").and_then(JsonValue::as_int), Some(start_pid));
+                assert!(cid > last_call, "non-monotonic call_id");
+                entries += 1;
+                assert_eq!(row.get("entry_count").and_then(JsonValue::as_int), Some(entries));
+                last_call = cid;
+                pending.insert(cid, uid.to_string());
+            }
+            "returned" => {
+                let uid = row.get("unit_id").and_then(JsonValue::as_str).unwrap();
+                let cid = row.get("call_id").and_then(JsonValue::as_int).unwrap();
+                assert_eq!(pending.remove(&cid).as_deref(), Some(uid));
+                assert!(row.get("value").and_then(JsonValue::as_object).is_some());
+                returns += 1;
+            }
+            "failure" => {
+                let phase = row.get("phase").and_then(JsonValue::as_str).unwrap();
+                let code = row.get("code").and_then(JsonValue::as_str).unwrap();
+                assert!(!phase.is_empty() && !code.is_empty());
+                if let Some(uid) = row.get("unit_id").and_then(JsonValue::as_str) {
+                    assert!(is_hex64(uid));
+                }
+                if phase == "execute" {
+                    let uid = row
+                        .get("unit_id")
+                        .and_then(JsonValue::as_str)
+                        .expect("execute failure requires unit_id");
+                    let cid = row
+                        .get("call_id")
+                        .and_then(JsonValue::as_int)
+                        .expect("execute failure requires call_id");
+                    assert_eq!(
+                        pending.get(&cid).map(String::as_str),
+                        Some(uid),
+                        "execute failure lacks matching entered event"
+                    );
+                }
+                saw_failure = true;
+            }
+            "end" => {
+                assert_eq!(idx, rows.len() - 1, "early end event");
+                assert_eq!(row.get("entry_count").and_then(JsonValue::as_int), Some(entries));
+                assert_eq!(row.get("return_count").and_then(JsonValue::as_int), Some(returns));
+                assert_eq!(
+                    row.get("status").and_then(JsonValue::as_str),
+                    Some(expected_status)
+                );
+                assert_eq!(row.get("exit").and_then(JsonValue::as_int), Some(expected_exit));
+                if expected_status == "ok" {
+                    assert!(!saw_failure);
+                    assert!(entries >= 1 && pending.is_empty());
+                } else {
+                    assert!(saw_failure);
+                }
+            }
+            other => panic!("unexpected JIT event kind '{}'", other),
+        }
+    }
+    assert_eq!(
+        rows.last().and_then(|r| r.get("event")).and_then(JsonValue::as_str),
+        Some("end")
+    );
+    rows
 }
 
 #[test]
@@ -577,8 +837,7 @@ fn markov_lexicon_and_parameterized_full_state_q4_lowering() {
     assert!(run_5.status.success());
     assert_ne!(run_base.stdout, run_5.stdout);
 
-    if let (Some(dec_bin), Some(req_root)) = (find_jit_dec_bin(), find_r08_request_root()) {
-        let aod_root = req_root.join("cicode/toolchain/aod");
+    if let Some((dec_bin, aod_root)) = live_jit_env() {
         let aot_4 = Command::new(cicode_bin())
             .args(["run", "--backend", "dec-aot", "--dec-bin"])
             .arg(&dec_bin)
@@ -737,24 +996,90 @@ fn main_declaration_export_import_and_mutation_invalidation() {
     assert!(!chk_mut.status.success());
     assert!(String::from_utf8_lossy(&chk_mut.stdout).contains("DeclarationDigestMismatch"));
 
-    // Also verify the authored delivery consumers if present!
-    if let (Some(deliv), Some(dec_bin), Some(req_root)) = (
-        find_delivery_root(),
-        find_jit_dec_bin(),
-        find_r08_request_root(),
-    ) {
-        let aod_root = req_root.join("cicode/toolchain/aod");
-        for sub in ["manual_i", "manual_ii"] {
-            let ci = deliv.join("manual_imports").join(sub).join("cadence_import.ci");
-            let r = Command::new(cicode_bin())
+    // Verify authored Manual I & Manual II `cadence_import.ci` consumers via `dec-aot`!
+    if let Some((dec_bin, aod_root)) = live_jit_env() {
+        let m1_tree = tmp.path().join("m1_cadence_tree");
+        fs::create_dir_all(m1_tree.join("cicode/main")).unwrap();
+        fs::create_dir_all(m1_tree.join("manual/cicode/cadence")).unwrap();
+        fs::copy(
+            aod_root.join("cicode/main/relational_cadence.ci"),
+            m1_tree.join("cicode/main/relational_cadence.ci"),
+        )
+        .unwrap();
+        for f in ["cadence_import.ci", "manual_one_cadence_adapter.dec"] {
+            fs::copy(
+                aod_root.join("manual/cicode/cadence").join(f),
+                m1_tree.join("manual/cicode/cadence").join(f),
+            )
+            .unwrap();
+        }
+        let m1_ci = m1_tree.join("manual/cicode/cadence/cadence_import.ci");
+        let r_m1 = Command::new(cicode_bin())
+            .args(["run", "--backend", "dec-aot", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&m1_ci)
+            .output()
+            .unwrap();
+        assert!(
+            r_m1.status.success(),
+            "manual_i cadence_import failed: {}",
+            String::from_utf8_lossy(&r_m1.stderr)
+        );
+        assert_eq!(
+            r_m1.stdout,
+            fs::read(aod_root.join("manual/cicode/cadence/expected.stdout")).unwrap()
+        );
+
+        if let Some(m2_root) = live_manual2_root() {
+            let m2_tree = tmp.path().join("m2_cadence_tree");
+            let m2_stage = tmp.path().join("m2_cadence_stage");
+            fs::create_dir_all(m2_tree.join("cicode/main")).unwrap();
+            fs::create_dir_all(m2_tree.join("manual2/cicode/cadence")).unwrap();
+            fs::create_dir_all(&m2_stage).unwrap();
+            fs::copy(
+                m2_root.join("cicode/main/relational_cadence.ci"),
+                m2_tree.join("cicode/main/relational_cadence.ci"),
+            )
+            .unwrap();
+            fs::copy(
+                m2_root.join("manual2/cicode/cadence/cadence_import.ci"),
+                m2_tree.join("manual2/cicode/cadence/cadence_import.ci"),
+            )
+            .unwrap();
+            fs::copy(
+                m2_root.join("manual2/cicode/cadence/manual_two_cadence_adapter.dec"),
+                m2_stage.join("manual_two_cadence_adapter.dec"),
+            )
+            .unwrap();
+            for dep in ["calculus.dec", "roster_1_118.dec"] {
+                fs::copy(
+                    m2_root.join("manual2/dec").join(dep),
+                    m2_stage.join(dep),
+                )
+                .unwrap();
+            }
+            let m2_ci = m2_tree.join("manual2/cicode/cadence/cadence_import.ci");
+            let r_m2 = Command::new(cicode_bin())
                 .args(["run", "--backend", "dec-aot", "--dec-bin"])
                 .arg(&dec_bin)
                 .arg("-I")
                 .arg(&aod_root)
-                .arg(&ci)
+                .arg("--stage-dir")
+                .arg(&m2_stage)
+                .arg(&m2_ci)
                 .output()
                 .unwrap();
-            assert!(r.status.success(), "{} failed: {}", sub, String::from_utf8_lossy(&r.stderr));
+            assert!(
+                r_m2.status.success(),
+                "manual_ii cadence_import failed: {}",
+                String::from_utf8_lossy(&r_m2.stderr)
+            );
+            assert_eq!(
+                r_m2.stdout,
+                fs::read(m2_root.join("manual2/cicode/cadence/expected.stdout")).unwrap()
+            );
         }
     }
 }
@@ -777,6 +1102,8 @@ fn jit_session_library_api_and_cli_conformance() {
     assert_eq!(err_missing.phase, "dispatch");
     assert_eq!(err_missing.code, "dispatch_unavailable");
     assert_eq!(err_missing.exit_code, 70);
+    let missing_rows = assert_valid_jit_witness(&missing_ev, "error", 70);
+    assert_eq!(missing_rows.len(), 3);
 
     // Unwritable evidence destination rejection (`evidence / evidence_io`, exit 73)!
     let err_ev = JitSession::open(JitConfig {
@@ -791,26 +1118,36 @@ fn jit_session_library_api_and_cli_conformance() {
     assert_eq!(err_ev.code, "evidence_io");
     assert_eq!(err_ev.exit_code, 73);
 
-    if let Some(req_root) = find_r08_request_root() {
-        let aot_only_bin = req_root.join("cicode/toolchain/dec-linux-x86_64");
-        if aot_only_bin.is_file() {
-            let err_aot_only = JitSession::open(JitConfig {
-                dec_bin: Some(aot_only_bin),
-                cache_dir: cache_dir.clone(),
-                ..JitConfig::default()
-            })
-            .err()
-            .expect("AOT-only dec binary must be rejected by JitSession");
-            assert_eq!(err_aot_only.phase, "dispatch");
-            assert_eq!(err_aot_only.code, "dispatch_unavailable");
-            assert_eq!(err_aot_only.exit_code, 70);
-        }
-    }
+    // Unconditional AOT-only binary rejection (synthetic `fake_aot_only_dec.sh` exiting 2 on `jit`)!
+    let fake_aot_only_bin = tmp.path().join("fake_aot_only_dec.sh");
+    write_executable_script(
+        &fake_aot_only_bin,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"jit\" ]; then\n  echo \"dec: unknown command jit\" >&2\n  exit 2\nfi\nexit 0\n",
+    );
+    let aot_only_ev = tmp.path().join("aot_only_rejected.jsonl");
+    let err_aot_only = JitSession::open(JitConfig {
+        dec_bin: Some(fake_aot_only_bin.clone()),
+        cache_dir: cache_dir.clone(),
+        evidence_path: Some(aot_only_ev.clone()),
+        ..JitConfig::default()
+    })
+    .err()
+    .expect("AOT-only dec binary must be rejected by JitSession");
+    assert_eq!(err_aot_only.phase, "dispatch");
+    assert_eq!(err_aot_only.code, "dispatch_unavailable");
+    assert_eq!(err_aot_only.exit_code, 70);
+    let aot_only_rows = assert_valid_jit_witness(&aot_only_ev, "error", 70);
+    assert_eq!(aot_only_rows.len(), 3);
+    assert_eq!(
+        aot_only_rows[0]
+            .get("compiler_sha256")
+            .and_then(JsonValue::as_str),
+        Some(sha256_hex(&fs::read(&fake_aot_only_bin).unwrap()).as_str())
+    );
 
-    let (Some(dec_bin), Some(req_root)) = (find_jit_dec_bin(), find_r08_request_root()) else {
+    let Some((dec_bin, aod_root)) = live_jit_env() else {
         return;
     };
-    let aod_root = req_root.join("cicode/toolchain/aod");
 
     // Author a pure-num CICode unit with `when ... otherwise` guard, bounded `for each` loop, and local `.dec` adapter!
     let adapter_dec = tmp.path().join("scale_adapter.dec");
@@ -889,6 +1226,11 @@ fn jit_session_library_api_and_cli_conformance() {
 
     sess1.close().unwrap();
     assert!(sess1.is_closed());
+    let sess1_rows = assert_valid_jit_witness(&sess1_ev, "ok", 0);
+    assert_eq!(
+        sess1_rows.last().unwrap().get("entry_count").and_then(JsonValue::as_int),
+        Some(3)
+    );
 
     // Closed-handle rejection!
     let closed_err = sess1.invoke(&h_a, &[]).unwrap_err();
@@ -954,32 +1296,44 @@ fn jit_session_library_api_and_cli_conformance() {
     sess3.close().unwrap();
 
     // 4. Manual I & Manual II AOT vs JIT byte-identical stdout parity!
-    for (name, dir_rel, extra_deps) in [
-        ("manual_i", "cicode/manual_i", false),
-        ("manual_ii", "cicode/manual_ii", true),
-    ] {
-        let ex_dir = req_root.join(dir_rel);
-        let stage = tmp.path().join(format!("stage_{}", name));
-        fs::create_dir_all(&stage).unwrap();
-        let view_name = if extra_deps {
-            "manual_two_view.dec"
-        } else {
-            "manual_one_view.dec"
-        };
-        fs::copy(ex_dir.join(view_name), stage.join(view_name)).unwrap();
-        if extra_deps {
-            for dep in ["calculus.dec", "roster_1_118.dec"] {
-                fs::copy(
-                    req_root
-                        .join("cicode/toolchain/aod-manual-volume-2/manual2/dec")
-                        .join(dep),
-                    stage.join(dep),
-                )
-                .unwrap();
-            }
+    let mut parity_cases: Vec<(String, PathBuf, PathBuf, Vec<u8>)> = Vec::new();
+    {
+        let m1_src_dir = aod_root.join("manual/cicode/rc035");
+        let stage_m1 = tmp.path().join("stage_manual_i");
+        fs::create_dir_all(&stage_m1).unwrap();
+        fs::copy(
+            m1_src_dir.join("manual_one_view.dec"),
+            stage_m1.join("manual_one_view.dec"),
+        )
+        .unwrap();
+        let m1_ci = stage_m1.join("example.ci");
+        fs::copy(m1_src_dir.join("example.ci"), &m1_ci).unwrap();
+        let expected_m1 = fs::read(m1_src_dir.join("expected.stdout")).unwrap();
+        parity_cases.push(("manual_i".to_string(), stage_m1, m1_ci, expected_m1));
+    }
+    if let Some(m2_root) = live_manual2_root() {
+        let m2_src_dir = m2_root.join("manual2/cicode/coupled");
+        let stage_m2 = tmp.path().join("stage_manual_ii");
+        fs::create_dir_all(&stage_m2).unwrap();
+        fs::copy(
+            m2_src_dir.join("manual_two_view.dec"),
+            stage_m2.join("manual_two_view.dec"),
+        )
+        .unwrap();
+        for dep in ["calculus.dec", "roster_1_118.dec"] {
+            fs::copy(
+                m2_root.join("manual2/dec").join(dep),
+                stage_m2.join(dep),
+            )
+            .unwrap();
         }
-        let expected_stdout = fs::read(ex_dir.join("expected.stdout")).unwrap();
-        let ci_file = ex_dir.join("example.ci");
+        let m2_ci = stage_m2.join("example.ci");
+        fs::copy(m2_src_dir.join("example.ci"), &m2_ci).unwrap();
+        let expected_m2 = fs::read(m2_src_dir.join("expected.stdout")).unwrap();
+        parity_cases.push(("manual_ii".to_string(), stage_m2, m2_ci, expected_m2));
+    }
+
+    for (name, stage, ci_file, expected_stdout) in parity_cases {
         let jit_ev = tmp.path().join(format!("{}_jit.jsonl", name));
 
         let aot_run = Command::new(cicode_bin())
@@ -992,7 +1346,12 @@ fn jit_session_library_api_and_cli_conformance() {
             .arg(&ci_file)
             .output()
             .unwrap();
-        assert!(aot_run.status.success(), "{}", String::from_utf8_lossy(&aot_run.stderr));
+        assert!(
+            aot_run.status.success(),
+            "{} dec-aot failed: {}",
+            name,
+            String::from_utf8_lossy(&aot_run.stderr)
+        );
         assert_eq!(aot_run.stdout, expected_stdout);
 
         let jit_run = Command::new(cicode_bin())
@@ -1007,8 +1366,14 @@ fn jit_session_library_api_and_cli_conformance() {
             .arg(&ci_file)
             .output()
             .unwrap();
-        assert!(jit_run.status.success(), "{}", String::from_utf8_lossy(&jit_run.stderr));
+        assert!(
+            jit_run.status.success(),
+            "{} jit failed: {}",
+            name,
+            String::from_utf8_lossy(&jit_run.stderr)
+        );
         assert_eq!(jit_run.stdout, expected_stdout);
+        assert_valid_jit_witness(&jit_ev, "ok", 0);
     }
 }
 
@@ -1077,18 +1442,11 @@ fn analyze_and_compare_full_state_before_shell_projection() {
     let tv = fix_doc.get("q4_memory_adjacent_step_tv").unwrap().as_array().unwrap();
     assert_eq!(tv[0].get("value").and_then(JsonValue::as_str), Some("25/432"));
     assert_eq!(tv[1].get("value").and_then(JsonValue::as_str), Some("871/314928"));
-
-    if let Some(req_root) = find_r08_request_root() {
-        let pinned_fix = parse_json(
-            &fs::read_to_string(req_root.join("fixtures/markov_example.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(fix_doc.get("cases"), pinned_fix.get("cases"));
-        assert_eq!(
-            fix_doc.get("q4_memory_adjacent_step_tv"),
-            pinned_fix.get("q4_memory_adjacent_step_tv")
-        );
-    }
+    let base_cases = fix_doc.get("cases").unwrap().as_array().unwrap();
+    assert_eq!(base_cases.len(), 5);
+    assert_eq!(base_cases[2].get("variance").and_then(JsonValue::as_str), Some("81"));
+    assert_eq!(base_cases[3].get("variance").and_then(JsonValue::as_str), Some("3802"));
+    assert_eq!(base_cases[4].get("variance").and_then(JsonValue::as_str), Some("22571"));
 
     // 2. Challenge setup: doubling carrier durations (`122, 274, 18`) quadruples variance (`[81, 3802, 22571]` -> `[324, 15208, 90284]`)!
     let setup_2x = tmp.path().join("setup_2x.json");
@@ -1250,4 +1608,448 @@ fn analyze_and_compare_full_state_before_shell_projection() {
     );
     assert_eq!(diff.get("label").and_then(JsonValue::as_str), Some("(3,0)"));
     assert!(diff.get("source_span").unwrap().get("line").is_some());
+}
+
+#[test]
+fn jit_evidence_tracing_and_negative_controls() {
+    let tmp = TempDirGuard::new("jit-neg-controls");
+    let unit_ci = tmp.path().join("simple_unit.ci");
+    fs::write(
+        &unit_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope simple_unit frozen:\n",
+            "    given immutable count x = 5\n",
+            "    step s0:\n",
+            "        verify x >= 0 strictly\n",
+            "        otherwise hold with HOLD_NEG_X\n",
+            "    step s1 after s0:\n",
+            "        compute x + 2 from x + 2\n",
+            "        yielding immutable count y\n",
+            "    emit y\n",
+            "    falsify when:\n",
+            "        y < 0\n"
+        ),
+    )
+    .unwrap();
+
+    // 1. `cicode jit --target bogus_target --evidence <ev> <unit.ci>` -> exit 66 + 3 valid JSONL rows!
+    let bogus_target_ev = tmp.path().join("bogus_target.jsonl");
+    let out_bogus = Command::new(cicode_bin())
+        .args(["jit", "--target", "bogus_target", "--evidence"])
+        .arg(&bogus_target_ev)
+        .arg(&unit_ci)
+        .output()
+        .unwrap();
+    assert_eq!(out_bogus.status.code(), Some(66));
+    let bogus_rows = assert_valid_jit_witness(&bogus_target_ev, "error", 66);
+    assert_eq!(bogus_rows.len(), 3);
+    assert_eq!(
+        bogus_rows[1].get("phase").and_then(JsonValue::as_str),
+        Some("admit")
+    );
+    assert_eq!(
+        bogus_rows[1].get("code").and_then(JsonValue::as_str),
+        Some("unsupported_target")
+    );
+
+    // Non-executable compile target (`mermaid`) in `cicode jit` -> exit 66 + 3 valid JSONL rows!
+    let mermaid_target_ev = tmp.path().join("mermaid_target.jsonl");
+    let out_mermaid = Command::new(cicode_bin())
+        .args(["jit", "--target", "mermaid", "--evidence"])
+        .arg(&mermaid_target_ev)
+        .arg(&unit_ci)
+        .output()
+        .unwrap();
+    assert_eq!(out_mermaid.status.code(), Some(66));
+    let mermaid_rows = assert_valid_jit_witness(&mermaid_target_ev, "error", 66);
+    assert_eq!(mermaid_rows.len(), 3);
+    assert_eq!(
+        mermaid_rows[1].get("phase").and_then(JsonValue::as_str),
+        Some("admit")
+    );
+    assert_eq!(
+        mermaid_rows[1].get("code").and_then(JsonValue::as_str),
+        Some("unsupported_target")
+    );
+
+    // 2. `cicode jit --evidence <ev>` (missing `<file.ci>`) & unknown flag before `--evidence` -> exit 64 + 3 valid rows,
+    //    while unwritable `--evidence /nonexistent_dir/ev.jsonl` exits 73 (`evidence_io`)!
+    let missing_file_ev = tmp.path().join("missing_file.jsonl");
+    let out_missing_file = Command::new(cicode_bin())
+        .args(["jit", "--evidence"])
+        .arg(&missing_file_ev)
+        .output()
+        .unwrap();
+    assert_eq!(out_missing_file.status.code(), Some(64));
+    let mf_rows = assert_valid_jit_witness(&missing_file_ev, "error", 64);
+    assert_eq!(mf_rows.len(), 3);
+    assert_eq!(
+        mf_rows[1].get("phase").and_then(JsonValue::as_str),
+        Some("usage")
+    );
+    assert_eq!(
+        mf_rows[1].get("code").and_then(JsonValue::as_str),
+        Some("invalid_arguments")
+    );
+
+    // Unknown flag BEFORE `--evidence <ev>` still pre-scans `<ev>` and emits 3 valid rows!
+    let bad_flag_ev = tmp.path().join("bad_flag_prescan.jsonl");
+    let out_bad_flag = Command::new(cicode_bin())
+        .args(["jit", "--unknown-flag-before-ev", "--evidence"])
+        .arg(&bad_flag_ev)
+        .arg(&unit_ci)
+        .output()
+        .unwrap();
+    assert_eq!(out_bad_flag.status.code(), Some(64));
+    let bf_rows = assert_valid_jit_witness(&bad_flag_ev, "error", 64);
+    assert_eq!(bf_rows.len(), 3);
+    assert_eq!(
+        bf_rows[1].get("phase").and_then(JsonValue::as_str),
+        Some("usage")
+    );
+    assert_eq!(
+        bf_rows[1].get("code").and_then(JsonValue::as_str),
+        Some("invalid_arguments")
+    );
+
+    // Invalid `--operand` and `--repeat 0` -> exit 64 + 3 valid rows!
+    for (idx, extra) in [
+        vec!["--operand", "missing_equals"],
+        vec!["--repeat", "0"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let op_ev = tmp.path().join(format!("bad_opt_{}.jsonl", idx));
+        let out_op = Command::new(cicode_bin())
+            .arg("jit")
+            .args(&extra)
+            .arg("--evidence")
+            .arg(&op_ev)
+            .arg(&unit_ci)
+            .output()
+            .unwrap();
+        assert_eq!(out_op.status.code(), Some(64));
+        let op_rows = assert_valid_jit_witness(&op_ev, "error", 64);
+        assert_eq!(op_rows.len(), 3);
+        assert_eq!(
+            op_rows[1].get("code").and_then(JsonValue::as_str),
+            Some("invalid_arguments")
+        );
+    }
+
+    // Unwritable `--evidence` on pre-session errors MUST return exit 73 (`evidence / evidence_io`)!
+    let unwritable_ev = tmp.path().join("nonexistent_dir").join("ev.jsonl");
+    let out_unw_target = Command::new(cicode_bin())
+        .args(["jit", "--target", "bogus_target", "--evidence"])
+        .arg(&unwritable_ev)
+        .arg(&unit_ci)
+        .output()
+        .unwrap();
+    assert_eq!(out_unw_target.status.code(), Some(73));
+    assert!(String::from_utf8_lossy(&out_unw_target.stderr).contains("evidence_io"));
+
+    let out_unw_flag = Command::new(cicode_bin())
+        .args(["jit", "--unknown-flag", "--evidence"])
+        .arg(&unwritable_ev)
+        .output()
+        .unwrap();
+    assert_eq!(out_unw_flag.status.code(), Some(73));
+    assert!(String::from_utf8_lossy(&out_unw_flag.stderr).contains("evidence_io"));
+
+    // `cicode jit session` pre-session errors (missing `--plan` -> 64, bad target in plan -> 66, unwritable -> 73)!
+    let sess_missing_plan_ev = tmp.path().join("sess_missing_plan.jsonl");
+    let out_sess_mp = Command::new(cicode_bin())
+        .args(["jit", "session", "--evidence"])
+        .arg(&sess_missing_plan_ev)
+        .output()
+        .unwrap();
+    assert_eq!(out_sess_mp.status.code(), Some(64));
+    assert_eq!(
+        assert_valid_jit_witness(&sess_missing_plan_ev, "error", 64).len(),
+        3
+    );
+
+    let bad_target_plan = tmp.path().join("bad_target_plan.json");
+    fs::write(
+        &bad_target_plan,
+        format!(
+            r#"{{"units":[{{"id":"u1","file":"{}","target":"bogus_target"}}],"calls":[{{"unit":"u1"}}]}}"#,
+            unit_ci.display()
+        ),
+    )
+    .unwrap();
+    let sess_bad_target_ev = tmp.path().join("sess_bad_target.jsonl");
+    let out_sess_bt = Command::new(cicode_bin())
+        .args(["jit", "session", "--plan"])
+        .arg(&bad_target_plan)
+        .arg("--evidence")
+        .arg(&sess_bad_target_ev)
+        .output()
+        .unwrap();
+    assert_eq!(out_sess_bt.status.code(), Some(66));
+    let sbt_rows = assert_valid_jit_witness(&sess_bad_target_ev, "error", 66);
+    assert_eq!(sbt_rows.len(), 3);
+    assert_eq!(
+        sbt_rows[1].get("code").and_then(JsonValue::as_str),
+        Some("unsupported_target")
+    );
+
+    let out_sess_unw = Command::new(cicode_bin())
+        .args(["jit", "session", "--bad-opt", "--evidence"])
+        .arg(&unwritable_ev)
+        .output()
+        .unwrap();
+    assert_eq!(out_sess_unw.status.code(), Some(73));
+
+    // 3. Stateful fake `dec` binary exercising post-run witness validation branches AND Drop flushing WITHOUT `sess.close()`!
+    let make_fake_dec = |name: &str, mode: &str| -> PathBuf {
+        let state_file = tmp.path().join(format!("{}_count.txt", name));
+        let script_path = tmp.path().join(format!("{}.sh", name));
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "$#" -eq 1 ] && [ "$1" = "jit" ]; then
+    echo "usage: dec jit [--evidence <path>] <file.dec>" >&2
+    exit 64
+fi
+SUB_EV=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--evidence" ]; then
+        shift
+        SUB_EV="$1"
+    fi
+    shift
+done
+CNT=0
+if [ -f "{state}" ]; then
+    CNT=$(cat "{state}")
+fi
+CNT=$((CNT + 1))
+printf "%s" "$CNT" > "{state}"
+SHA_A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+SHA_B="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+SHA_C="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+MODE="{mode}"
+if [ "$MODE" = "omit_returned" ] && [ "$CNT" -eq 1 ]; then
+    cat <<EOF > "$SUB_EV"
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":0,"event":"start","requested_backend":"jit","target_abi":"dec-num-jit-linux-x86_64-v1","process_id":4242,"compiler_sha256":"$SHA_C","runtime_sha256":"$SHA_C"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":1,"event":"compiled","unit_id":"$SHA_C","entry":"main","code_sha256":"$SHA_A","signature":{{"parameters":[],"result":"()"}},"sources":[{{"path":"main.dec","sha256":"$SHA_C"}}]}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":2,"event":"ready","unit_id":"$SHA_C","code_sha256":"$SHA_A","process_id":4242,"target_abi":"dec-num-jit-linux-x86_64-v1"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":3,"event":"entered","unit_id":"$SHA_C","code_sha256":"$SHA_A","call_id":1,"entry_count":1,"actual_backend":"jit","process_id":4242}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":4,"event":"end","status":"ok","exit":0,"entry_count":1,"return_count":0}}
+EOF
+    exit 0
+fi
+if [ "$MODE" = "ok_then_omit_returned" ] && [ "$CNT" -eq 2 ]; then
+    cat <<EOF > "$SUB_EV"
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":0,"event":"start","requested_backend":"jit","target_abi":"dec-num-jit-linux-x86_64-v1","process_id":4242,"compiler_sha256":"$SHA_C","runtime_sha256":"$SHA_C"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":1,"event":"compiled","unit_id":"$SHA_C","entry":"main","code_sha256":"$SHA_A","signature":{{"parameters":[],"result":"()"}},"sources":[{{"path":"main.dec","sha256":"$SHA_C"}}]}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":2,"event":"ready","unit_id":"$SHA_C","code_sha256":"$SHA_A","process_id":4242,"target_abi":"dec-num-jit-linux-x86_64-v1"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":3,"event":"entered","unit_id":"$SHA_C","code_sha256":"$SHA_A","call_id":1,"entry_count":1,"actual_backend":"jit","process_id":4242}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":4,"event":"end","status":"ok","exit":0,"entry_count":1,"return_count":0}}
+EOF
+    exit 0
+fi
+if [ "$MODE" = "omit_entered" ]; then
+    cat <<EOF > "$SUB_EV"
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":0,"event":"start","requested_backend":"jit","target_abi":"dec-num-jit-linux-x86_64-v1","process_id":4242,"compiler_sha256":"$SHA_C","runtime_sha256":"$SHA_C"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":1,"event":"compiled","unit_id":"$SHA_C","entry":"main","code_sha256":"$SHA_A","signature":{{"parameters":[],"result":"()"}},"sources":[{{"path":"main.dec","sha256":"$SHA_C"}}]}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":2,"event":"ready","unit_id":"$SHA_C","code_sha256":"$SHA_A","process_id":4242,"target_abi":"dec-num-jit-linux-x86_64-v1"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":3,"event":"end","status":"ok","exit":0,"entry_count":0,"return_count":0}}
+EOF
+    exit 0
+fi
+if [ "$MODE" = "omit_compiled" ]; then
+    cat <<EOF > "$SUB_EV"
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":0,"event":"start","requested_backend":"jit","target_abi":"dec-num-jit-linux-x86_64-v1","process_id":4242,"compiler_sha256":"$SHA_C","runtime_sha256":"$SHA_C"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":1,"event":"end","status":"ok","exit":0,"entry_count":0,"return_count":0}}
+EOF
+    exit 0
+fi
+if [ "$MODE" = "wrong_backend" ]; then
+    cat <<EOF > "$SUB_EV"
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":0,"event":"start","requested_backend":"jit","target_abi":"dec-num-jit-linux-x86_64-v1","process_id":4242,"compiler_sha256":"$SHA_C","runtime_sha256":"$SHA_C"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":1,"event":"compiled","unit_id":"$SHA_C","entry":"main","code_sha256":"$SHA_A","signature":{{"parameters":[],"result":"()"}},"sources":[{{"path":"main.dec","sha256":"$SHA_C"}}]}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":2,"event":"ready","unit_id":"$SHA_C","code_sha256":"$SHA_A","process_id":4242,"target_abi":"dec-num-jit-linux-x86_64-v1"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":3,"event":"entered","unit_id":"$SHA_C","code_sha256":"$SHA_A","call_id":1,"entry_count":1,"actual_backend":"static-elf","process_id":4242}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":4,"event":"returned","unit_id":"$SHA_C","call_id":1,"value":{{"kind":"unit"}}}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":5,"event":"end","status":"ok","exit":0,"entry_count":1,"return_count":1}}
+EOF
+    exit 0
+fi
+if [ "$MODE" = "missing_code_sha" ]; then
+    cat <<EOF > "$SUB_EV"
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":0,"event":"start","requested_backend":"jit","target_abi":"dec-num-jit-linux-x86_64-v1","process_id":4242,"compiler_sha256":"$SHA_C","runtime_sha256":"$SHA_C"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":1,"event":"compiled","unit_id":"$SHA_C","entry":"main","signature":{{"parameters":[],"result":"()"}},"sources":[{{"path":"main.dec","sha256":"$SHA_C"}}]}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":2,"event":"end","status":"ok","exit":0,"entry_count":0,"return_count":0}}
+EOF
+    exit 0
+fi
+CODE_SHA="$SHA_A"
+if [ "$MODE" = "mutate_warm_sha" ] && [ "$CNT" -ge 2 ]; then
+    CODE_SHA="$SHA_B"
+fi
+cat <<EOF > "$SUB_EV"
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":0,"event":"start","requested_backend":"jit","target_abi":"dec-num-jit-linux-x86_64-v1","process_id":4242,"compiler_sha256":"$SHA_C","runtime_sha256":"$SHA_C"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":1,"event":"compiled","unit_id":"$SHA_C","entry":"main","code_sha256":"$CODE_SHA","signature":{{"parameters":[],"result":"()"}},"sources":[{{"path":"main.dec","sha256":"$SHA_C"}}]}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":2,"event":"ready","unit_id":"$SHA_C","code_sha256":"$CODE_SHA","process_id":4242,"target_abi":"dec-num-jit-linux-x86_64-v1"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":3,"event":"entered","unit_id":"$SHA_C","code_sha256":"$CODE_SHA","call_id":1,"entry_count":1,"actual_backend":"jit","process_id":4242}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":4,"event":"returned","unit_id":"$SHA_C","call_id":1,"value":{{"kind":"unit"}}}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":5,"event":"end","status":"ok","exit":0,"entry_count":1,"return_count":1}}
+EOF
+exit 0
+"#,
+            state = state_file.display(),
+            mode = mode
+        );
+        write_executable_script(&script_path, &script);
+        script_path
+    };
+
+    // 3a. Omitting `returned` (both immediate invoke #1 and stateful invoke #2 after invoke #1 succeeds) -> exit 74, WITHOUT calling `sess.close()`!
+    {
+        let fake_bin = make_fake_dec("fake_omit_ret_1", "omit_returned");
+        let ev = tmp.path().join("omit_ret_1.jsonl");
+        let mut sess = JitSession::open(JitConfig {
+            dec_bin: Some(fake_bin),
+            cache_dir: tmp.path().join("cache_or1"),
+            evidence_path: Some(ev.clone()),
+            ..JitConfig::default()
+        })
+        .unwrap();
+        let h = sess.admit(&unit_ci).unwrap();
+        let err = sess.invoke(&h, &[]).unwrap_err();
+        assert_eq!(err.phase, "execute");
+        assert_eq!(err.code, "runtime_trap");
+        assert_eq!(err.exit_code, 74);
+        assert!(err.message.contains("omitted returned event"));
+        // Verify evidence is ALREADY flushed before `sess` is closed or dropped!
+        assert_valid_jit_witness(&ev, "error", 74);
+        drop(sess);
+        assert_valid_jit_witness(&ev, "error", 74);
+    }
+    {
+        let fake_bin = make_fake_dec("fake_omit_ret_2", "ok_then_omit_returned");
+        let ev = tmp.path().join("omit_ret_2.jsonl");
+        let mut sess = JitSession::open(JitConfig {
+            dec_bin: Some(fake_bin),
+            cache_dir: tmp.path().join("cache_or2"),
+            evidence_path: Some(ev.clone()),
+            ..JitConfig::default()
+        })
+        .unwrap();
+        let h = sess.admit(&unit_ci).unwrap();
+        assert!(sess.invoke(&h, &[]).is_ok());
+        let err = sess.invoke(&h, &[]).unwrap_err();
+        assert_eq!(err.exit_code, 74);
+        drop(sess); // intentionally omit `sess.close()`
+        let rows = assert_valid_jit_witness(&ev, "error", 74);
+        assert_eq!(rows.last().unwrap().get("entry_count").and_then(JsonValue::as_int), Some(2));
+        assert_eq!(rows.last().unwrap().get("return_count").and_then(JsonValue::as_int), Some(1));
+    }
+
+    // 3b. Omitting `entered`, omitting `compiled`, `actual_backend != "jit"`, and missing `code_sha256` -> all exit 70 WITHOUT `sess.close()`!
+    for (tag, mode, exp_phase, exp_code) in [
+        ("omit_entered", "omit_entered", "dispatch", "dispatch_unavailable"),
+        ("omit_compiled", "omit_compiled", "materialize", "materialization_failed"),
+        ("wrong_backend", "wrong_backend", "dispatch", "dispatch_unavailable"),
+        ("missing_code_sha", "missing_code_sha", "materialize", "materialization_failed"),
+    ] {
+        let fake_bin = make_fake_dec(tag, mode);
+        let ev = tmp.path().join(format!("{}.jsonl", tag));
+        let mut sess = JitSession::open(JitConfig {
+            dec_bin: Some(fake_bin),
+            cache_dir: tmp.path().join(format!("cache_{}", tag)),
+            evidence_path: Some(ev.clone()),
+            ..JitConfig::default()
+        })
+        .unwrap();
+        let h = sess.admit(&unit_ci).unwrap();
+        let err = sess.invoke(&h, &[]).unwrap_err();
+        assert_eq!(err.phase, exp_phase, "{}", tag);
+        assert_eq!(err.code, exp_code, "{}", tag);
+        assert_eq!(err.exit_code, 70, "{}", tag);
+        assert_valid_jit_witness(&ev, "error", 70);
+        drop(sess);
+        assert_valid_jit_witness(&ev, "error", 70);
+    }
+
+    // 3c. Mutating `code_sha256` on warm cache hit -> exit 70 WITHOUT `sess.close()`!
+    {
+        let fake_bin = make_fake_dec("fake_mutate_warm", "mutate_warm_sha");
+        let ev = tmp.path().join("mutate_warm_sha.jsonl");
+        let mut sess = JitSession::open(JitConfig {
+            dec_bin: Some(fake_bin),
+            cache_dir: tmp.path().join("cache_mutate_warm"),
+            evidence_path: Some(ev.clone()),
+            ..JitConfig::default()
+        })
+        .unwrap();
+        let h = sess.admit(&unit_ci).unwrap();
+        let first = sess.invoke(&h, &[]).unwrap();
+        assert_eq!(first.cache_status, "miss");
+        let err = sess.invoke(&h, &[]).unwrap_err();
+        assert_eq!(err.phase, "materialize");
+        assert_eq!(err.code, "materialization_failed");
+        assert_eq!(err.exit_code, 70);
+        assert!(err.message.contains("non-deterministic JIT code_sha256 on warm cache hit"));
+        assert_valid_jit_witness(&ev, "error", 70);
+        drop(sess);
+        let rows = assert_valid_jit_witness(&ev, "error", 70);
+        assert_eq!(rows.last().unwrap().get("entry_count").and_then(JsonValue::as_int), Some(1));
+        assert_eq!(rows.last().unwrap().get("return_count").and_then(JsonValue::as_int), Some(1));
+    }
+
+    // 3d. `Drop for JitSession` flushes valid `"ok"` witness when dropped WITHOUT calling `sess.close()`,
+    //     and `cicode jit session` unknown unit alias flushes `dispatch / invalid_handle` (exit 66)!
+    {
+        let fake_ok = make_fake_dec("fake_ok_drop", "ok");
+        let drop_ev = tmp.path().join("drop_without_close.jsonl");
+        {
+            let mut sess = JitSession::open(JitConfig {
+                dec_bin: Some(fake_ok.clone()),
+                cache_dir: tmp.path().join("cache_ok_drop"),
+                evidence_path: Some(drop_ev.clone()),
+                ..JitConfig::default()
+            })
+            .unwrap();
+            let h = sess.admit(&unit_ci).unwrap();
+            sess.invoke(&h, &[]).unwrap();
+            // Intentionally drop `sess` without calling `sess.close()`!
+        }
+        assert_valid_jit_witness(&drop_ev, "ok", 0);
+
+        let bad_alias_plan = tmp.path().join("bad_alias_plan.json");
+        fs::write(
+            &bad_alias_plan,
+            format!(
+                r#"{{"units":[{{"id":"u1","file":"{}"}}],"calls":[{{"unit":"nonexistent_alias"}}]}}"#,
+                unit_ci.display()
+            ),
+        )
+        .unwrap();
+        let bad_alias_ev = tmp.path().join("bad_alias.jsonl");
+        let out_alias = Command::new(cicode_bin())
+            .args(["jit", "session", "--plan"])
+            .arg(&bad_alias_plan)
+            .arg("--dec-bin")
+            .arg(&fake_ok)
+            .arg("--evidence")
+            .arg(&bad_alias_ev)
+            .output()
+            .unwrap();
+        assert_eq!(out_alias.status.code(), Some(66));
+        let alias_rows = assert_valid_jit_witness(&bad_alias_ev, "error", 66);
+        assert_eq!(alias_rows.len(), 3);
+        assert_eq!(
+            alias_rows[1].get("phase").and_then(JsonValue::as_str),
+            Some("dispatch")
+        );
+        assert_eq!(
+            alias_rows[1].get("code").and_then(JsonValue::as_str),
+            Some("invalid_handle")
+        );
+    }
 }

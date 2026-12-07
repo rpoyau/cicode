@@ -71,6 +71,17 @@ impl Target {
             Self::DagJson => "dag",
         }
     }
+
+    pub fn is_jit_executable(self) -> bool {
+        matches!(
+            self,
+            Self::DecNativeManual
+                | Self::DecMarkov
+                | Self::DecCadence
+                | Self::DecTimeline
+                | Self::DecPure
+        )
+    }
 }
 
 pub struct CompileContext<'a> {

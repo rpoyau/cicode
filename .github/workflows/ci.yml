@@ -37,3 +37,25 @@ jobs:
           cargo run --release --offline --bin cicode -- compile --target uow examples/app_schedule_timeline/timeline_app.ci > /tmp/bundle.toml
           python3 -c 'import tomllib, pathlib; d = tomllib.loads(pathlib.Path("/tmp/bundle.toml").read_text()); assert all(k in d for k in ("bundle_id","milestone_id","phase_id","parent_bundle","objective","scope","invariants","validation"))'
           cargo run --release --offline --bin cicode -- compile --target aod-dec examples/02_q4_hinge_walk_audit.ci > /dev/null
+      - name: Bootstrap pinned upstream rpoyau/aod dec and run live dec-aot + JitSession conformance
+        env:
+          AOD_COMMIT: "72877096dbc1b6758283ce70a4255c2279e4f683"
+          MANUAL2_COMMIT: "506fe6e3ca8a523b6a5db9103cd84ff8f4f6b598"
+          RUSTFLAGS: "-D warnings"
+        run: |
+          rm -rf /tmp/aod-upstream /tmp/manual2-upstream /tmp/aod-dec-seed /tmp/aod-dec-seed-target /tmp/dec-seed-linux-x86_64 /tmp/dec-bin
+          git init /tmp/aod-upstream
+          git -C /tmp/aod-upstream fetch --depth 1 https://github.com/rpoyau/aod.git "$AOD_COMMIT"
+          git -C /tmp/aod-upstream checkout FETCH_HEAD
+          git init /tmp/manual2-upstream
+          git -C /tmp/manual2-upstream fetch --depth 1 https://github.com/rpoyau/aod-manual-volume-2.git "$MANUAL2_COMMIT"
+          git -C /tmp/manual2-upstream checkout FETCH_HEAD
+          SEED_COMMIT="$(python3 -c 'import json; print(json.load(open("/tmp/aod-upstream/dec/BOOTSTRAP_SEED.json"))["origin_commit"])')"
+          git init /tmp/aod-dec-seed
+          git -C /tmp/aod-dec-seed fetch --depth 1 https://github.com/rpoyau/aod-dec.git "$SEED_COMMIT"
+          git -C /tmp/aod-dec-seed checkout FETCH_HEAD
+          CARGO_TARGET_DIR=/tmp/aod-dec-seed-target cargo run --release --manifest-path /tmp/aod-dec-seed/Cargo.toml --offline --locked -- bootstrap-verify --compiler /tmp/aod-dec-seed/self_host/dec_seed.dec --emit-stage2 /tmp/dec-seed-linux-x86_64
+          mkdir -p /tmp/dec-bin /tmp/dec-boot-work
+          /tmp/aod-upstream/dec/bootstrap.sh /tmp/dec-seed-linux-x86_64 /tmp/dec-bin/dec /tmp/dec-boot-work
+          CICODE_REQUIRE_DEC_JIT=1 CICODE_REQUIRE_MANUAL2=1 AOD_DEC_BIN=/tmp/dec-bin/dec AOD_ROOT=/tmp/aod-upstream AOD_MANUAL2_ROOT=/tmp/manual2-upstream cargo test --release --offline --test r08_conformance
+          rm -rf /tmp/aod-upstream /tmp/manual2-upstream /tmp/aod-dec-seed /tmp/aod-dec-seed-target /tmp/dec-seed-linux-x86_64 /tmp/dec-bin /tmp/dec-boot-work
