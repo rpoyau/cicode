@@ -1,21 +1,29 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ONE: &str = include_str!("native_manual/manual_one.ci");
 const TWO: &str = include_str!("native_manual/manual_two.ci");
 
+static MANUAL_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
 struct TestFiles(PathBuf);
 
 impl TestFiles {
     fn new() -> Self {
+        let seq = MANUAL_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("cicode-manual-{}-{}", std::process::id(), stamp));
+        let path = std::env::temp_dir().join(format!(
+            "cicode-manual-{}-{}-{}",
+            std::process::id(),
+            stamp,
+            seq
+        ));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
