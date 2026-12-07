@@ -7647,41 +7647,48 @@ fn w7_pass5_cadence_byte_identity_ident_collisions_foreach_parity_and_bigrationa
         return;
     };
 
-    // Also verify 100% parity against `python3 -B -m markov` on `[0, 66]` + `[0, 100]`!
-    for (tag, setup_p, builtin_p) in [
-        ("big_0_66", &big_setup_path, &big_builtin_out),
-        ("huge_0_100", &huge_setup_path, &huge_builtin_out),
-    ] {
-        let py_out = tmp.path().join(format!("{}_py_markov.json", tag));
-        let py_run = Command::new("python3")
-            .args([
-                "-B",
-                "-m",
-                "markov",
-                "exact",
-                "--contract",
-                "aod.markov.full_state.v1",
-                "--setup",
-            ])
-            .arg(setup_p)
-            .arg("--output")
-            .arg(&py_out)
-            .current_dir(&aod_root)
-            .output()
-            .unwrap();
-        assert!(
-            py_run.status.success(),
-            "python3 -B -m markov failed on {}: {}",
-            tag,
-            String::from_utf8_lossy(&py_run.stderr)
-        );
-        let b_doc = parse_json(&fs::read_to_string(builtin_p).unwrap()).unwrap();
-        let py_doc = parse_json(&fs::read_to_string(&py_out).unwrap()).unwrap();
-        assert_eq!(
-            b_doc, py_doc,
-            "JSON parity mismatch vs python3 -m markov on {}",
-            tag
-        );
+    // Also verify 100% parity against `python3 -B -m markov` on `[0, 66]` + `[0, 100]` when `sympy` is installed
+    // (mandatory zero-dep Rust `markov_ref` parity above always runs on every CI runner).
+    let has_sympy = Command::new("python3")
+        .args(["-B", "-c", "import sympy"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_sympy {
+        for (tag, setup_p, builtin_p) in [
+            ("big_0_66", &big_setup_path, &big_builtin_out),
+            ("huge_0_100", &huge_setup_path, &huge_builtin_out),
+        ] {
+            let py_out = tmp.path().join(format!("{}_py_markov.json", tag));
+            let py_run = Command::new("python3")
+                .args([
+                    "-B",
+                    "-m",
+                    "markov",
+                    "exact",
+                    "--contract",
+                    "aod.markov.full_state.v1",
+                    "--setup",
+                ])
+                .arg(setup_p)
+                .arg("--output")
+                .arg(&py_out)
+                .current_dir(&aod_root)
+                .output()
+                .unwrap();
+            assert!(
+                py_run.status.success(),
+                "python3 -B -m markov failed on {}: {}",
+                tag,
+                String::from_utf8_lossy(&py_run.stderr)
+            );
+            let b_doc = parse_json(&fs::read_to_string(builtin_p).unwrap()).unwrap();
+            let py_doc = parse_json(&fs::read_to_string(&py_out).unwrap()).unwrap();
+            assert_eq!(
+                b_doc, py_doc,
+                "JSON parity mismatch vs python3 -m markov on {}",
+                tag
+            );
+        }
     }
 
     // Live `cicode jit` rejects `_`, `_cicode_*`, and reserved `adapter_entry` symbols with `exit 66` (NEVER `exit 65`)!
