@@ -145,6 +145,12 @@ pub fn emit_with_catalog(
             "expected the bound setup falsifier and one ordered emit per observation".into(),
         );
     }
+    if !module.split("::").all(crate::is_valid_dec_ident) {
+        return Err(format!(
+            "invalid D.E.C. module identifier '{}' in dec-native-manual catalog",
+            module
+        ));
+    }
     let mut imports: Vec<String> = Vec::new();
     let mut body = String::new();
     let mut previous = admit.name.as_str();
@@ -154,6 +160,12 @@ pub fn emit_with_catalog(
         let (_, op) = catalog
             .resolve_lowering(&scope.name, setup, metric)
             .map_err(|_| format!("line {}: unbound metric '{metric}' for {setup}", step.line))?;
+        if !crate::is_valid_dec_ident(&op) {
+            return Err(format!(
+                "line {}: invalid D.E.C. operation identifier '{}' in dec-native-manual catalog",
+                step.line, op
+            ));
+        }
         if !matches!(output, Expr::Ident(id) if id == &format!("result_{index}")) {
             return Err(format!(
                 "expected emit of result_{index} in observation order"

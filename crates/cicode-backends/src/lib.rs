@@ -322,8 +322,9 @@ pub(crate) fn sanitize_dec_comment(s: &str) -> String {
     s.replace('\r', "\\r").replace('\n', "\\n")
 }
 
-/// Validates a non-empty ASCII D.E.C. identifier `[A-Za-z_][A-Za-z0-9_]*` (excluding D.E.C. keywords).
-pub(crate) fn is_valid_dec_ident(s: &str) -> bool {
+/// Validates a non-empty ASCII D.E.C. identifier `[A-Za-z_][A-Za-z0-9_]*`
+/// (excluding all `dec.dec` lexer keywords and banned legacy boolean identifiers).
+pub fn is_valid_dec_ident(s: &str) -> bool {
     if matches!(
         s,
         "dec"
@@ -333,9 +334,14 @@ pub(crate) fn is_valid_dec_ident(s: &str) -> bool {
             | "enum"
             | "const"
             | "assert"
+            | "emit"
+            | "where"
+            | "return"
             | "and"
             | "or"
             | "not"
+            | "true"
+            | "false"
             | "with"
     ) {
         return false;
@@ -346,6 +352,235 @@ pub(crate) fn is_valid_dec_ident(s: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DomainSeqKind {
+    List,
+    Tuple,
+    Set,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DomainPureVal {
+    Num(String),
+    Text(String),
+    Window { lo: String, hi: String },
+    NumSeq(DomainSeqKind, Vec<String>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DomainPureEnv {
+    pub vars: BTreeMap<String, DomainPureVal>,
+    pub fields: BTreeMap<(String, String), DomainPureVal>,
+}
+
+fn escape_domain_dec_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+/// Validates every `given` identifier in `scope` against `is_valid_dec_ident` and seeds `DomainPureEnv`
+/// with all concrete pure constant `given` defaults.
+pub(crate) fn build_domain_pure_env(
+    scope: &ScopeDecl,
+    backend_name: &str,
+) -> Result<DomainPureEnv, String> {
+    let mut env = DomainPureEnv::default();
+    for g in scope.givens.iter().chain(scope.midstream_givens.iter()) {
+        if !is_valid_dec_ident(&g.name) {
+            return Err(format!(
+                "line {}: identifier '{}' is not a valid D.E.C. identifier in {} lowering",
+                g.line, g.name, backend_name
+            ));
+        }
+        if let Some(def) = &g.default_expr {
+            if let Ok(val) = lower_domain_expr(def, &env) {
+                env.vars.insert(g.name.clone(), val);
+            }
+        }
+    }
+    Ok(env)
+}
+
+pub(crate) fn lower_domain_expr(expr: &Expr, env: &DomainPureEnv) -> Result<DomainPureVal, String> {
+    match expr {
+        Expr::FoundationNull => {
+            Err("IllicitNullInfinityCoercion: Null / ∞ cannot be coerced to num".to_string())
+        }
+        Expr::Null => Err("null sentinel cannot be lowered to pure-num D.E.C.".to_string()),
+        Expr::Anchor00_8 | Expr::ScopeB0 => {
+            Err("OntologicalCategoryMismatch: anchor/scope token is not numeric".to_string())
+        }
+        Expr::Hinge0H => Ok(DomainPureVal::Num("0_H".to_string())),
+        Expr::Dwell0D => Ok(DomainPureVal::Num("0_D".to_string())),
+        Expr::Vertex0000 => Ok(DomainPureVal::Num("0".to_string())),
+        Expr::Bool(b) => Ok(DomainPureVal::Num(if *b { "1" } else { "0" }.to_string())),
+        Expr::Int(n) => Ok(DomainPureVal::Num(n.to_string())),
+        Expr::Str(s) => Ok(DomainPureVal::Text(format!(
+            "\"{}\"",
+            escape_domain_dec_str(s)
+        ))),
+        Expr::Ident(id) => {
+            if !is_valid_dec_ident(id) {
+                return Err(format!(
+                    "identifier '{}' is not a valid D.E.C. identifier",
+                    id
+                ));
+            }
+            env.vars.get(id).cloned().ok_or_else(|| {
+                format!(
+                    "unbound or symbolic identifier '{}' cannot be lowered to pure-num D.E.C.",
+                    id
+                )
+            })
+        }
+        Expr::Field { base, field } => {
+            if let Expr::Ident(base_id) = base.as_ref() {
+                if let Some(mapped) = env.fields.get(&(base_id.clone(), field.clone())) {
+                    return Ok(mapped.clone());
+                }
+            }
+            match lower_domain_expr(base, env)? {
+                DomainPureVal::Window { lo, hi } => match field.as_str() {
+                    "start" => Ok(DomainPureVal::Num(lo)),
+                    "end" => Ok(DomainPureVal::Num(hi)),
+                    _ => Err(format!("unsupported window field '.{}'", field)),
+                },
+                _ => Err(format!(
+                    "symbolic or record field access '.{}' is unsupported in domain D.E.C. lowering",
+                    field
+                )),
+            }
+        }
+        Expr::Window { start, end } => {
+            let DomainPureVal::Num(lo) = lower_domain_expr(start, env)? else {
+                return Err("window start must be numeric".to_string());
+            };
+            let DomainPureVal::Num(hi) = lower_domain_expr(end, env)? else {
+                return Err("window end must be numeric".to_string());
+            };
+            Ok(DomainPureVal::Window { lo, hi })
+        }
+        Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
+            let kind = match expr {
+                Expr::List(_) => DomainSeqKind::List,
+                Expr::Tuple(_) => DomainSeqKind::Tuple,
+                Expr::Set(_) => DomainSeqKind::Set,
+                _ => unreachable!(),
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let DomainPureVal::Num(v) = lower_domain_expr(item, env)? else {
+                    return Err(
+                        "non-numeric sequence element is unsupported in domain D.E.C. lowering"
+                            .to_string(),
+                    );
+                };
+                out.push(v);
+            }
+            Ok(DomainPureVal::NumSeq(kind, out))
+        }
+        Expr::Unary { op, operand } => {
+            let DomainPureVal::Num(inner) = lower_domain_expr(operand, env)? else {
+                return Err("unary operator requires numeric/boolean operand".to_string());
+            };
+            match op {
+                UnaryOp::Neg => Ok(DomainPureVal::Num(format!("(-({}))", inner))),
+                UnaryOp::Not => Ok(DomainPureVal::Num(format!("(not ({}))", inner))),
+            }
+        }
+        Expr::Binary { op, left, right } => match op {
+            BinaryOp::In => {
+                Err("'in' membership operator is unsupported in D.E.C. lowering".to_string())
+            }
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                let lv = lower_domain_expr(left, env)?;
+                let rv = lower_domain_expr(right, env)?;
+                match (lv, rv) {
+                    (DomainPureVal::Num(l), DomainPureVal::Num(r))
+                    | (DomainPureVal::Text(l), DomainPureVal::Text(r)) => {
+                        Ok(DomainPureVal::Num(format!("({} {} {})", l, op.as_str(), r)))
+                    }
+                    (
+                        DomainPureVal::Window { lo: l0, hi: h0 },
+                        DomainPureVal::Window { lo: l1, hi: h1 },
+                    ) => {
+                        let eq_s = format!("(({} == {}) and ({} == {}))", l0, l1, h0, h1);
+                        if *op == BinaryOp::Eq {
+                            Ok(DomainPureVal::Num(eq_s))
+                        } else {
+                            Ok(DomainPureVal::Num(format!("(not {})", eq_s)))
+                        }
+                    }
+                    (DomainPureVal::NumSeq(k0, xs), DomainPureVal::NumSeq(k1, ys)) if k0 == k1 => {
+                        let eq_s = if xs.len() != ys.len() {
+                            "(0 == 1)".to_string()
+                        } else if xs.is_empty() {
+                            "(1 == 1)".to_string()
+                        } else {
+                            let parts: Vec<String> = xs
+                                .iter()
+                                .zip(ys.iter())
+                                .map(|(a, b)| format!("({} == {})", a, b))
+                                .collect();
+                            format!("({})", parts.join(" and "))
+                        };
+                        if *op == BinaryOp::Eq {
+                            Ok(DomainPureVal::Num(eq_s))
+                        } else {
+                            Ok(DomainPureVal::Num(format!("(not {})", eq_s)))
+                        }
+                    }
+                    _ => Err(
+                        "incompatible operand types for equality comparison in D.E.C. lowering"
+                            .to_string(),
+                    ),
+                }
+            }
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+            | BinaryOp::And
+            | BinaryOp::Or => {
+                let DomainPureVal::Num(l) = lower_domain_expr(left, env)? else {
+                    return Err(format!(
+                        "operator '{}' requires numeric/boolean left operand",
+                        op.as_str()
+                    ));
+                };
+                let DomainPureVal::Num(r) = lower_domain_expr(right, env)? else {
+                    return Err(format!(
+                        "operator '{}' requires numeric/boolean right operand",
+                        op.as_str()
+                    ));
+                };
+                Ok(DomainPureVal::Num(format!("({} {} {})", l, op.as_str(), r)))
+            }
+        },
+        Expr::Call { callee, .. } => Err(format!(
+            "uninterpreted function call '{}()' is unsupported in domain D.E.C. lowering",
+            callee
+        )),
+    }
+}
+
+pub(crate) fn lower_domain_bool_expr(expr: &Expr, env: &DomainPureEnv) -> Result<String, String> {
+    match lower_domain_expr(expr, env)? {
+        DomainPureVal::Num(s) => Ok(s),
+        _ => Err(format!(
+            "condition '{}' must evaluate to boolean/numeric in D.E.C. lowering",
+            expr.to_canonical_string()
+        )),
+    }
 }
 
 /// Validates and splits `adapter_entry = "local::<module>[::<submodule>...]::symbol"` fail-closed.

@@ -5,12 +5,13 @@
 
 use cicode_core::dag::CiDag;
 use cicode_core::json::{JsonValue, parse_json};
-use cicode_front::ast::{ActionClause, ChainJoin, Expr, ScopeDecl, Stmt, UnaryOp};
+use cicode_front::ast::{ActionClause, ChainJoin, Expr, ScopeDecl, Stmt};
 
 use crate::jit::check_scope_no_reserved_idents;
 use crate::{
-    eval_const_i128_in_scope, eval_const_int_list_in_scope, eval_const_window_in_scope,
-    ordered_scope_steps, sanitize_dec_comment,
+    DomainPureVal, build_domain_pure_env, eval_const_i128_in_scope, eval_const_int_list_in_scope,
+    eval_const_window_in_scope, is_valid_dec_ident, lower_domain_bool_expr, ordered_scope_steps,
+    sanitize_dec_comment,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -134,28 +135,99 @@ pub fn emit_dec_markov(
         return Err("dec-markov requires 'use lexicon markov'".to_string());
     }
 
-    // Locate the `propagate <model> over <cuts> yielding ... <dist>` action in topological order.
+    let mut domain_env = build_domain_pure_env(scope, "dec-markov")?;
+
+    // Inspect EVERY statement in EVERY step in canonical topological order:
+    // locate the unique `propagate <model> over <cuts> yielding ... <dist>` action,
+    // lower `verify` / `check` / `require` gates and `Stmt::Hold`, and fail closed on any other statement or verb.
     let mut found_propagate: Option<(&ActionClause, String)> = None;
+    let mut pre_prop_asserts: Vec<String> = Vec::new();
+    let mut post_prop_asserts: Vec<String> = Vec::new();
     for st in ordered_scope_steps(dag, scope)? {
         for stmt in &st.body {
-            if let Stmt::ActionChain { clauses, .. } = stmt {
-                for (join, cl) in clauses {
-                    let _ = join;
-                    if cl.verb == "propagate" {
-                        let out_name = cl
-                            .yields
-                            .first()
-                            .ok_or("propagate step must yield a distribution binding")?
-                            .name
-                            .clone();
-                        found_propagate = Some((cl, out_name));
+            match stmt {
+                Stmt::ActionChain { clauses, .. } => {
+                    for (join, cl) in clauses {
+                        let _ = join;
+                        for b in &cl.yields {
+                            if !is_valid_dec_ident(&b.name) {
+                                return Err(format!(
+                                    "line {}: identifier '{}' is not a valid D.E.C. binding identifier in dec-markov lowering",
+                                    b.line, b.name
+                                ));
+                            }
+                        }
+                        if cl.verb == "propagate" {
+                            if found_propagate.is_some() {
+                                return Err(format!(
+                                    "line {}: duplicate 'propagate' action in dec-markov scope '{}'",
+                                    cl.line, scope.name
+                                ));
+                            }
+                            if cl.yields.len() != 1 {
+                                return Err(
+                                    "propagate step must yield a single distribution binding"
+                                        .to_string(),
+                                );
+                            }
+                            let out_name = cl.yields[0].name.clone();
+                            domain_env.fields.insert(
+                                (out_name.clone(), "total".to_string()),
+                                DomainPureVal::Num("__cicode_mk_endpoint_total".to_string()),
+                            );
+                            found_propagate = Some((cl, out_name));
+                        } else if matches!(cl.verb.as_str(), "verify" | "check" | "require") {
+                            if !cl.prepositions.is_empty() {
+                                return Err(format!(
+                                    "line {}: prepositional gate '{}' is unsupported in dec-markov lowering",
+                                    cl.line, cl.verb
+                                ));
+                            }
+                            let obj = cl.direct_object.as_ref().ok_or_else(|| {
+                                format!(
+                                    "line {}: gate '{}' requires a boolean condition in dec-markov",
+                                    cl.line, cl.verb
+                                )
+                            })?;
+                            let cond_dec = lower_domain_bool_expr(obj, &domain_env)
+                                .map_err(|e| format!("line {}: {}", cl.line, e))?;
+                            let assert_line = format!("    assert ({})", cond_dec);
+                            if found_propagate.is_some() {
+                                post_prop_asserts.push(assert_line);
+                            } else {
+                                pre_prop_asserts.push(assert_line);
+                            }
+                            for b in &cl.yields {
+                                domain_env
+                                    .vars
+                                    .insert(b.name.clone(), DomainPureVal::Num("1".to_string()));
+                            }
+                        } else {
+                            return Err(format!(
+                                "line {}: unsupported action verb '{}' in dec-markov scope '{}'",
+                                cl.line, cl.verb, scope.name
+                            ));
+                        }
                     }
                 }
-            } else {
-                return Err(format!(
-                    "line {}: unsupported imperative statement in dec-markov scope '{}'",
-                    st.line, scope.name
-                ));
+                Stmt::Hold { code, .. } => {
+                    let target = if found_propagate.is_some() {
+                        &mut post_prop_asserts
+                    } else {
+                        &mut pre_prop_asserts
+                    };
+                    target.push(format!("    # hold {}", sanitize_dec_comment(code)));
+                    target.push("    assert 0 == 1".to_string());
+                }
+                Stmt::When { line, .. }
+                | Stmt::ForEach { line, .. }
+                | Stmt::Quarantine { line, .. }
+                | Stmt::WhileLoop { line, .. } => {
+                    return Err(format!(
+                        "line {}: unsupported imperative statement in dec-markov scope '{}'",
+                        line, scope.name
+                    ));
+                }
             }
         }
     }
@@ -244,24 +316,37 @@ pub fn emit_dec_markov(
     }
 
     // Verify `emit` references the yielded distribution.
-    if scope.emits.is_empty() {
+    if scope.emits.is_empty()
+        || !scope
+            .emits
+            .iter()
+            .all(|(e, _)| matches!(e, Expr::Ident(id) if id == &dist_var))
+    {
         return Err("dec-markov scope must emit its propagated distribution".to_string());
     }
 
-    // Lower `falsify when:` assertions on `<dist_var>.total`.
-    let mut falsify_asserts = Vec::new();
+    // Lower `falsify when:` assertions (explicitly validating operators and failing closed on unsupported forms).
+    let mut falsify_asserts = post_prop_asserts;
+    let mut saw_falsifier = false;
     for (fexpr, line) in &scope.falsifiers {
-        let lowered = lower_markov_falsifier(fexpr, &dist_var).ok_or_else(|| {
+        let lowered = lower_domain_bool_expr(fexpr, &domain_env).map_err(|e| {
             format!(
-                "line {}: unsupported falsifier expression in dec-markov",
-                line
+                "line {}: unsupported falsifier expression in dec-markov: {}",
+                line, e
             )
         })?;
         falsify_asserts.push(format!("    assert not ({})", lowered));
+        saw_falsifier = true;
     }
-    if falsify_asserts.is_empty() {
+    if !saw_falsifier {
         falsify_asserts.push("    assert not (__cicode_mk_endpoint_total != 1)".to_string());
     }
+
+    let pre_prop_block = if pre_prop_asserts.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", pre_prop_asserts.join("\n"))
+    };
 
     let axes_lit: Vec<String> = eff
         .admissible_axes
@@ -459,7 +544,7 @@ dec main() -> ():
     let __cicode_mk_axes = [{axes_joined}]
     let __cicode_mk_cut_lo = {cut_lo}
     let __cicode_mk_cut_hi = {cut_hi}
-    let {dist_var} = propagate_q4_full_state(__cicode_mk_origin_vertex, __cicode_mk_exclude_rev, __cicode_mk_axes, __cicode_mk_cut_lo, __cicode_mk_cut_hi)
+{pre_prop_block}    let {dist_var} = propagate_q4_full_state(__cicode_mk_origin_vertex, __cicode_mk_exclude_rev, __cicode_mk_axes, __cicode_mk_cut_lo, __cicode_mk_cut_hi)
     let __cicode_mk_endpoint_total = {dist_var}.total
 {falsifiers}
     let __cicode_mk_hdr = write_stdout(join_text([\"scope {scope_name} symbol propagate_q4_full_state origin \", num_to_text(__cicode_mk_origin_vertex), \" window (\", num_to_text(__cicode_mk_cut_lo), \",\", num_to_text(__cicode_mk_cut_hi), \"] exclude_reversal \", num_to_text(__cicode_mk_exclude_rev), \" total \", num_to_text(__cicode_mk_endpoint_total), \"\\n\"]))
@@ -474,35 +559,10 @@ dec main() -> ():
         axes_joined = axes_lit.join(", "),
         cut_lo = cut_lo,
         cut_hi = cut_hi,
+        pre_prop_block = pre_prop_block,
         dist_var = dist_var,
         falsifiers = falsify_asserts.join("\n"),
     );
 
     Ok(code)
-}
-
-fn lower_markov_falsifier(expr: &Expr, dist_var: &str) -> Option<String> {
-    match expr {
-        Expr::Int(n) => Some(n.to_string()),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            operand,
-        } => Some(format!(
-            "(-({}))",
-            lower_markov_falsifier(operand, dist_var)?
-        )),
-        Expr::Field { base, field } => {
-            if matches!(base.as_ref(), Expr::Ident(id) if id == dist_var) && field == "total" {
-                Some("__cicode_mk_endpoint_total".to_string())
-            } else {
-                None
-            }
-        }
-        Expr::Binary { op, left, right } => {
-            let l = lower_markov_falsifier(left, dist_var)?;
-            let r = lower_markov_falsifier(right, dist_var)?;
-            Some(format!("({} {} {})", l, op.as_str(), r))
-        }
-        _ => None,
-    }
 }

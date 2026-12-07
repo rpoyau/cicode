@@ -310,7 +310,39 @@ struct Q4SetupSpec {
     cases_ordered: Vec<(String, bool)>, // (name, exclude_reversal)
 }
 
-fn parse_q4_setup(raw_text: &str, root: &JsonValue) -> Result<Q4SetupSpec, String> {
+fn parse_strict_canonical_rational(s: &str) -> Result<Rational, String> {
+    let r = Rational::parse(s)?;
+    if r.to_string() != s {
+        return Err(format!(
+            "non-canonical rational string {:?} (expected {:?})",
+            s,
+            r.to_string()
+        ));
+    }
+    Ok(r)
+}
+
+fn validate_exact_root_keys(root: &JsonValue, strict_fixture_v1: bool) -> Result<(), String> {
+    let root_obj = root.as_object().ok_or("setup root must be a JSON object")?;
+    let keys: BTreeSet<&str> = root_obj.keys().map(String::as_str).collect();
+    let expected_both = BTreeSet::from(["r05_q4", "r07_current"]);
+    let expected_q4_only = BTreeSet::from(["r05_q4"]);
+    if strict_fixture_v1 {
+        if keys != expected_both {
+            return Err(
+                "v1 setup root must contain exactly 'r05_q4' and 'r07_current'".to_string(),
+            );
+        }
+    } else if keys != expected_both && keys != expected_q4_only {
+        return Err(
+            "setup root must contain 'r05_q4' and optional 'r07_current' with no extra fields"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn parse_q4_setup(root: &JsonValue, strict_fixture_v1: bool) -> Result<Q4SetupSpec, String> {
     let q4 = root
         .get("r05_q4")
         .ok_or("setup JSON missing 'r05_q4' object")?;
@@ -359,7 +391,7 @@ fn parse_q4_setup(raw_text: &str, root: &JsonValue) -> Result<Q4SetupSpec, Strin
         .get("axes")
         .and_then(JsonValue::as_array)
         .ok_or("r05_q4.axes must be array")?;
-    let mut axes = Vec::new();
+    let mut axes = Vec::with_capacity(axes_json.len());
     for a in axes_json {
         let v = a.as_int().ok_or("r05_q4 axis must be integer")?;
         if !(0..=3).contains(&v) || axes.contains(&(v as usize)) {
@@ -367,24 +399,43 @@ fn parse_q4_setup(raw_text: &str, root: &JsonValue) -> Result<Q4SetupSpec, Strin
         }
         axes.push(v as usize);
     }
-    if axes.len() != 4 {
-        return Err("r05_q4.axes must list all 4 cube axes".to_string());
+    if strict_fixture_v1 && axes != vec![0, 1, 2, 3] {
+        return Err(format!(
+            "$.r05_q4.axes: expected [0, 1, 2, 3], got {:?}",
+            axes
+        ));
     }
+    if axes.len() < 2 {
+        return Err("$.r05_q4.axes: at least 2 distinct axes are required".to_string());
+    }
+
     let shells_json = q4
         .get("shell_order")
         .and_then(JsonValue::as_array)
         .ok_or("r05_q4.shell_order must be array")?;
-    let mut shells = Vec::new();
+    if shells_json.len() != 5 {
+        return Err("$.r05_q4.shell_order: expected 5 shell labels".to_string());
+    }
+    let mut shells = Vec::with_capacity(5);
+    let mut seen_shells = BTreeSet::new();
     for s in shells_json {
         let v = s.as_int().ok_or("shell label must be integer")?;
         if !(0..=4).contains(&v) {
             return Err("shell label outside 0..=4".to_string());
         }
-        shells.push(v as usize);
+        let su = v as usize;
+        if !seen_shells.insert(su) {
+            return Err(format!("$.r05_q4.shell_order: duplicate shell {}", su));
+        }
+        shells.push(su);
     }
-    if shells != vec![0, 1, 2, 3, 4] {
-        return Err("r05_q4.shell_order must be [0, 1, 2, 3, 4]".to_string());
+    if strict_fixture_v1 && shells != vec![0, 1, 2, 3, 4] {
+        return Err(format!(
+            "$.r05_q4.shell_order: expected [0, 1, 2, 3, 4], got {:?}",
+            shells
+        ));
     }
+
     let win = q4
         .get("window_steps")
         .and_then(JsonValue::as_array)
@@ -394,44 +445,61 @@ fn parse_q4_setup(raw_text: &str, root: &JsonValue) -> Result<Q4SetupSpec, Strin
     }
     let start = win[0].as_int().ok_or("window start must be integer")?;
     let stop = win[1].as_int().ok_or("window stop must be integer")?;
-    if start < 0 || stop < start {
+    if start < 0 || stop < start || (stop - start) > 10_000 {
         return Err("invalid r05_q4.window_steps".to_string());
+    }
+    if strict_fixture_v1 && (start != 0 || stop != 4) {
+        return Err(format!(
+            "$.r05_q4.window_steps: contract aod.markov.fixture.v1 requires [0, 4], got [{}, {}]",
+            start, stop
+        ));
     }
 
     let cases_map = q4
         .get("cases")
         .and_then(JsonValue::as_object)
         .ok_or("r05_q4.cases must be object")?;
-    let ordered_keys = extract_subobject_key_order(raw_text, "cases")
-        .filter(|ks| ks.len() == cases_map.len() && ks.iter().all(|k| cases_map.contains_key(k)))
-        .unwrap_or_else(|| {
-            let mut ks: Vec<String> = Vec::new();
-            if cases_map.contains_key("incoming_axis_memory") {
-                ks.push("incoming_axis_memory".to_string());
-            }
-            for k in cases_map.keys() {
-                if !ks.contains(k) {
-                    ks.push(k.clone());
-                }
-            }
-            ks
-        });
+    if strict_fixture_v1 {
+        let case_keys: BTreeSet<&str> = cases_map.keys().map(String::as_str).collect();
+        if case_keys != BTreeSet::from(["incoming_axis_memory", "immediate_reversal_control"]) {
+            return Err(
+                "$.r05_q4.cases: expected exact keys ['incoming_axis_memory', 'immediate_reversal_control']"
+                    .to_string(),
+            );
+        }
+    }
+    let mut ordered_keys: Vec<String> = Vec::new();
+    for canonical in ["incoming_axis_memory", "immediate_reversal_control"] {
+        if cases_map.contains_key(canonical) {
+            ordered_keys.push(canonical.to_string());
+        }
+    }
+    for k in cases_map.keys() {
+        if !ordered_keys.contains(k) {
+            return Err(format!("$.r05_q4.cases: unsupported case '{}'", k));
+        }
+    }
+    if ordered_keys.is_empty() {
+        return Err("r05_q4.cases must be non-empty".to_string());
+    }
 
-    let mut cases_ordered = Vec::new();
+    let mut cases_ordered = Vec::with_capacity(ordered_keys.len());
     for cname in ordered_keys {
         let law = cases_map
             .get(&cname)
             .and_then(JsonValue::as_str)
             .ok_or("Q4 case law must be string")?;
-        let excl = match law {
-            "exclude immediate reversal" => true,
-            "allow immediate reversal" => false,
-            other => return Err(format!("unsupported Q4 law '{}'", other)),
+        let excl = match (cname.as_str(), law) {
+            ("incoming_axis_memory", "exclude immediate reversal") => true,
+            ("immediate_reversal_control", "allow immediate reversal") => false,
+            _ => {
+                return Err(format!(
+                    "$.r05_q4.cases.{}: unsupported Q4 law '{}'",
+                    cname, law
+                ));
+            }
         };
         cases_ordered.push((cname, excl));
-    }
-    if cases_ordered.is_empty() {
-        return Err("r05_q4.cases must be non-empty".to_string());
     }
 
     let start_usize =
@@ -556,23 +624,19 @@ pub fn propagate_q4_exact_states(
 fn q4_adjacent_step_tv(
     origin_vertex: usize,
     axes: &[usize],
+    shell_order: &[usize],
     step_t: usize,
 ) -> Result<Rational, String> {
     let next_t = step_t.checked_add(1).ok_or("TV step overflow")?;
     let (_, _, mu_t, _) = propagate_q4_exact_states(origin_vertex, axes, step_t, true)?;
     let (_, _, mu_next, _) = propagate_q4_exact_states(origin_vertex, axes, next_t, true)?;
-    let stationary = [
-        Rational::new(1, 16)?,
-        Rational::new(4, 16)?,
-        Rational::new(6, 16)?,
-        Rational::new(4, 16)?,
-        Rational::new(1, 16)?,
-    ];
+    let binom = [1_i128, 4, 6, 4, 1];
     let two = Rational::from_int(2);
     let mut l1 = Rational::ZERO;
-    for h in 0..5 {
-        let avg = mu_t[h].checked_add(mu_next[h])?.checked_div(two)?;
-        let diff = avg.checked_sub(stationary[h])?;
+    for &sh in shell_order {
+        let stat = Rational::new(binom[sh], 16)?;
+        let avg = mu_t[sh].checked_add(mu_next[sh])?.checked_div(two)?;
+        let diff = avg.checked_sub(stat)?;
         let abs_diff = if diff.num() < 0 {
             diff.checked_neg()?
         } else {
@@ -583,7 +647,10 @@ fn q4_adjacent_step_tv(
     l1.checked_div(two)
 }
 
-fn evaluate_current_cases(raw_text: &str, root: &JsonValue) -> Result<Vec<JsonValue>, String> {
+fn evaluate_current_cases(
+    root: &JsonValue,
+    strict_fixture_v1: bool,
+) -> Result<Vec<JsonValue>, String> {
     let cur = root
         .get("r07_current")
         .ok_or("setup JSON missing 'r07_current' object")?;
@@ -625,6 +692,10 @@ fn evaluate_current_cases(raw_text: &str, root: &JsonValue) -> Result<Vec<JsonVa
             != Some("independent signs on the carriers")
         || cur.get("commit_offset").and_then(JsonValue::as_str)
             != Some("r[i] * (r[i] + r[previous])")
+        || cur.get("boundary").and_then(JsonValue::as_str)
+            != Some("post-formation oriented contacts at the prepared outer closure")
+        || cur.get("window").and_then(JsonValue::as_str)
+            != Some("end of formation through the first outer commit")
         || cur.get("observable").and_then(JsonValue::as_str)
             != Some("sum -sign[i] * r[i] where offset[i] < offset[next]")
     {
@@ -635,6 +706,18 @@ fn evaluate_current_cases(raw_text: &str, root: &JsonValue) -> Result<Vec<JsonVa
         .get("duration_by_carrier")
         .and_then(JsonValue::as_object)
         .ok_or("r07_current.duration_by_carrier must be object")?;
+    if dur_map.is_empty() {
+        return Err("$.r07_current.duration_by_carrier: must be non-empty".to_string());
+    }
+    if strict_fixture_v1 {
+        let dur_keys: BTreeSet<&str> = dur_map.keys().map(String::as_str).collect();
+        if dur_keys != BTreeSet::from(["proton", "neutron", "electron"]) {
+            return Err(
+                "$.r07_current.duration_by_carrier: expected exact keys ['proton', 'neutron', 'electron']"
+                    .to_string(),
+            );
+        }
+    }
     let mut durations: BTreeMap<String, i128> = BTreeMap::new();
     for (k, v) in dur_map {
         let d = v
@@ -650,13 +733,17 @@ fn evaluate_current_cases(raw_text: &str, root: &JsonValue) -> Result<Vec<JsonVa
         .get("sign_masses")
         .and_then(JsonValue::as_object)
         .ok_or("r07_current.sign_masses must be object")?;
-    let p_minus = Rational::parse(
+    let sign_keys: BTreeSet<&str> = sign_map.keys().map(String::as_str).collect();
+    if sign_keys != BTreeSet::from(["-1", "+1"]) {
+        return Err("$.r07_current.sign_masses: expected exact keys ['-1', '+1']".to_string());
+    }
+    let p_minus = parse_strict_canonical_rational(
         sign_map
             .get("-1")
             .and_then(JsonValue::as_str)
             .ok_or("sign_masses missing '-1'")?,
     )?;
-    let p_plus = Rational::parse(
+    let p_plus = parse_strict_canonical_rational(
         sign_map
             .get("+1")
             .and_then(JsonValue::as_str)
@@ -668,33 +755,89 @@ fn evaluate_current_cases(raw_text: &str, root: &JsonValue) -> Result<Vec<JsonVa
     {
         return Err("sign_masses must be nonnegative and sum to 1".to_string());
     }
+    let half = Rational::new(1, 2)?;
+    if strict_fixture_v1 && (p_minus != half || p_plus != half) {
+        return Err(
+            "$.r07_current.sign_masses: contract aod.markov.fixture.v1 requires ('1/2', '1/2')"
+                .to_string(),
+        );
+    }
 
     let rings_map = cur
         .get("rings")
         .and_then(JsonValue::as_object)
         .ok_or("r07_current.rings must be object")?;
-    let ring_keys = extract_subobject_key_order(raw_text, "rings")
-        .filter(|ks| ks.len() == rings_map.len() && ks.iter().all(|k| rings_map.contains_key(k)))
-        .unwrap_or_else(|| rings_map.keys().cloned().collect());
+    if rings_map.is_empty() {
+        return Err("$.r07_current.rings: must be non-empty".to_string());
+    }
 
-    let mut out_cases = Vec::new();
-    for isotope in ring_keys {
-        let carriers_arr = rings_map
-            .get(&isotope)
-            .and_then(JsonValue::as_array)
-            .ok_or("ring entry must be carrier array")?;
-        if carriers_arr.is_empty() || carriers_arr.len() > 20 {
-            return Err(format!("invalid ring carrier count for '{}'", isotope));
+    let mut validated_rings: Vec<(String, Vec<String>)> = Vec::new();
+    if strict_fixture_v1 {
+        let ring_key_set: BTreeSet<&str> = rings_map.keys().map(String::as_str).collect();
+        if ring_key_set != BTreeSet::from(["1H", "2H", "3H"]) {
+            return Err("$.r07_current.rings: expected exact keys ['1H', '2H', '3H']".to_string());
         }
-        let mut r_vec = Vec::new();
-        for c in carriers_arr {
-            let cname = c.as_str().ok_or("carrier name must be string")?;
-            let d = durations
-                .get(cname)
-                .copied()
-                .ok_or_else(|| format!("undeclared carrier '{}' in ring '{}'", cname, isotope))?;
-            r_vec.push(d);
+        let expected_rings: [(&str, &[&str]); 3] = [
+            ("1H", &["proton", "electron"]),
+            ("2H", &["proton", "neutron", "electron"]),
+            ("3H", &["proton", "neutron", "neutron", "electron"]),
+        ];
+        for (iso, exp_carriers) in expected_rings {
+            let carriers_arr = rings_map
+                .get(iso)
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| format!("$.r07_current.rings.{}: expected array", iso))?;
+            let mut clist = Vec::with_capacity(carriers_arr.len());
+            for c in carriers_arr {
+                let cname = c.as_str().ok_or("carrier name must be string")?;
+                if !durations.contains_key(cname) {
+                    return Err(format!("undeclared carrier '{}' in ring '{}'", cname, iso));
+                }
+                clist.push(cname.to_string());
+            }
+            let exp_vec: Vec<String> = exp_carriers.iter().map(|s| (*s).to_string()).collect();
+            if clist != exp_vec {
+                return Err(format!(
+                    "$.r07_current.rings.{}: expected neutral carrier order {:?}, got {:?}",
+                    iso, exp_vec, clist
+                ));
+            }
+            validated_rings.push((iso.to_string(), clist));
         }
+    } else {
+        let key_set: BTreeSet<&str> = rings_map.keys().map(String::as_str).collect();
+        let ordered_keys: Vec<String> = if key_set == BTreeSet::from(["1H", "2H", "3H"]) {
+            vec!["1H".to_string(), "2H".to_string(), "3H".to_string()]
+        } else {
+            key_set.into_iter().map(str::to_string).collect()
+        };
+        for iso in ordered_keys {
+            let carriers_arr = rings_map
+                .get(&iso)
+                .and_then(JsonValue::as_array)
+                .ok_or("ring entry must be carrier array")?;
+            if !(2..=20).contains(&carriers_arr.len()) {
+                return Err(format!(
+                    "$.r07_current.rings.{}: ring carrier count {} outside 2..=20",
+                    iso,
+                    carriers_arr.len()
+                ));
+            }
+            let mut clist = Vec::with_capacity(carriers_arr.len());
+            for c in carriers_arr {
+                let cname = c.as_str().ok_or("carrier name must be string")?;
+                if !durations.contains_key(cname) {
+                    return Err(format!("undeclared carrier '{}' in ring '{}'", cname, iso));
+                }
+                clist.push(cname.to_string());
+            }
+            validated_rings.push((iso, clist));
+        }
+    }
+
+    let mut out_cases = Vec::with_capacity(validated_rings.len());
+    for (isotope, clist) in validated_rings {
+        let r_vec: Vec<i128> = clist.iter().map(|c| durations[c]).collect();
         let n = r_vec.len();
         let mut offsets = Vec::with_capacity(n);
         for i in 0..n {
@@ -743,8 +886,16 @@ fn evaluate_current_cases(raw_text: &str, root: &JsonValue) -> Result<Vec<JsonVa
         }
 
         let mut mean = Rational::ZERO;
+        let mut mass_sum = Rational::ZERO;
         for (&j, &m) in &bin_masses {
+            mass_sum = mass_sum.checked_add(m)?;
             mean = mean.checked_add(Rational::from_int(j).checked_mul(m)?)?;
+        }
+        if mass_sum != Rational::ONE {
+            return Err(format!(
+                "current/{}: probability mass does not sum to 1",
+                isotope
+            ));
         }
         let mut variance = Rational::ZERO;
         for (&j, &m) in &bin_masses {
@@ -779,14 +930,8 @@ fn evaluate_current_cases(raw_text: &str, root: &JsonValue) -> Result<Vec<JsonVa
 
 pub fn evaluate_fixture_v1(raw_text: &str, setup_sha256: &str) -> Result<JsonValue, String> {
     let root = parse_json(raw_text)?;
-    let root_obj = root.as_object().ok_or("setup root must be a JSON object")?;
-    if root_obj.len() != 2
-        || !root_obj.contains_key("r05_q4")
-        || !root_obj.contains_key("r07_current")
-    {
-        return Err("v1 setup root must contain exactly 'r05_q4' and 'r07_current'".to_string());
-    }
-    let q4_spec = parse_q4_setup(raw_text, &root)?;
+    validate_exact_root_keys(&root, true)?;
+    let q4_spec = parse_q4_setup(&root, true)?;
     let horizon = q4_spec.stop_step - q4_spec.start_step;
 
     let mut cases_out = Vec::new();
@@ -811,10 +956,10 @@ pub fn evaluate_fixture_v1(raw_text: &str, setup_sha256: &str) -> Result<JsonVal
         ]));
     }
 
-    cases_out.extend(evaluate_current_cases(raw_text, &root)?);
+    cases_out.extend(evaluate_current_cases(&root, true)?);
 
-    let tv4 = q4_adjacent_step_tv(q4_spec.origin_vertex, &q4_spec.axes, 4)?;
-    let tv10 = q4_adjacent_step_tv(q4_spec.origin_vertex, &q4_spec.axes, 10)?;
+    let tv4 = q4_adjacent_step_tv(q4_spec.origin_vertex, &q4_spec.axes, &q4_spec.shells, 4)?;
+    let tv10 = q4_adjacent_step_tv(q4_spec.origin_vertex, &q4_spec.axes, &q4_spec.shells, 10)?;
 
     Ok(JsonValue::from_entries(vec![
         ("cases", JsonValue::Array(cases_out)),
@@ -848,36 +993,46 @@ pub fn evaluate_full_state_v1(
     setup_sha256: &str,
     argv: &[String],
 ) -> Result<JsonValue, String> {
+    let _ = argv;
     let root = parse_json(raw_text)?;
-    let q4_spec = parse_q4_setup(raw_text, &root)?;
+    validate_exact_root_keys(&root, false)?;
+    let q4_spec = parse_q4_setup(&root, false)?;
+    if q4_spec.start_step != 0 || q4_spec.stop_step < 1 {
+        return Err(format!(
+            "$.r05_q4.window_steps: invalid window [{}, {}] for aod.markov.full_state.v1 (require [0, stop] with stop >= 1)",
+            q4_spec.start_step, q4_spec.stop_step
+        ));
+    }
     let horizon = q4_spec.stop_step - q4_spec.start_step;
 
-    let mut q4_full_cases = Vec::new();
+    let mut cases_out = Vec::new();
     for (cname, excl) in &q4_spec.cases_ordered {
         let (labelled, shell_counts, shell_masses, total_paths) =
             propagate_q4_exact_states(q4_spec.origin_vertex, &q4_spec.axes, horizon, *excl)?;
-        let states_json: Vec<JsonValue> = labelled
+        let mut reachable_states = 0_i128;
+        let full_states_json: Vec<JsonValue> = labelled
             .into_iter()
             .map(|(v, prev_a, cnt, m)| {
+                if cnt > 0 {
+                    reachable_states += 1;
+                }
                 let axis_val = match prev_a {
                     Some(a) => JsonValue::Int(a as i128),
                     None => JsonValue::Null,
                 };
-                let label_str = match prev_a {
-                    Some(a) => format!("({},{})", v, a),
-                    None => format!("({},null)", v),
-                };
                 JsonValue::from_entries(vec![
                     ("count", JsonValue::Int(cnt)),
                     ("incoming_axis", axis_val),
-                    ("label", JsonValue::Str(label_str)),
                     ("mass", JsonValue::Str(m.to_string())),
+                    ("shell", JsonValue::Int(v.count_ones() as i128)),
                     ("vertex", JsonValue::Int(v as i128)),
                 ])
             })
             .collect();
-        let shells_json: Vec<JsonValue> = (0..5)
-            .map(|sh| {
+        let bins_json: Vec<JsonValue> = q4_spec
+            .shells
+            .iter()
+            .map(|&sh| {
                 JsonValue::from_entries(vec![
                     ("count", JsonValue::Int(shell_counts[sh])),
                     ("label", JsonValue::Int(sh as i128)),
@@ -885,25 +1040,24 @@ pub fn evaluate_full_state_v1(
                 ])
             })
             .collect();
-        q4_full_cases.push(JsonValue::from_entries(vec![
+        cases_out.push(JsonValue::from_entries(vec![
+            ("bins", JsonValue::Array(bins_json)),
             ("case", JsonValue::Str(format!("q4/{}", cname))),
-            ("horizon", JsonValue::Int(horizon as i128)),
-            (
-                "origin_vertex",
-                JsonValue::Int(q4_spec.origin_vertex as i128),
-            ),
-            ("shells", JsonValue::Array(shells_json)),
-            ("states", JsonValue::Array(states_json)),
+            ("full_states", JsonValue::Array(full_states_json)),
+            ("reachable_states", JsonValue::Int(reachable_states)),
             ("total_paths", JsonValue::Int(total_paths)),
         ]));
     }
 
+    if root.get("r07_current").is_some() {
+        cases_out.extend(evaluate_current_cases(&root, false)?);
+    }
+
+    let tv4 = q4_adjacent_step_tv(q4_spec.origin_vertex, &q4_spec.axes, &q4_spec.shells, 4)?;
+    let tv10 = q4_adjacent_step_tv(q4_spec.origin_vertex, &q4_spec.axes, &q4_spec.shells, 10)?;
+
     Ok(JsonValue::from_entries(vec![
-        (
-            "argv",
-            JsonValue::Array(argv.iter().cloned().map(JsonValue::Str).collect()),
-        ),
-        ("cases", JsonValue::Array(q4_full_cases)),
+        ("cases", JsonValue::Array(cases_out)),
         (
             "contract",
             JsonValue::Str("aod.markov.full_state.v1".to_string()),
@@ -913,17 +1067,773 @@ pub fn evaluate_full_state_v1(
             JsonValue::Str("declared_finite_exact".to_string()),
         ),
         (
-            "producer",
-            JsonValue::Str("cicode.builtin.exact_rational_reference.v1".to_string()),
+            "q4_memory_adjacent_step_tv",
+            JsonValue::Array(vec![
+                JsonValue::from_entries(vec![
+                    ("step", JsonValue::Int(4)),
+                    ("value", JsonValue::Str(tv4.to_string())),
+                ]),
+                JsonValue::from_entries(vec![
+                    ("step", JsonValue::Int(10)),
+                    ("value", JsonValue::Str(tv10.to_string())),
+                ]),
+            ]),
         ),
         ("setup_sha256", JsonValue::Str(setup_sha256.to_string())),
-        ("status", JsonValue::Str("ok".to_string())),
     ]))
 }
 
 // ============================================================================
 // Type-Preserving Empirical Kernel Estimator (`aod.markov.empirical.v1`)
 // ============================================================================
+
+fn escape_json_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c if (c as u32) <= 0x7e => {
+                out.push(c);
+            }
+            c if (c as u32) <= 0xffff => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => {
+                let v = (c as u32) - 0x10000;
+                let hi = 0xd800 | ((v >> 10) & 0x3ff);
+                let lo = 0xdc00 | (v & 0x3ff);
+                out.push_str(&format!("\\u{:04x}\\u{:04x}", hi, lo));
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn dumps_compact_ascii(val: &JsonValue) -> String {
+    fn write_into(v: &JsonValue, out: &mut String) {
+        match v {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(true) => out.push_str("true"),
+            JsonValue::Bool(false) => out.push_str("false"),
+            JsonValue::Int(n) => out.push_str(&n.to_string()),
+            JsonValue::Str(s) => out.push_str(&escape_json_ascii(s)),
+            JsonValue::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_into(item, out);
+                }
+                out.push(']');
+            }
+            JsonValue::Object(map) => {
+                out.push('{');
+                for (i, (k, child)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&escape_json_ascii(k));
+                    out.push(':');
+                    write_into(child, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut s = String::new();
+    write_into(val, &mut s);
+    s
+}
+
+fn emp_contains_bool(val: &JsonValue) -> bool {
+    match val {
+        JsonValue::Bool(_) => true,
+        JsonValue::Array(items) => items.iter().any(emp_contains_bool),
+        _ => false,
+    }
+}
+
+fn validate_emp_state_json_value(
+    val: &JsonValue,
+    path: &str,
+    allow_bool: bool,
+) -> Result<(), String> {
+    match val {
+        JsonValue::Int(_) => Ok(()),
+        JsonValue::Bool(b) => {
+            if !allow_bool {
+                Err(format!(
+                    "{}: boolean state {} is not permitted unless bool is declared in state_space",
+                    path, b
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        JsonValue::Str(s) => {
+            if s.is_empty() {
+                Err(format!("{}: state string must be non-empty", path))
+            } else {
+                Ok(())
+            }
+        }
+        JsonValue::Array(items) if !items.is_empty() => {
+            for (idx, item) in items.iter().enumerate() {
+                validate_emp_state_json_value(item, &format!("{}[{}]", path, idx), allow_bool)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("{}: unsupported state representation", path)),
+    }
+}
+
+fn canonical_emp_state_key(
+    val: &JsonValue,
+    path: &str,
+    allow_bool: bool,
+) -> Result<String, String> {
+    validate_emp_state_json_value(val, path, allow_bool)?;
+    Ok(dumps_compact_ascii(val))
+}
+
+#[derive(Clone, Debug)]
+struct NormalizedEmpHistory {
+    history_id: String,
+    lineage_id: String,
+    run_id: String,
+    states: Vec<String>,
+    record_sha256: String,
+}
+
+fn validate_emp_history_list(
+    histories_val: &JsonValue,
+    split_name: &str,
+    declared_set: Option<&BTreeSet<String>>,
+    allow_bool: bool,
+) -> Result<Vec<NormalizedEmpHistory>, String> {
+    let arr = histories_val
+        .as_array()
+        .ok_or_else(|| format!("{}: expected JSON array", split_name))?;
+    if arr.is_empty() {
+        return Err(format!(
+            "{}: expected non-empty list of trajectory records",
+            split_name
+        ));
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, raw) in arr.iter().enumerate() {
+        let path = format!("{}[{}]", split_name, idx);
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| format!("{}: expected JSON object", path))?;
+        let hid = obj
+            .get("history_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("{}.history_id: expected string", path))?
+            .to_string();
+        if hid.is_empty() {
+            return Err(format!("{}.history_id: expected non-empty string", path));
+        }
+        if !seen_ids.insert(hid.clone()) {
+            return Err(format!("{}: duplicate history_id {:?}", split_name, hid));
+        }
+
+        let lineage_id = match obj.get("lineage_id") {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("{}.lineage_id: expected string", path))?;
+                if s.is_empty() {
+                    return Err(format!("{}.lineage_id: expected non-empty string", path));
+                }
+                s.to_string()
+            }
+            None => hid.clone(),
+        };
+
+        let run_id = match obj.get("run_id") {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("{}.run_id: expected string", path))?;
+                if s.is_empty() {
+                    return Err(format!("{}.run_id: expected non-empty string", path));
+                }
+                s.to_string()
+            }
+            None => lineage_id.clone(),
+        };
+
+        let window_json = match obj.get("window") {
+            None | Some(JsonValue::Null) => JsonValue::Null,
+            Some(w) => {
+                let w_arr = w
+                    .as_array()
+                    .ok_or_else(|| format!("{}.window: expected [start_cut, end_cut]", path))?;
+                if w_arr.len() != 2 {
+                    return Err(format!("{}.window: expected [start_cut, end_cut]", path));
+                }
+                let w0 = w_arr[0]
+                    .as_int()
+                    .ok_or_else(|| format!("{}.window[0]: expected integer", path))?;
+                let w1 = w_arr[1]
+                    .as_int()
+                    .ok_or_else(|| format!("{}.window[1]: expected integer", path))?;
+                if w0 > w1 {
+                    return Err(format!("{}.window: start_cut > end_cut", path));
+                }
+                JsonValue::Array(vec![JsonValue::Int(w0), JsonValue::Int(w1)])
+            }
+        };
+
+        let states_arr = obj
+            .get("states")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| format!("{}.states: expected JSON array", path))?;
+        if states_arr.len() < 2 {
+            return Err(format!(
+                "{}.states: expected ordered state sequence of length >= 2",
+                path
+            ));
+        }
+        let mut states = Vec::with_capacity(states_arr.len());
+        for (s_idx, st_val) in states_arr.iter().enumerate() {
+            let key = canonical_emp_state_key(
+                st_val,
+                &format!("{}.states[{}]", path, s_idx),
+                allow_bool,
+            )?;
+            if let Some(dset) = declared_set {
+                if !dset.contains(&key) {
+                    return Err(format!(
+                        "{}.states[{}]: state {:?} is outside declared state_space",
+                        path, s_idx, key
+                    ));
+                }
+            }
+            states.push(key);
+        }
+
+        let canon_obj = JsonValue::from_entries(vec![
+            ("history_id", JsonValue::Str(hid.clone())),
+            ("lineage_id", JsonValue::Str(lineage_id.clone())),
+            ("run_id", JsonValue::Str(run_id.clone())),
+            (
+                "states",
+                JsonValue::Array(states.iter().cloned().map(JsonValue::Str).collect()),
+            ),
+            ("window", window_json),
+        ]);
+        let canon_bytes = dumps_compact_ascii(&canon_obj);
+        let record_sha256 = sha256_hex(canon_bytes.as_bytes());
+
+        out.push(NormalizedEmpHistory {
+            history_id: hid,
+            lineage_id,
+            run_id,
+            states,
+            record_sha256,
+        });
+    }
+    Ok(out)
+}
+
+fn evaluate_empirical_v1_canonical(doc: &JsonValue) -> Result<JsonValue, String> {
+    let entries = doc
+        .as_object()
+        .ok_or("$: expected JSON object for empirical setup")?;
+    let allowed: BTreeSet<&str> = BTreeSet::from([
+        "train_histories",
+        "held_out_histories",
+        "state_space",
+        "projection",
+        "smoothing",
+        "manufactured_rows",
+    ]);
+    let extra: Vec<&str> = entries
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !extra.is_empty() {
+        return Err(format!("unexpected empirical setup fields: {:?}", extra));
+    }
+
+    let projection = match entries.get("projection") {
+        Some(v) => {
+            let s = v.as_str().ok_or("$.projection: expected string")?;
+            if s.is_empty() {
+                return Err("projection must be a non-empty string".to_string());
+            }
+            s.to_string()
+        }
+        None => "identity".to_string(),
+    };
+
+    let smoothing = match entries.get("smoothing") {
+        Some(v) => v.as_str().ok_or("$.smoothing: expected string")?,
+        None => "none",
+    };
+    if smoothing != "none" {
+        return Err(format!(
+            "smoothing={:?} is not permitted: unvisited rows must remain 'undefined'",
+            smoothing
+        ));
+    }
+
+    if let Some(mrows) = entries.get("manufactured_rows") {
+        match mrows {
+            JsonValue::Null => {}
+            JsonValue::Object(m) if m.is_empty() => {}
+            _ => {
+                return Err(
+                    "manufactured_rows is not permitted: cannot manufacture unobserved state rows"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let mut ordered_states: Vec<String> = Vec::new();
+    let mut declared_set: Option<BTreeSet<String>> = None;
+    let mut allow_bool = false;
+
+    if let Some(ss_val) = entries.get("state_space") {
+        if *ss_val != JsonValue::Null {
+            let ss_arr = ss_val.as_array().ok_or("$.state_space: expected array")?;
+            if ss_arr.is_empty() {
+                return Err("state_space must be a non-empty sequence when provided".to_string());
+            }
+            allow_bool = ss_arr.iter().any(emp_contains_bool);
+            let mut dset = BTreeSet::new();
+            for (idx, item) in ss_arr.iter().enumerate() {
+                let key = canonical_emp_state_key(item, &format!("state_space[{}]", idx), true)?;
+                if !dset.insert(key.clone()) {
+                    return Err(format!(
+                        "state_space: duplicate canonical state key {:?}",
+                        key
+                    ));
+                }
+                ordered_states.push(key);
+            }
+            declared_set = Some(dset);
+        }
+    }
+
+    let train_val = entries
+        .get("train_histories")
+        .ok_or("$: missing required field 'train_histories'")?;
+    let held_val = entries
+        .get("held_out_histories")
+        .ok_or("$: missing required field 'held_out_histories'")?;
+    let train_norm = validate_emp_history_list(
+        train_val,
+        "train_histories",
+        declared_set.as_ref(),
+        allow_bool,
+    )?;
+    let held_norm = validate_emp_history_list(
+        held_val,
+        "held_out_histories",
+        declared_set.as_ref(),
+        allow_bool,
+    )?;
+
+    let train_hids: BTreeSet<String> = train_norm.iter().map(|h| h.history_id.clone()).collect();
+    let held_hids: BTreeSet<String> = held_norm.iter().map(|h| h.history_id.clone()).collect();
+    let shared_hids: Vec<String> = train_hids.intersection(&held_hids).cloned().collect();
+    if !shared_hids.is_empty() {
+        return Err(format!(
+            "train/held-out history_id leakage detected: {:?}",
+            shared_hids
+        ));
+    }
+
+    let train_lins: BTreeSet<String> = train_norm.iter().map(|h| h.lineage_id.clone()).collect();
+    let held_lins: BTreeSet<String> = held_norm.iter().map(|h| h.lineage_id.clone()).collect();
+    let shared_lins: Vec<String> = train_lins.intersection(&held_lins).cloned().collect();
+    if !shared_lins.is_empty() {
+        return Err(format!(
+            "train/held-out lineage_id leakage detected: {:?}",
+            shared_lins
+        ));
+    }
+
+    let train_runs: BTreeSet<String> = train_norm.iter().map(|h| h.run_id.clone()).collect();
+    let held_runs: BTreeSet<String> = held_norm.iter().map(|h| h.run_id.clone()).collect();
+    let shared_runs: Vec<String> = train_runs.intersection(&held_runs).cloned().collect();
+    if !shared_runs.is_empty() {
+        return Err(format!(
+            "train/held-out run_id leakage detected: {:?}",
+            shared_runs
+        ));
+    }
+
+    if declared_set.is_none() {
+        let mut seen = BTreeSet::new();
+        for rec in train_norm.iter().chain(held_norm.iter()) {
+            for st in &rec.states {
+                if seen.insert(st.clone()) {
+                    ordered_states.push(st.clone());
+                }
+            }
+        }
+    }
+
+    let n_states = ordered_states.len();
+    let state_idx: BTreeMap<String, usize> = ordered_states
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i))
+        .collect();
+
+    let mut train_exp = vec![0_i128; n_states];
+    let mut train_trans = vec![vec![0_i128; n_states]; n_states];
+    let mut total_train_transitions = 0_i128;
+
+    for rec in &train_norm {
+        for pair in rec.states.windows(2) {
+            let si = state_idx[&pair[0]];
+            let di = state_idx[&pair[1]];
+            train_exp[si] = train_exp[si]
+                .checked_add(1)
+                .ok_or("empirical train exposure overflow")?;
+            train_trans[si][di] = train_trans[si][di]
+                .checked_add(1)
+                .ok_or("empirical train transition overflow")?;
+            total_train_transitions = total_train_transitions
+                .checked_add(1)
+                .ok_or("empirical total_train_transitions overflow")?;
+        }
+    }
+
+    let mut state_rows_obj = JsonValue::obj();
+    let mut train_probs: Vec<Option<Vec<Rational>>> = vec![None; n_states];
+
+    for (si, st) in ordered_states.iter().enumerate() {
+        let exp_n = train_exp[si];
+        let mut unobs = Vec::new();
+        for (di, dst) in ordered_states.iter().enumerate() {
+            if train_trans[si][di] == 0 {
+                unobs.push(JsonValue::Str(dst.clone()));
+            }
+        }
+        if exp_n == 0 {
+            state_rows_obj.insert(
+                st.clone(),
+                JsonValue::from_entries(vec![
+                    ("exposure_count", JsonValue::Int(0)),
+                    ("state", JsonValue::Str(st.clone())),
+                    ("status", JsonValue::Str("undefined".to_string())),
+                    ("transition_counts", JsonValue::Object(JsonValue::obj())),
+                    ("transition_masses", JsonValue::Object(JsonValue::obj())),
+                    ("unobserved_transitions", JsonValue::Array(unobs)),
+                ]),
+            );
+        } else {
+            let mut probs = Vec::with_capacity(n_states);
+            let mut tc_obj = JsonValue::obj();
+            let mut tm_obj = JsonValue::obj();
+            for (di, dst) in ordered_states.iter().enumerate() {
+                let cnt = train_trans[si][di];
+                let p = Rational::new(cnt, exp_n)?;
+                if cnt > 0 {
+                    tc_obj.insert(dst.clone(), JsonValue::Int(cnt));
+                    tm_obj.insert(dst.clone(), JsonValue::Str(p.to_string()));
+                }
+                probs.push(p);
+            }
+            train_probs[si] = Some(probs);
+            state_rows_obj.insert(
+                st.clone(),
+                JsonValue::from_entries(vec![
+                    ("exposure_count", JsonValue::Int(exp_n)),
+                    ("state", JsonValue::Str(st.clone())),
+                    ("status", JsonValue::Str("supported".to_string())),
+                    ("transition_counts", JsonValue::Object(tc_obj)),
+                    ("transition_masses", JsonValue::Object(tm_obj)),
+                    ("unobserved_transitions", JsonValue::Array(unobs)),
+                ]),
+            );
+        }
+    }
+
+    let mut held_exp = vec![0_i128; n_states];
+    let mut held_trans = vec![vec![0_i128; n_states]; n_states];
+    let mut total_held_transitions = 0_i128;
+    let mut supported_held_transitions = 0_i128;
+    let mut undefined_held_transitions = 0_i128;
+    let mut brier_losses: Vec<Rational> = Vec::new();
+    let mut encountered_undefined: BTreeSet<String> = BTreeSet::new();
+
+    for rec in &held_norm {
+        for pair in rec.states.windows(2) {
+            let si = state_idx[&pair[0]];
+            let di = state_idx[&pair[1]];
+            held_exp[si] = held_exp[si]
+                .checked_add(1)
+                .ok_or("empirical held-out exposure overflow")?;
+            held_trans[si][di] = held_trans[si][di]
+                .checked_add(1)
+                .ok_or("empirical held-out transition overflow")?;
+            total_held_transitions = total_held_transitions
+                .checked_add(1)
+                .ok_or("empirical total_held_transitions overflow")?;
+            match &train_probs[si] {
+                None => {
+                    undefined_held_transitions = undefined_held_transitions
+                        .checked_add(1)
+                        .ok_or("undefined_held_transitions overflow")?;
+                    encountered_undefined.insert(pair[0].clone());
+                }
+                Some(row_p) => {
+                    supported_held_transitions = supported_held_transitions
+                        .checked_add(1)
+                        .ok_or("supported_held_transitions overflow")?;
+                    let mut step_loss = Rational::ZERO;
+                    for (k, pk) in row_p.iter().enumerate() {
+                        let ind = if k == di {
+                            Rational::ONE
+                        } else {
+                            Rational::ZERO
+                        };
+                        let diff = ind.checked_sub(*pk)?;
+                        step_loss = step_loss.checked_add(diff.checked_mul(diff)?)?;
+                    }
+                    brier_losses.push(step_loss);
+                }
+            }
+        }
+    }
+
+    let half = Rational::new(1, 2)?;
+    let mut per_state_obj = JsonValue::obj();
+    for (si, st) in ordered_states.iter().enumerate() {
+        let n_tr = train_exp[si];
+        let n_ho = held_exp[si];
+        let mut ho_counts = JsonValue::obj();
+        for (di, dst) in ordered_states.iter().enumerate() {
+            let cnt = held_trans[si][di];
+            if cnt > 0 {
+                ho_counts.insert(dst.clone(), JsonValue::Int(cnt));
+            }
+        }
+        if n_tr == 0 {
+            per_state_obj.insert(
+                st.clone(),
+                JsonValue::from_entries(vec![
+                    ("held_out_exposure_count", JsonValue::Int(n_ho)),
+                    ("held_out_transition_counts", JsonValue::Object(ho_counts)),
+                    (
+                        "max_sampling_variance_bound",
+                        JsonValue::Str("undefined".to_string()),
+                    ),
+                    ("row_status", JsonValue::Str("undefined".to_string())),
+                    ("state", JsonValue::Str(st.clone())),
+                    ("train_exposure_count", JsonValue::Int(0)),
+                    ("tv_residual", JsonValue::Str("undefined".to_string())),
+                ]),
+            );
+        } else if n_ho == 0 {
+            let denom = n_tr.checked_mul(4).ok_or("variance bound denom overflow")?;
+            let var_b = Rational::new(1, denom)?;
+            per_state_obj.insert(
+                st.clone(),
+                JsonValue::from_entries(vec![
+                    ("held_out_exposure_count", JsonValue::Int(0)),
+                    (
+                        "held_out_transition_counts",
+                        JsonValue::Object(JsonValue::obj()),
+                    ),
+                    (
+                        "max_sampling_variance_bound",
+                        JsonValue::Str(var_b.to_string()),
+                    ),
+                    ("row_status", JsonValue::Str("supported".to_string())),
+                    ("state", JsonValue::Str(st.clone())),
+                    ("train_exposure_count", JsonValue::Int(n_tr)),
+                    ("tv_residual", JsonValue::Str("undefined".to_string())),
+                ]),
+            );
+        } else {
+            let row_p = train_probs[si].as_ref().unwrap();
+            let mut l1 = Rational::ZERO;
+            for (di, pk) in row_p.iter().enumerate() {
+                let ho_p = Rational::new(held_trans[si][di], n_ho)?;
+                let diff = ho_p.checked_sub(*pk)?;
+                let abs_d = if diff.num() < 0 {
+                    diff.checked_neg()?
+                } else {
+                    diff
+                };
+                l1 = l1.checked_add(abs_d)?;
+            }
+            let tv_res = l1.checked_mul(half)?;
+            let tr_vb = Rational::new(1, n_tr.checked_mul(4).ok_or("variance denom overflow")?)?;
+            let ho_vb = Rational::new(1, n_ho.checked_mul(4).ok_or("variance denom overflow")?)?;
+            let var_b = tr_vb.checked_add(ho_vb)?;
+            per_state_obj.insert(
+                st.clone(),
+                JsonValue::from_entries(vec![
+                    ("held_out_exposure_count", JsonValue::Int(n_ho)),
+                    ("held_out_transition_counts", JsonValue::Object(ho_counts)),
+                    (
+                        "max_sampling_variance_bound",
+                        JsonValue::Str(var_b.to_string()),
+                    ),
+                    ("row_status", JsonValue::Str("supported".to_string())),
+                    ("state", JsonValue::Str(st.clone())),
+                    ("train_exposure_count", JsonValue::Int(n_tr)),
+                    ("tv_residual", JsonValue::Str(tv_res.to_string())),
+                ]),
+            );
+        }
+    }
+
+    let (mean_brier_str, brier_var_str) = if supported_held_transitions > 0 {
+        let mut sum_b = Rational::ZERO;
+        for b in &brier_losses {
+            sum_b = sum_b.checked_add(*b)?;
+        }
+        let mean_b = sum_b.checked_div(Rational::from_int(supported_held_transitions))?;
+        let var_s = if supported_held_transitions > 1 {
+            let mut sq_sum = Rational::ZERO;
+            for b in &brier_losses {
+                let d = b.checked_sub(mean_b)?;
+                sq_sum = sq_sum.checked_add(d.checked_mul(d)?)?;
+            }
+            let denom = supported_held_transitions
+                .checked_mul(supported_held_transitions - 1)
+                .ok_or("sample variance denominator overflow")?;
+            sq_sum.checked_div(Rational::from_int(denom))?.to_string()
+        } else {
+            "undefined".to_string()
+        };
+        (mean_b.to_string(), var_s)
+    } else {
+        ("undefined".to_string(), "undefined".to_string())
+    };
+
+    let mut train_sha_obj = JsonValue::obj();
+    for h in &train_norm {
+        train_sha_obj.insert(
+            h.history_id.clone(),
+            JsonValue::Str(h.record_sha256.clone()),
+        );
+    }
+    let mut held_sha_obj = JsonValue::obj();
+    for h in &held_norm {
+        held_sha_obj.insert(
+            h.history_id.clone(),
+            JsonValue::Str(h.record_sha256.clone()),
+        );
+    }
+
+    Ok(JsonValue::from_entries(vec![
+        (
+            "contract",
+            JsonValue::Str("aod.markov.empirical.v1".to_string()),
+        ),
+        (
+            "evidence_kind",
+            JsonValue::Str("trace_estimated_kernel".to_string()),
+        ),
+        (
+            "held_out_evaluation",
+            JsonValue::from_entries(vec![
+                ("brier_mean_variance_estimate", JsonValue::Str(brier_var_str)),
+                (
+                    "encountered_undefined_states",
+                    JsonValue::Array(
+                        encountered_undefined.into_iter().map(JsonValue::Str).collect(),
+                    ),
+                ),
+                ("mean_brier_loss_supported", JsonValue::Str(mean_brier_str)),
+                ("per_state", JsonValue::Object(per_state_obj)),
+                (
+                    "supported_transitions",
+                    JsonValue::Int(supported_held_transitions),
+                ),
+                (
+                    "undefined_row_transitions",
+                    JsonValue::Int(undefined_held_transitions),
+                ),
+            ]),
+        ),
+        (
+            "held_out_summary",
+            JsonValue::from_entries(vec![
+                (
+                    "history_ids",
+                    JsonValue::Array(
+                        held_norm
+                            .iter()
+                            .map(|h| JsonValue::Str(h.history_id.clone()))
+                            .collect(),
+                    ),
+                ),
+                ("history_sha256", JsonValue::Object(held_sha_obj)),
+                (
+                    "lineage_ids",
+                    JsonValue::Array(held_lins.into_iter().map(JsonValue::Str).collect()),
+                ),
+                (
+                    "total_transitions",
+                    JsonValue::Int(total_held_transitions),
+                ),
+            ]),
+        ),
+        ("projection", JsonValue::Str(projection)),
+        ("smoothing", JsonValue::Str("none".to_string())),
+        ("state_rows", JsonValue::Object(state_rows_obj)),
+        (
+            "state_space",
+            JsonValue::Array(ordered_states.into_iter().map(JsonValue::Str).collect()),
+        ),
+        (
+            "train_summary",
+            JsonValue::from_entries(vec![
+                (
+                    "history_ids",
+                    JsonValue::Array(
+                        train_norm
+                            .iter()
+                            .map(|h| JsonValue::Str(h.history_id.clone()))
+                            .collect(),
+                    ),
+                ),
+                ("history_sha256", JsonValue::Object(train_sha_obj)),
+                (
+                    "lineage_ids",
+                    JsonValue::Array(train_lins.into_iter().map(JsonValue::Str).collect()),
+                ),
+                (
+                    "total_transitions",
+                    JsonValue::Int(total_train_transitions),
+                ),
+            ]),
+        ),
+        (
+            "uncertainty_assumptions",
+            JsonValue::Str(
+                "Conditional independent multinomial transitions per supported state row; unsmoothed counts preserved; zero-exposure rows remain undefined.".to_string(),
+            ),
+        ),
+    ]))
+}
 
 /// Encodes a memory-depth history window into a collision-free, type-preserving key
 /// (preventing `["a,b", "c"]` vs `["a", "b,c"]` delimiter collisions and `"1"` vs `1` type aliasing).
@@ -946,12 +1856,11 @@ fn encode_history_key(tokens: &[String]) -> String {
     out
 }
 
-pub fn evaluate_empirical_v1(
-    raw_text: &str,
+fn evaluate_empirical_v1_legacy_support_type(
+    root: &JsonValue,
     setup_sha256: &str,
     argv: &[String],
 ) -> Result<JsonValue, String> {
-    let root = parse_json(raw_text)?;
     let support_type = root
         .get("support_type")
         .and_then(JsonValue::as_str)
@@ -1175,6 +2084,19 @@ pub fn evaluate_empirical_v1(
     ]))
 }
 
+pub fn evaluate_empirical_v1(
+    raw_text: &str,
+    setup_sha256: &str,
+    argv: &[String],
+) -> Result<JsonValue, String> {
+    let root = parse_json(raw_text)?;
+    if root.get("support_type").is_some() {
+        evaluate_empirical_v1_legacy_support_type(&root, setup_sha256, argv)
+    } else {
+        evaluate_empirical_v1_canonical(&root)
+    }
+}
+
 // ============================================================================
 // Full-Labelled-State Comparator (`cicode compare`)
 // ============================================================================
@@ -1207,7 +2129,11 @@ pub fn run_compare(req: &CompareRequest) -> Result<JsonValue, String> {
         std::str::from_utf8(&setup_bytes).map_err(|_| "setup file is not UTF-8".to_string())?;
     let setup_sha256 = sha256_hex(&setup_bytes);
     let setup_json = parse_json(setup_text)?;
-    let q4_spec = parse_q4_setup(setup_text, &setup_json)?;
+    validate_exact_root_keys(&setup_json, false)?;
+    let q4_spec = parse_q4_setup(&setup_json, false)?;
+    if setup_json.get("r07_current").is_some() {
+        let _ = evaluate_current_cases(&setup_json, false)?;
+    }
     let setup_steps = q4_spec
         .stop_step
         .checked_sub(q4_spec.start_step)
@@ -1463,7 +2389,7 @@ pub fn run_compare(req: &CompareRequest) -> Result<JsonValue, String> {
 
     // 2. Shell projection comparison (after full-state check).
     let mut first_shell_diff: Option<JsonValue> = None;
-    for sh in 0..5 {
+    for &sh in &q4_spec.shells {
         if left.shells[sh] != right.shells[sh] {
             first_shell_diff = Some(JsonValue::from_entries(vec![
                 (
@@ -2105,72 +3031,4 @@ fn parse_dec_markov_stdout(
         shells,
         declares_shell_only: false,
     })
-}
-
-/// Preserves exact JSON source key order for `"cases": { ... }` and `"rings": { ... }`.
-fn extract_subobject_key_order(raw_json: &str, field_name: &str) -> Option<Vec<String>> {
-    let needle = format!("\"{}\"", field_name);
-    let bytes = raw_json.as_bytes();
-    let mut pos = 0usize;
-    while let Some(rel) = raw_json[pos..].find(&needle) {
-        let mut i = pos + rel + needle.len();
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b':') {
-            pos = i;
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b'{') {
-            pos = i;
-            continue;
-        }
-        i += 1;
-        let mut depth = 1usize;
-        let mut keys = Vec::new();
-        let mut expecting_key = true;
-        while i < bytes.len() && depth > 0 {
-            match bytes[i] {
-                b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-                b'"' => {
-                    i += 1;
-                    let start = i;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' {
-                            i += 2;
-                        } else if bytes[i] == b'"' {
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    let s = raw_json.get(start..i)?.to_string();
-                    i += 1;
-                    if depth == 1 && expecting_key {
-                        keys.push(s);
-                        expecting_key = false;
-                    }
-                }
-                b'{' | b'[' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b'}' | b']' => {
-                    depth -= 1;
-                    i += 1;
-                }
-                b',' if depth == 1 => {
-                    expecting_key = true;
-                    i += 1;
-                }
-                _ => i += 1,
-            }
-        }
-        return Some(keys);
-    }
-    None
 }

@@ -1519,14 +1519,14 @@ fn analyze_and_compare_full_state_before_shell_projection() {
     "model": "conditional coupled-preparation first round",
     "support": "ordered cyclic ring",
     "rings": {
-      "1H": ["p", "e"],
-      "2H": ["p", "n", "e"],
-      "3H": ["p", "n", "n", "e"]
+      "1H": ["proton", "electron"],
+      "2H": ["proton", "neutron", "electron"],
+      "3H": ["proton", "neutron", "neutron", "electron"]
     },
     "duration_by_carrier": {
-      "p": 61,
-      "n": 137,
-      "e": 9
+      "proton": 61,
+      "neutron": 137,
+      "electron": 9
     },
     "initial_orientation_response": 0,
     "initial_reflection_memory": 0,
@@ -1537,8 +1537,8 @@ fn analyze_and_compare_full_state_before_shell_projection() {
       "+1": "1/2"
     },
     "observable": "sum -sign[i] * r[i] where offset[i] < offset[next]",
-    "boundary": "periodic ring index i + 1 mod K",
-    "window": "round 0 only"
+    "boundary": "post-formation oriented contacts at the prepared outer closure",
+    "window": "end of formation through the first outer commit"
   }
 }
 "#;
@@ -1598,9 +1598,9 @@ fn analyze_and_compare_full_state_before_shell_projection() {
     fs::write(
         &setup_2x,
         setup_json
-            .replace("\"p\": 61", "\"p\": 122")
-            .replace("\"n\": 137", "\"n\": 274")
-            .replace("\"e\": 9", "\"e\": 18"),
+            .replace("\"proton\": 61", "\"proton\": 122")
+            .replace("\"neutron\": 137", "\"neutron\": 274")
+            .replace("\"electron\": 9", "\"electron\": 18"),
     )
     .unwrap();
     let an_2x = Command::new(cicode_bin())
@@ -1718,7 +1718,7 @@ fn analyze_and_compare_full_state_before_shell_projection() {
     if let Some(JsonValue::Object(root_map)) = Some(&mut corrupted) {
         if let Some(JsonValue::Array(cases)) = root_map.get_mut("cases") {
             if let Some(JsonValue::Object(c0)) = cases.first_mut() {
-                if let Some(JsonValue::Array(states)) = c0.get_mut("states") {
+                if let Some(JsonValue::Array(states)) = c0.get_mut("full_states") {
                     // Find two weight-2 states (e.g. vertex 3 has Hamming weight 2: slots with incoming_axis 0 vs 2)
                     let idx_a = states
                         .iter()
@@ -3518,7 +3518,7 @@ fn w3_p0_3_and_p1_l1_2_markov_ref_contract_compare_invariants_and_horizon_42() {
     if let JsonValue::Object(root) = &mut stripped_states {
         if let Some(JsonValue::Array(cases)) = root.get_mut("cases") {
             if let Some(JsonValue::Object(c0)) = cases.first_mut() {
-                c0.remove("states");
+                c0.remove("full_states");
             }
         }
     }
@@ -3543,7 +3543,7 @@ fn w3_p0_3_and_p1_l1_2_markov_ref_contract_compare_invariants_and_horizon_42() {
     if let JsonValue::Object(root) = &mut dup_state_doc {
         if let Some(JsonValue::Array(cases)) = root.get_mut("cases") {
             if let Some(JsonValue::Object(c0)) = cases.first_mut() {
-                if let Some(JsonValue::Array(st)) = c0.get_mut("states") {
+                if let Some(JsonValue::Array(st)) = c0.get_mut("full_states") {
                     st[1] = st[0].clone();
                 }
             }
@@ -3570,7 +3570,7 @@ fn w3_p0_3_and_p1_l1_2_markov_ref_contract_compare_invariants_and_horizon_42() {
     if let JsonValue::Object(root) = &mut dup_shell_doc {
         if let Some(JsonValue::Array(cases)) = root.get_mut("cases") {
             if let Some(JsonValue::Object(c0)) = cases.first_mut() {
-                if let Some(JsonValue::Array(sh)) = c0.get_mut("shells") {
+                if let Some(JsonValue::Array(sh)) = c0.get_mut("bins") {
                     sh[1] = sh[0].clone();
                 }
             }
@@ -3597,7 +3597,7 @@ fn w3_p0_3_and_p1_l1_2_markov_ref_contract_compare_invariants_and_horizon_42() {
     if let JsonValue::Object(root) = &mut bad_proj_doc {
         if let Some(JsonValue::Array(cases)) = root.get_mut("cases") {
             if let Some(JsonValue::Object(c0)) = cases.first_mut() {
-                if let Some(JsonValue::Array(sh)) = c0.get_mut("shells") {
+                if let Some(JsonValue::Array(sh)) = c0.get_mut("bins") {
                     // Swap shell 0 (`1/9`) and shell 4 (`2/9`) so shells still sum to 1 and are >= 0,
                     // but disagree with the state-to-shell Hamming projection!
                     let m0 = sh[0].get("mass").cloned().unwrap();
@@ -3634,7 +3634,7 @@ fn w3_p0_3_and_p1_l1_2_markov_ref_contract_compare_invariants_and_horizon_42() {
     if let JsonValue::Object(root) = &mut neg_mass_doc {
         if let Some(JsonValue::Array(cases)) = root.get_mut("cases") {
             if let Some(JsonValue::Object(c0)) = cases.first_mut() {
-                if let Some(JsonValue::Array(sh)) = c0.get_mut("shells") {
+                if let Some(JsonValue::Array(sh)) = c0.get_mut("bins") {
                     if let JsonValue::Object(b0) = &mut sh[0] {
                         b0.insert("mass".to_string(), JsonValue::Str("-1/9".to_string()));
                     }
@@ -3664,7 +3664,7 @@ fn w3_p0_3_and_p1_l1_2_markov_ref_contract_compare_invariants_and_horizon_42() {
     if let JsonValue::Object(root) = &mut non_unit_doc {
         if let Some(JsonValue::Array(cases)) = root.get_mut("cases") {
             if let Some(JsonValue::Object(c0)) = cases.first_mut() {
-                if let Some(JsonValue::Array(sh)) = c0.get_mut("shells") {
+                if let Some(JsonValue::Array(sh)) = c0.get_mut("bins") {
                     if let JsonValue::Object(b0) = &mut sh[0] {
                         b0.insert("mass".to_string(), JsonValue::Str("2/9".to_string()));
                     }
@@ -5687,6 +5687,1286 @@ fn w5_pass3_zero_defect_closure_regressions() {
             "committed example {} leaked invalid `.dec` (exit 65): {}",
             rel,
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn w6_pass4_leaf_final_closure_regressions() {
+    let tmp = TempDirGuard::new("w6-pass4");
+
+    // =========================================================================
+    // [P1-1] Complete D.E.C. keyword & banned legacy boolean set in `is_valid_dec_ident`
+    // =========================================================================
+    for kw in [
+        "dec", "let", "use", "struct", "enum", "const", "assert", "and", "or", "not", "with",
+        "emit", "where", "return", "true", "false",
+    ] {
+        assert!(
+            !cicode_backends::is_valid_dec_ident(kw),
+            "keyword/banned ident `{}` must be rejected by is_valid_dec_ident",
+            kw
+        );
+    }
+    for bad in ["dist-out", "1bad", "", "a::b", "foo.bar"] {
+        assert!(
+            !cicode_backends::is_valid_dec_ident(bad),
+            "malformed ident `{}` must be rejected by is_valid_dec_ident",
+            bad
+        );
+    }
+
+    // =========================================================================
+    // [P0-2] `cicode run` (`eval.rs`) un-pre-bound `Stmt::ForEach` implicit additive fold
+    // =========================================================================
+    for (tag, seq_lit, scale_lit, exp_int, exp_str) in [
+        ("nonempty_ints", "[1, 2, 3]", "10", Some(60_i128), "60"),
+        ("empty_list", "[]", "10", Some(0_i128), "0"),
+        ("exact_ratios", "[1 / 2, 3 / 4, 5 / 4]", "1", None, "5/2"),
+        (
+            "scaled_ratios",
+            "[1 / 2, 3 / 4, 5 / 4]",
+            "10",
+            Some(25_i128),
+            "25",
+        ),
+    ] {
+        let fe_ci = tmp.path().join(format!("foreach_hygiene_{}.ci", tag));
+        fs::write(
+            &fe_ci,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope foreach_hygiene frozen:\n",
+                    "    given immutable count scale = {}\n",
+                    "    step loop_step:\n",
+                    "        verify scale > 0 strictly\n",
+                    "        otherwise hold with HOLD_SCALE\n",
+                    "        for each value x over bounded {} at most 5:\n",
+                    "            derive from x * scale\n",
+                    "            yielding immutable value s\n",
+                    "    emit s\n",
+                    "    falsify when:\n",
+                    "        s < 0\n"
+                ),
+                scale_lit, seq_lit
+            ),
+        )
+        .unwrap();
+
+        let run_fe = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&fe_ci)
+            .output()
+            .unwrap();
+        assert!(
+            run_fe.status.success(),
+            "cicode run failed for {}: {}",
+            tag,
+            String::from_utf8_lossy(&run_fe.stderr)
+        );
+        let rj = parse_json(&String::from_utf8(run_fe.stdout).unwrap()).unwrap();
+        let s_val = rj.get("emits").and_then(|e| e.get("s")).unwrap();
+        if let Some(ei) = exp_int {
+            assert_eq!(s_val.as_int(), Some(ei), "run mismatch on {}", tag);
+        } else {
+            assert_eq!(
+                s_val.get("rational").and_then(JsonValue::as_str),
+                Some(exp_str),
+                "run ratio mismatch on {}",
+                tag
+            );
+        }
+    }
+
+    // =========================================================================
+    // [P1-2] `markov_analysis.rs` strict `fixture.v1` vs generalized `full_state.v1` & canonical `empirical.v1`
+    // =========================================================================
+    let canonical_fixture_setup = r#"{
+  "r05_q4": {
+    "model": "four-bit cube with single-axis flips",
+    "axes": [0, 1, 2, 3],
+    "origin_vertex": 0,
+    "initial_incoming_axis": null,
+    "window_steps": [0, 4],
+    "cases": {
+      "incoming_axis_memory": "exclude immediate reversal",
+      "immediate_reversal_control": "allow immediate reversal"
+    },
+    "path_law": "uniform over admissible axes at every step",
+    "observable": "Hamming weight of the final vertex",
+    "shell_order": [0, 1, 2, 3, 4]
+  },
+  "r07_current": {
+    "model": "conditional coupled-preparation first round",
+    "support": "ordered cyclic ring",
+    "rings": {
+      "1H": ["proton", "electron"],
+      "2H": ["proton", "neutron", "electron"],
+      "3H": ["proton", "neutron", "neutron", "electron"]
+    },
+    "duration_by_carrier": {
+      "proton": 61,
+      "neutron": 137,
+      "electron": 9
+    },
+    "initial_orientation_response": 0,
+    "initial_reflection_memory": 0,
+    "commit_offset": "r[i] * (r[i] + r[previous])",
+    "orientation_law": "independent signs on the carriers",
+    "sign_masses": {
+      "-1": "1/2",
+      "+1": "1/2"
+    },
+    "observable": "sum -sign[i] * r[i] where offset[i] < offset[next]",
+    "boundary": "post-formation oriented contacts at the prepared outer closure",
+    "window": "end of formation through the first outer commit"
+  }
+}
+"#;
+    let canon_fix_in = tmp.path().join("canon_fix_ok.json");
+    let canon_fix_out = tmp.path().join("canon_fix_ok_out.json");
+    fs::write(&canon_fix_in, canonical_fixture_setup).unwrap();
+    let canon_ok = Command::new(cicode_bin())
+        .env_remove("AOD_MARKOV_BIN")
+        .args(["analyze", "--setup"])
+        .arg(&canon_fix_in)
+        .args(["--contract", "aod.markov.fixture.v1", "--output"])
+        .arg(&canon_fix_out)
+        .output()
+        .unwrap();
+    assert!(
+        canon_ok.status.success(),
+        "canonical fixture.v1 baseline failed: {}",
+        String::from_utf8_lossy(&canon_ok.stderr)
+    );
+
+    // 1. Strict `aod.markov.fixture.v1` single-field negative controls MUST fail closed (`exit 1`)!
+    for (mut_tag, mutated_json) in [
+        (
+            "window_0_10",
+            canonical_fixture_setup.replace("[0, 4]", "[0, 10]"),
+        ),
+        (
+            "biased_signs",
+            canonical_fixture_setup
+                .replace("\"-1\": \"1/2\"", "\"-1\": \"1/3\"")
+                .replace("\"+1\": \"1/2\"", "\"+1\": \"2/3\""),
+        ),
+        (
+            "subset_axes",
+            canonical_fixture_setup.replace("[0, 1, 2, 3]", "[0, 1, 2]"),
+        ),
+        (
+            "permuted_shells",
+            canonical_fixture_setup.replace("[0, 1, 2, 3, 4]", "[4, 3, 2, 1, 0]"),
+        ),
+        (
+            "subset_rings",
+            canonical_fixture_setup.replace(
+                ",\n      \"3H\": [\"proton\", \"neutron\", \"neutron\", \"electron\"]",
+                "",
+            ),
+        ),
+    ] {
+        let mp = tmp.path().join(format!("bad_fix_{}.json", mut_tag));
+        let mo = tmp.path().join(format!("bad_fix_{}_out.json", mut_tag));
+        fs::write(&mp, mutated_json).unwrap();
+        let res = Command::new(cicode_bin())
+            .env_remove("AOD_MARKOV_BIN")
+            .args(["analyze", "--setup"])
+            .arg(&mp)
+            .args(["--contract", "aod.markov.fixture.v1", "--output"])
+            .arg(&mo)
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "strict fixture.v1 mutation `{}` unexpectedly succeeded!",
+            mut_tag
+        );
+    }
+
+    // 2. Generalized `aod.markov.full_state.v1` setup (`axes: [0, 1, 2]`, `shell_order: [4, 3, 2, 1, 0]`,
+    //    `window_steps: [0, 6]`, `sign_masses: {"-1": "1/3", "+1": "2/3"}`, custom rings) MUST succeed
+    //    and emit exact canonical `aod.markov.full_state.v1` keys!
+    let generalized_setup = r#"{
+  "r05_q4": {
+    "model": "four-bit cube with single-axis flips",
+    "axes": [0, 1, 2],
+    "origin_vertex": 5,
+    "initial_incoming_axis": null,
+    "window_steps": [0, 6],
+    "cases": {
+      "incoming_axis_memory": "exclude immediate reversal",
+      "immediate_reversal_control": "allow immediate reversal"
+    },
+    "path_law": "uniform over admissible axes at every step",
+    "observable": "Hamming weight of the final vertex",
+    "shell_order": [4, 3, 2, 1, 0]
+  },
+  "r07_current": {
+    "model": "conditional coupled-preparation first round",
+    "support": "ordered cyclic ring",
+    "rings": {
+      "alpha_ring": ["c1", "c2", "c3"]
+    },
+    "duration_by_carrier": {
+      "c1": 11,
+      "c2": 17,
+      "c3": 29
+    },
+    "initial_orientation_response": 0,
+    "initial_reflection_memory": 0,
+    "commit_offset": "r[i] * (r[i] + r[previous])",
+    "orientation_law": "independent signs on the carriers",
+    "sign_masses": {
+      "-1": "1/3",
+      "+1": "2/3"
+    },
+    "observable": "sum -sign[i] * r[i] where offset[i] < offset[next]",
+    "boundary": "post-formation oriented contacts at the prepared outer closure",
+    "window": "end of formation through the first outer commit"
+  }
+}
+"#;
+    let gen_setup_path = tmp.path().join("generalized_full_setup.json");
+    let gen_builtin_out = tmp.path().join("generalized_builtin_full.json");
+    fs::write(&gen_setup_path, generalized_setup).unwrap();
+
+    let gen_an = Command::new(cicode_bin())
+        .env_remove("AOD_MARKOV_BIN")
+        .args(["analyze", "--setup"])
+        .arg(&gen_setup_path)
+        .args(["--contract", "aod.markov.full_state.v1", "--output"])
+        .arg(&gen_builtin_out)
+        .output()
+        .unwrap();
+    assert!(
+        gen_an.status.success(),
+        "generalized full_state.v1 builtin analyze failed: {}",
+        String::from_utf8_lossy(&gen_an.stderr)
+    );
+    let gen_doc = parse_json(&fs::read_to_string(&gen_builtin_out).unwrap()).unwrap();
+    let gen_top_keys: BTreeSet<&str> = gen_doc
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        gen_top_keys,
+        BTreeSet::from([
+            "cases",
+            "contract",
+            "evidence_kind",
+            "q4_memory_adjacent_step_tv",
+            "setup_sha256"
+        ])
+    );
+
+    // Also verify `load_producer_law` backward compatibility with legacy `"states"` / `"shells"` JSON!
+    let mut legacy_doc = gen_doc.clone();
+    if let JsonValue::Object(root) = &mut legacy_doc {
+        if let Some(JsonValue::Array(cases)) = root.get_mut("cases") {
+            for c in cases.iter_mut().take(2) {
+                if let JsonValue::Object(cm) = c {
+                    if let Some(fs_arr) = cm.remove("full_states") {
+                        cm.insert("states".to_string(), fs_arr);
+                    }
+                    if let Some(b_arr) = cm.remove("bins") {
+                        cm.insert("shells".to_string(), b_arr);
+                    }
+                }
+            }
+        }
+    }
+    let legacy_path = tmp.path().join("legacy_states_shells.json");
+    fs::write(&legacy_path, legacy_doc.to_pretty_string()).unwrap();
+    let cmp_legacy = Command::new(cicode_bin())
+        .args(["compare", "--setup"])
+        .arg(&gen_setup_path)
+        .arg("--left")
+        .arg(&gen_builtin_out)
+        .arg("--right")
+        .arg(&legacy_path)
+        .output()
+        .unwrap();
+    assert!(
+        cmp_legacy.status.success(),
+        "cicode compare backward compatibility with legacy states/shells failed: {}",
+        String::from_utf8_lossy(&cmp_legacy.stderr)
+    );
+
+    // 3. Canonical `aod.markov.empirical.v1` builtin schema parity!
+    let canonical_emp_setup = r#"{
+  "state_space": [
+    [0, "north"],
+    [1, "east"],
+    [2, "south"],
+    [3, "west"]
+  ],
+  "projection": "q4_directed_edge",
+  "smoothing": "none",
+  "train_histories": [
+    {
+      "history_id": "tr_1",
+      "lineage_id": "lin_train_a",
+      "run_id": "run_train_1",
+      "window": [0, 4],
+      "states": [[0, "north"], [1, "east"], [2, "south"], [0, "north"]]
+    },
+    {
+      "history_id": "tr_2",
+      "lineage_id": "lin_train_b",
+      "run_id": "run_train_2",
+      "window": [4, 8],
+      "states": [[0, "north"], [2, "south"], [1, "east"], [2, "south"]]
+    }
+  ],
+  "held_out_histories": [
+    {
+      "history_id": "ho_1",
+      "lineage_id": "lin_held_a",
+      "run_id": "run_held_1",
+      "window": [10, 14],
+      "states": [[0, "north"], [1, "east"], [3, "west"], [2, "south"]]
+    }
+  ]
+}
+"#;
+    let emp_canon_in = tmp.path().join("emp_canonical_in.json");
+    let emp_canon_out = tmp.path().join("emp_canonical_builtin.json");
+    fs::write(&emp_canon_in, canonical_emp_setup).unwrap();
+    let emp_canon_an = Command::new(cicode_bin())
+        .env_remove("AOD_MARKOV_BIN")
+        .args(["analyze", "--setup"])
+        .arg(&emp_canon_in)
+        .args(["--contract", "aod.markov.empirical.v1", "--output"])
+        .arg(&emp_canon_out)
+        .output()
+        .unwrap();
+    assert!(
+        emp_canon_an.status.success(),
+        "canonical empirical.v1 builtin analyze failed: {}",
+        String::from_utf8_lossy(&emp_canon_an.stderr)
+    );
+    let emp_canon_doc = parse_json(&fs::read_to_string(&emp_canon_out).unwrap()).unwrap();
+    assert_eq!(
+        emp_canon_doc
+            .get("state_rows")
+            .and_then(|sr| sr.get("[3,\"west\"]"))
+            .and_then(|r| r.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("undefined")
+    );
+
+    // Live cross-verification against `markov_ref` (`compare --require-full-states` & `validate-empirical`)!
+    if let Some(markov_bin) = find_markov_bin(tmp.path()) {
+        let gen_ref_out = tmp.path().join("generalized_markov_ref_full.json");
+        let ref_exact = Command::new(&markov_bin)
+            .arg("exact")
+            .arg("--setup")
+            .arg(&gen_setup_path)
+            .args(["--contract", "aod.markov.full_state.v1", "--output"])
+            .arg(&gen_ref_out)
+            .output()
+            .unwrap();
+        assert!(
+            ref_exact.status.success(),
+            "markov_ref exact failed on generalized setup: {}",
+            String::from_utf8_lossy(&ref_exact.stderr)
+        );
+
+        // `markov_ref compare --require-full-states` comparing builtin `cicode` output vs `markov_ref exact` -> `exit 0`!
+        let ref_cmp = Command::new(&markov_bin)
+            .arg("compare")
+            .arg("--left")
+            .arg(&gen_builtin_out)
+            .arg("--right")
+            .arg(&gen_ref_out)
+            .arg("--require-full-states")
+            .output()
+            .unwrap();
+        assert!(
+            ref_cmp.status.success(),
+            "markov_ref compare --require-full-states failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&ref_cmp.stdout),
+            String::from_utf8_lossy(&ref_cmp.stderr)
+        );
+
+        // `cicode compare` comparing builtin `cicode` vs `markov_ref exact` on generalized setup -> `exit 0`!
+        let ci_cmp = Command::new(cicode_bin())
+            .args(["compare", "--setup"])
+            .arg(&gen_setup_path)
+            .arg("--left")
+            .arg(&gen_builtin_out)
+            .arg("--right")
+            .arg(&gen_ref_out)
+            .output()
+            .unwrap();
+        assert!(
+            ci_cmp.status.success(),
+            "cicode compare failed on generalized setup: {}",
+            String::from_utf8_lossy(&ci_cmp.stderr)
+        );
+
+        // `markov_ref validate-empirical` on builtin `cicode analyze --contract aod.markov.empirical.v1` -> `exit 0`!
+        let ref_val_emp = Command::new(&markov_bin)
+            .arg("validate-empirical")
+            .arg("--input")
+            .arg(&emp_canon_out)
+            .output()
+            .unwrap();
+        assert!(
+            ref_val_emp.status.success(),
+            "markov_ref validate-empirical failed on builtin cicode empirical.v1: stdout={} stderr={}",
+            String::from_utf8_lossy(&ref_val_emp.stdout),
+            String::from_utf8_lossy(&ref_val_emp.stderr)
+        );
+
+        // Exact semantic agreement with `markov_ref estimate`!
+        let emp_ref_out = tmp.path().join("emp_canonical_markov_ref.json");
+        let ref_est = Command::new(&markov_bin)
+            .arg("estimate")
+            .arg("--setup")
+            .arg(&emp_canon_in)
+            .arg("--output")
+            .arg(&emp_ref_out)
+            .output()
+            .unwrap();
+        assert!(
+            ref_est.status.success(),
+            "markov_ref estimate failed: {}",
+            String::from_utf8_lossy(&ref_est.stderr)
+        );
+        let emp_ref_doc = parse_json(&fs::read_to_string(&emp_ref_out).unwrap()).unwrap();
+        assert_eq!(emp_canon_doc, emp_ref_doc);
+    } else if require_live_jit() {
+        panic!("CICODE_REQUIRE_DEC_JIT=1 requires markov_ref binary for live [P1-2] verification");
+    }
+
+    // =========================================================================
+    // Live `dec jit` tests for `[P0-1]`, `[P0-2]`, & `[P1-1]`
+    // =========================================================================
+    let Some((dec_bin, aod_root)) = live_jit_env() else {
+        return;
+    };
+
+    // 1. `[P0-2]` Live `cicode run --json` == `cicode jit` parity on `foreach_hygiene.ci`!
+    for (tag, exp_out) in [
+        ("nonempty_ints", "60"),
+        ("empty_list", "0"),
+        ("exact_ratios", "5/2"),
+        ("scaled_ratios", "25"),
+    ] {
+        let fe_ci = tmp.path().join(format!("foreach_hygiene_{}.ci", tag));
+        let jit_fe = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&fe_ci)
+            .output()
+            .unwrap();
+        assert!(
+            jit_fe.status.success(),
+            "cicode jit failed on foreach_hygiene {}: {}",
+            tag,
+            String::from_utf8_lossy(&jit_fe.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&jit_fe.stdout).trim(),
+            exp_out,
+            "jit parity mismatch on {}",
+            tag
+        );
+    }
+
+    // 2. `[P0-1]` Preserve 100% byte-identical `.dec` and `expected.stdout` on ALL committed Manual I & II files!
+    let m1_cad_ci = aod_root.join("manual/cicode/cadence/cadence_import.ci");
+    let m1_cad_exp = aod_root.join("manual/cicode/cadence/expected.stdout");
+    let m1_cad_compiled = Command::new(cicode_bin())
+        .args(["compile", "--target", "dec-cadence"])
+        .arg(&m1_cad_ci)
+        .output()
+        .unwrap();
+    assert!(m1_cad_compiled.status.success());
+    assert_eq!(
+        sha256_hex(&m1_cad_compiled.stdout),
+        "c5d907bc76df8da901596d24f792b9047ec1f00455b870f095572581fbbfc0c2",
+        "Manual I dec-cadence output drifted!"
+    );
+    let m1_cad_jit = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&m1_cad_ci)
+        .output()
+        .unwrap();
+    assert!(m1_cad_jit.status.success());
+    assert_eq!(m1_cad_jit.stdout, fs::read(&m1_cad_exp).unwrap());
+
+    let m1_rc_ci = aod_root.join("manual/cicode/rc035/example.ci");
+    let m1_rc_dec = aod_root.join("manual/cicode/rc035/example.dec");
+    let m1_rc_exp = aod_root.join("manual/cicode/rc035/expected.stdout");
+    let m1_rc_compiled = Command::new(cicode_bin())
+        .args(["compile", "--target", "dec-native-manual"])
+        .arg(&m1_rc_ci)
+        .output()
+        .unwrap();
+    assert!(m1_rc_compiled.status.success());
+    assert_eq!(m1_rc_compiled.stdout, fs::read(&m1_rc_dec).unwrap());
+    let m1_rc_jit = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&m1_rc_ci)
+        .output()
+        .unwrap();
+    assert!(m1_rc_jit.status.success());
+    assert_eq!(m1_rc_jit.stdout, fs::read(&m1_rc_exp).unwrap());
+
+    if let Some(m2_root) = find_manual2_root() {
+        let m2_cad_ci = m2_root.join("manual2/cicode/cadence/cadence_import.ci");
+        let m2_cad_exp = m2_root.join("manual2/cicode/cadence/expected.stdout");
+        let m2_cad_compiled = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-cadence"])
+            .arg(&m2_cad_ci)
+            .output()
+            .unwrap();
+        assert!(m2_cad_compiled.status.success());
+        assert_eq!(
+            sha256_hex(&m2_cad_compiled.stdout),
+            "754a343dd902ba209cd787412ca90c06f0f0da02b5bbfe5e2aba18b7066da19b",
+            "Manual II dec-cadence output drifted!"
+        );
+        let m2_cad_stage = tmp.path().join("m2_cad_stage");
+        fs::create_dir_all(&m2_cad_stage).unwrap();
+        fs::copy(
+            m2_root.join("manual2/cicode/cadence/manual_two_cadence_adapter.dec"),
+            m2_cad_stage.join("manual_two_cadence_adapter.dec"),
+        )
+        .unwrap();
+        for dep in ["calculus.dec", "roster_1_118.dec"] {
+            fs::copy(
+                m2_root.join("manual2/dec").join(dep),
+                m2_cad_stage.join(dep),
+            )
+            .unwrap();
+        }
+        let m2_cad_jit = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg("--stage-dir")
+            .arg(&m2_cad_stage)
+            .arg(&m2_cad_ci)
+            .output()
+            .unwrap();
+        assert!(
+            m2_cad_jit.status.success(),
+            "m2_cad_jit failed: {}",
+            String::from_utf8_lossy(&m2_cad_jit.stderr)
+        );
+        assert_eq!(m2_cad_jit.stdout, fs::read(&m2_cad_exp).unwrap());
+
+        // Manual II `cadence_import.ci` with prepended `step injected_blocking_gate:` MUST ALSO exit `74`, NEVER `0`!
+        let m2_staged_tree = tmp.path().join("staged_m2");
+        fs::create_dir_all(m2_staged_tree.join("cicode/main")).unwrap();
+        fs::create_dir_all(m2_staged_tree.join("manual2/cicode/cadence")).unwrap();
+        fs::copy(
+            m2_root.join("cicode/main/relational_cadence.ci"),
+            m2_staged_tree.join("cicode/main/relational_cadence.ci"),
+        )
+        .unwrap();
+        let m2_mut_ci = m2_staged_tree.join("manual2/cicode/cadence/cadence_blocked.ci");
+        let orig_m2_cad = fs::read_to_string(&m2_cad_ci).unwrap();
+        let m2_mut_src = orig_m2_cad.replacen(
+            "    step verify_distinct_lineages:\n",
+            concat!(
+                "    step injected_blocking_gate:\n",
+                "        verify 1 == 2 strictly\n",
+                "        otherwise hold with HOLD_M2_CADENCE_BLOCKED\n",
+                "    step verify_distinct_lineages:\n",
+            ),
+            1,
+        );
+        assert_ne!(m2_mut_src, orig_m2_cad);
+        fs::write(&m2_mut_ci, m2_mut_src).unwrap();
+        let m2_mut_ev = tmp.path().join("m2_cad_blocked.jsonl");
+        let m2_mut_jit = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg("--stage-dir")
+            .arg(&m2_cad_stage)
+            .arg("--evidence")
+            .arg(&m2_mut_ev)
+            .arg(&m2_mut_ci)
+            .output()
+            .unwrap();
+        assert_eq!(m2_mut_jit.status.code(), Some(74));
+        assert!(m2_mut_jit.stdout.is_empty());
+        assert_valid_jit_witness(&m2_mut_ev, "error", 74);
+
+        let m2_cp_ci = m2_root.join("manual2/cicode/coupled/example.ci");
+        let m2_cp_dec = m2_root.join("manual2/cicode/coupled/example.dec");
+        let m2_cp_exp = m2_root.join("manual2/cicode/coupled/expected.stdout");
+        let m2_cp_compiled = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-native-manual"])
+            .arg(&m2_cp_ci)
+            .output()
+            .unwrap();
+        assert!(m2_cp_compiled.status.success());
+        assert_eq!(m2_cp_compiled.stdout, fs::read(&m2_cp_dec).unwrap());
+        let m2_cp_stage = tmp.path().join("m2_cp_stage");
+        fs::create_dir_all(&m2_cp_stage).unwrap();
+        fs::copy(
+            m2_root.join("manual2/cicode/coupled/manual_two_view.dec"),
+            m2_cp_stage.join("manual_two_view.dec"),
+        )
+        .unwrap();
+        for dep in ["calculus.dec", "roster_1_118.dec"] {
+            fs::copy(m2_root.join("manual2/dec").join(dep), m2_cp_stage.join(dep)).unwrap();
+        }
+        let m2_cp_jit = Command::new(cicode_bin())
+            .args(["jit", "--target", "dec-native-manual", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg("--stage-dir")
+            .arg(&m2_cp_stage)
+            .arg(&m2_cp_ci)
+            .output()
+            .unwrap();
+        assert!(
+            m2_cp_jit.status.success(),
+            "m2_cp_jit failed: {}",
+            String::from_utf8_lossy(&m2_cp_jit.stderr)
+        );
+        assert_eq!(m2_cp_jit.stdout, fs::read(&m2_cp_exp).unwrap());
+    } else if require_manual2() {
+        panic!("CICODE_REQUIRE_MANUAL2=1 requires Manual II root");
+    }
+
+    // 3. `[P0-1]` `dec-markov` MUST NEVER silently drop gates, `Stmt::Hold`, or `falsify when:`,
+    //    and MUST fail closed at `admit` (`exit 66`) on unsupported statements/verbs!
+    for (tag, mk_body, mk_falsifier, exp_code) in [
+        (
+            "blocking_verify_gate",
+            concat!(
+                "    step gate:\n",
+                "        verify 1 == 2 strictly\n",
+                "        otherwise hold with HOLD_MARKOV_BLOCKED\n",
+                "    step p:\n",
+                "        propagate model over cuts\n",
+                "        yielding immutable distribution endpoint\n",
+            ),
+            "        endpoint.total != 1\n",
+            74,
+        ),
+        (
+            "explicit_hold_stmt",
+            concat!(
+                "    step gate:\n",
+                "        hold with HOLD_MARKOV_EXPLICIT\n",
+                "    step p:\n",
+                "        propagate model over cuts\n",
+                "        yielding immutable distribution endpoint\n",
+            ),
+            "        endpoint.total != 1\n",
+            74,
+        ),
+        (
+            "falsifier_true",
+            concat!(
+                "    step p:\n",
+                "        propagate model over cuts\n",
+                "        yielding immutable distribution endpoint\n",
+            ),
+            "        1 == 1\n",
+            74,
+        ),
+        (
+            "unsupported_when_stmt",
+            concat!(
+                "    step gate:\n",
+                "        when 1 == 1:\n",
+                "            verify 1 == 1 strictly\n",
+                "            otherwise hold with HOLD_W\n",
+                "        otherwise:\n",
+                "            verify 1 == 1 strictly\n",
+                "            otherwise hold with HOLD_W2\n",
+                "    step p:\n",
+                "        propagate model over cuts\n",
+                "        yielding immutable distribution endpoint\n",
+            ),
+            "        endpoint.total != 1\n",
+            66,
+        ),
+        (
+            "unsupported_foreach_stmt",
+            concat!(
+                "    step gate:\n",
+                "        for each count x over bounded [1, 2] at most 2:\n",
+                "            verify x > 0 strictly\n",
+                "            otherwise hold with HOLD_FE\n",
+                "    step p:\n",
+                "        propagate model over cuts\n",
+                "        yielding immutable distribution endpoint\n",
+            ),
+            "        endpoint.total != 1\n",
+            66,
+        ),
+        (
+            "unsupported_verb",
+            concat!(
+                "    step gate passively:\n",
+                "        observe model on cuts passively without-back-reaction\n",
+                "    step p:\n",
+                "        propagate model over cuts\n",
+                "        yielding immutable distribution endpoint\n",
+            ),
+            "        endpoint.total != 1\n",
+            66,
+        ),
+    ] {
+        let p = tmp.path().join(format!("mk_p01_{}.ci", tag));
+        let ev = tmp.path().join(format!("mk_p01_{}.jsonl", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\nuse lexicon markov\n\n",
+                    "scope mk_p01_{} frozen:\n",
+                    "    given immutable finite_model model\n",
+                    "    given immutable window cuts = (0, 4]\n",
+                    "{}",
+                    "    emit endpoint\n",
+                    "    falsify when:\n",
+                    "{}"
+                ),
+                tag, mk_body, mk_falsifier
+            ),
+        )
+        .unwrap();
+        let out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg("--evidence")
+            .arg(&ev)
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(exp_code),
+            "dec-markov case `{}` expected exit {}, got {:?}: {}",
+            tag,
+            exp_code,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "dec-markov case `{}` must not leak stdout before failing!",
+            tag
+        );
+        let exp_status = if exp_code == 74 { "error" } else { "error" };
+        let rows = assert_valid_jit_witness(&ev, exp_status, exp_code as i128);
+        if exp_code == 66 {
+            assert_eq!(
+                rows[1].get("phase").and_then(JsonValue::as_str),
+                Some("admit")
+            );
+            assert_eq!(
+                rows[1].get("code").and_then(JsonValue::as_str),
+                Some("unsupported_feature")
+            );
+        }
+    }
+
+    // 4. `[P0-1]` `dec-cadence` (`cadence_import.ci` with prepended `step injected_blocking_gate:`,
+    //    `Stmt::Hold`, `falsify when: 1 == 1`, and unsupported `Stmt::When`/`Stmt::ForEach`/verb)!
+    let staged_m1_tree = tmp.path().join("staged_m1");
+    fs::create_dir_all(staged_m1_tree.join("cicode/main")).unwrap();
+    fs::create_dir_all(staged_m1_tree.join("manual/cicode/cadence")).unwrap();
+    fs::copy(
+        aod_root.join("cicode/main/relational_cadence.ci"),
+        staged_m1_tree.join("cicode/main/relational_cadence.ci"),
+    )
+    .unwrap();
+    fs::copy(
+        aod_root.join("manual/cicode/cadence/manual_one_cadence_adapter.dec"),
+        staged_m1_tree.join("manual/cicode/cadence/manual_one_cadence_adapter.dec"),
+    )
+    .unwrap();
+    let orig_m1_cad = fs::read_to_string(&m1_cad_ci).unwrap();
+
+    for (tag, mutated_cad, exp_code) in [
+        (
+            "prepended_blocking_gate",
+            orig_m1_cad.replacen(
+                "    step verify_distinct_lineages:\n",
+                concat!(
+                    "    step injected_blocking_gate:\n",
+                    "        verify 1 == 2 strictly\n",
+                    "        otherwise hold with HOLD_INJECTED_CADENCE_GATE\n",
+                    "    step verify_distinct_lineages:\n",
+                ),
+                1,
+            ),
+            74,
+        ),
+        (
+            "prepended_hold_stmt",
+            orig_m1_cad.replacen(
+                "    step verify_distinct_lineages:\n",
+                concat!(
+                    "    step injected_hold:\n",
+                    "        hold with HOLD_INJECTED_CADENCE_STOP\n",
+                    "    step verify_distinct_lineages:\n",
+                ),
+                1,
+            ),
+            74,
+        ),
+        (
+            "extra_falsifier_true",
+            format!("{}        1 == 1\n", orig_m1_cad),
+            74,
+        ),
+        (
+            "unsupported_when_in_cadence",
+            orig_m1_cad.replacen(
+                "    step verify_distinct_lineages:\n",
+                concat!(
+                    "    step injected_when:\n",
+                    "        when 1 == 1:\n",
+                    "            verify 1 == 1 strictly\n",
+                    "            otherwise hold with HOLD_W\n",
+                    "        otherwise:\n",
+                    "            verify 1 == 1 strictly\n",
+                    "            otherwise hold with HOLD_W2\n",
+                    "    step verify_distinct_lineages:\n",
+                ),
+                1,
+            ),
+            66,
+        ),
+        (
+            "unsupported_verb_in_cadence",
+            orig_m1_cad.replacen(
+                "    step verify_distinct_lineages:\n",
+                concat!(
+                    "    step injected_verb passively:\n",
+                    "        observe compared_lineage on window passively without-back-reaction\n",
+                    "    step verify_distinct_lineages:\n",
+                ),
+                1,
+            ),
+            66,
+        ),
+    ] {
+        assert_ne!(mutated_cad, orig_m1_cad, "mutation `{}` was a no-op!", tag);
+        let mut_ci = staged_m1_tree
+            .join("manual/cicode/cadence")
+            .join(format!("cadence_mut_{}.ci", tag));
+        let ev = tmp.path().join(format!("cad_mut_{}.jsonl", tag));
+        fs::write(&mut_ci, mutated_cad).unwrap();
+        let out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg("--evidence")
+            .arg(&ev)
+            .arg(&mut_ci)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(exp_code),
+            "dec-cadence case `{}` expected exit {}, got {:?}: {}",
+            tag,
+            exp_code,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "dec-cadence case `{}` leaked stdout before failing!",
+            tag
+        );
+        let rows = assert_valid_jit_witness(&ev, "error", exp_code as i128);
+        if exp_code == 66 {
+            assert_eq!(
+                rows[1].get("phase").and_then(JsonValue::as_str),
+                Some("admit")
+            );
+        }
+    }
+
+    // 5. `[P0-1]` `dec-timeline` with `verify 1 == 2 strictly / otherwise hold ...`, `Stmt::Hold`,
+    //    `falsify when: 1 == 1`, and unsupported statements/verbs!
+    for (tag, tl_steps, tl_falsifier, exp_code) in [
+        (
+            "blocking_verify_gate",
+            concat!(
+                "    step gate:\n",
+                "        verify 1 == 2 strictly\n",
+                "        otherwise hold with HOLD_TL_BLOCKED\n",
+                "    step run_schedule after gate:\n",
+                "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+                "        yielding immutable bip_schedule schedule_out\n",
+            ),
+            "        stride_bips < 1\n",
+            74,
+        ),
+        (
+            "explicit_hold_stmt",
+            concat!(
+                "    step gate:\n",
+                "        hold with HOLD_TL_STOP\n",
+                "    step run_schedule after gate:\n",
+                "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+                "        yielding immutable bip_schedule schedule_out\n",
+            ),
+            "        stride_bips < 1\n",
+            74,
+        ),
+        (
+            "falsifier_true",
+            concat!(
+                "    step verify_recurrence:\n",
+                "        verify stride_bips >= 1 and initial_due >= 0 strictly\n",
+                "        otherwise hold with HOLD_INVALID_BIP_RECURRENCE\n",
+                "    step run_schedule after verify_recurrence:\n",
+                "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+                "        yielding immutable bip_schedule schedule_out\n",
+            ),
+            "        1 == 1\n",
+            74,
+        ),
+        (
+            "unsupported_when_stmt",
+            concat!(
+                "    step gate:\n",
+                "        when 1 == 1:\n",
+                "            verify 1 == 1 strictly\n",
+                "            otherwise hold with HOLD_W\n",
+                "        otherwise:\n",
+                "            verify 1 == 1 strictly\n",
+                "            otherwise hold with HOLD_W2\n",
+                "    step run_schedule after gate:\n",
+                "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+                "        yielding immutable bip_schedule schedule_out\n",
+            ),
+            "        stride_bips < 1\n",
+            66,
+        ),
+        (
+            "unsupported_foreach_stmt",
+            concat!(
+                "    step gate:\n",
+                "        for each count x over bounded [1, 2] at most 2:\n",
+                "            verify x > 0 strictly\n",
+                "            otherwise hold with HOLD_FE\n",
+                "    step run_schedule after gate:\n",
+                "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+                "        yielding immutable bip_schedule schedule_out\n",
+            ),
+            "        stride_bips < 1\n",
+            66,
+        ),
+    ] {
+        let p = tmp.path().join(format!("tl_p01_{}.ci", tag));
+        let ev = tmp.path().join(format!("tl_p01_{}.jsonl", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\nuse lexicon bip_timeline\n\n",
+                    "scope timeline_p01_{} frozen:\n",
+                    "    given immutable bip_reference reference_clock = \"clk_a\"\n",
+                    "    given exact count event_id = 1\n",
+                    "    given exact count initial_due = 0\n",
+                    "    given exact count stride_bips = 5\n",
+                    "    given immutable trace observations = [2, 12]\n",
+                    "{}",
+                    "    emit schedule_out\n",
+                    "    falsify when:\n",
+                    "{}"
+                ),
+                tag, tl_steps, tl_falsifier
+            ),
+        )
+        .unwrap();
+        let out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg("--evidence")
+            .arg(&ev)
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(exp_code),
+            "dec-timeline case `{}` expected exit {}, got {:?}: {}",
+            tag,
+            exp_code,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "dec-timeline case `{}` leaked stdout before failing!",
+            tag
+        );
+        let exp_status = if exp_code == 74 { "error" } else { "error" };
+        let rows = assert_valid_jit_witness(&ev, exp_status, exp_code as i128);
+        if exp_code == 66 {
+            assert_eq!(
+                rows[1].get("phase").and_then(JsonValue::as_str),
+                Some("admit")
+            );
+        }
+    }
+
+    // 6. `[P1-1]` Live zero-leaked-`exit 65` admission checks across `adapter_entry`, `dec-markov` (`dist_var`, `given`, `BinaryOp::In`),
+    //    `dec-pure`, `dec-cadence`, and `dec-timeline`!
+    for kw in [
+        "emit", "where", "return", "true", "false", "let", "dec", "struct",
+    ] {
+        // (a) `adapter_entry = "local::mod_ok::<kw>"` -> `exit 66` `[admit / unsupported_feature]`, NEVER `exit 65`!
+        let ad_p = tmp.path().join(format!("bad_adapter_{}.ci", kw));
+        let ad_ev = tmp.path().join(format!("bad_adapter_{}.jsonl", kw));
+        fs::write(
+            &ad_p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope bad_adapter frozen:\n",
+                    "    given immutable value adapter_entry = \"local::mod_ok::{}\"\n",
+                    "    given immutable count x = 1\n",
+                    "    step s1:\n",
+                    "        verify x == 1 strictly\n",
+                    "        otherwise hold with HOLD_X\n",
+                    "    emit x\n",
+                    "    falsify when:\n",
+                    "        x != 1\n"
+                ),
+                kw
+            ),
+        )
+        .unwrap();
+        let ad_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg("--evidence")
+            .arg(&ad_ev)
+            .arg(&ad_p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            ad_out.status.code(),
+            Some(66),
+            "adapter_entry `{}` must exit 66, got {:?}: {}",
+            kw,
+            ad_out.status.code(),
+            String::from_utf8_lossy(&ad_out.stderr)
+        );
+        let ad_rows = assert_valid_jit_witness(&ad_ev, "error", 66);
+        assert_eq!(
+            ad_rows[1].get("phase").and_then(JsonValue::as_str),
+            Some("admit")
+        );
+    }
+
+    // (b) `dec-markov` invalid `dist_var` (`dist-out`, `where`, `let`, `true`, `emit`, `return`) and `BinaryOp::In` in `falsify when:` -> `exit 66` (or `64` if rejected by CiCode parser), NEVER `65`!
+    for (tag, dist_name, falsifier_expr, must_be_66) in [
+        ("hyphen_dist", "dist-out", "1 == 2", true),
+        ("where_dist", "where", "where.total != 1", true),
+        ("let_dist", "let", "let.total != 1", true),
+        ("return_dist", "return", "return.total != 1", true),
+        ("in_op_falsifier", "d", "d.total in [1]", true),
+        ("in_scalar_falsifier", "d", "1 in 1", true),
+    ] {
+        let p = tmp.path().join(format!("mk_p11_{}.ci", tag));
+        let ev = tmp.path().join(format!("mk_p11_{}.jsonl", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\nuse lexicon markov\n\n",
+                    "scope mk_p11 frozen:\n",
+                    "    given immutable finite_model model\n",
+                    "    given immutable window cuts = (0, 4]\n",
+                    "    step p:\n",
+                    "        propagate model over cuts\n",
+                    "        yielding immutable distribution {}\n",
+                    "    emit {}\n",
+                    "    falsify when:\n",
+                    "        {}\n"
+                ),
+                dist_name, dist_name, falsifier_expr
+            ),
+        )
+        .unwrap();
+        let out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg("--evidence")
+            .arg(&ev)
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_ne!(
+            out.status.code(),
+            Some(65),
+            "dec-markov case `{}` leaked exit 65: {}",
+            tag,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if must_be_66 {
+            assert_eq!(
+                out.status.code(),
+                Some(66),
+                "dec-markov case `{}` expected exit 66, got {:?}: {}",
+                tag,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let rows = assert_valid_jit_witness(&ev, "error", 66);
+            assert_eq!(
+                rows[1].get("phase").and_then(JsonValue::as_str),
+                Some("admit")
+            );
+        }
+    }
+
+    // (c) `dec-pure`, `dec-markov` `given`, and `dec-timeline` hyphenated/keyword variable names (`where`, `let`, `return`, `bad-var`) -> `exit 66`, NEVER `exit 65`!
+    for bad_ident in ["where", "let", "return", "bad-var"] {
+        let pure_p = tmp.path().join(format!("pure_bad_id_{}.ci", bad_ident));
+        fs::write(
+            &pure_p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope pure_bad_id frozen:\n",
+                    "    given immutable count {} = 5\n",
+                    "    step s1:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_OK\n",
+                    "    emit {}\n",
+                    "    falsify when:\n",
+                    "        1 == 2\n"
+                ),
+                bad_ident, bad_ident
+            ),
+        )
+        .unwrap();
+        let pure_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&pure_p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            pure_out.status.code(),
+            Some(66),
+            "dec-pure bad ident `{}` expected 66, got {:?}: {}",
+            bad_ident,
+            pure_out.status.code(),
+            String::from_utf8_lossy(&pure_out.stderr)
+        );
+
+        let tl_p = tmp.path().join(format!("tl_bad_id_{}.ci", bad_ident));
+        fs::write(
+            &tl_p,
+            format!(
+                concat!(
+                    "use lexicon core\nuse lexicon bip_timeline\n\n",
+                    "scope timeline_bad_id frozen:\n",
+                    "    given immutable bip_reference reference_clock = \"clk_a\"\n",
+                    "    given exact count event_id = 1\n",
+                    "    given exact count initial_due = 0\n",
+                    "    given exact count stride_bips = 5\n",
+                    "    given immutable trace observations = [2, 12]\n",
+                    "    step verify_recurrence:\n",
+                    "        verify stride_bips >= 1 and initial_due >= 0 strictly\n",
+                    "        otherwise hold with HOLD_INVALID_BIP_RECURRENCE\n",
+                    "    step run_schedule after verify_recurrence:\n",
+                    "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+                    "        yielding immutable bip_schedule {}\n",
+                    "    emit {}\n",
+                    "    falsify when:\n",
+                    "        stride_bips < 1\n"
+                ),
+                bad_ident, bad_ident
+            ),
+        )
+        .unwrap();
+        let tl_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&tl_p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            tl_out.status.code(),
+            Some(66),
+            "dec-timeline bad ident `{}` expected 66, got {:?}: {}",
+            bad_ident,
+            tl_out.status.code(),
+            String::from_utf8_lossy(&tl_out.stderr)
+        );
+
+        let cad_bad_p = staged_m1_tree
+            .join("manual/cicode/cadence")
+            .join(format!("cad_bad_id_{}.ci", bad_ident));
+        let cad_bad_src = orig_m1_cad
+            .replacen(
+                "yielding immutable cadence_outcome cadence_result",
+                &format!("yielding immutable cadence_outcome {}", bad_ident),
+                1,
+            )
+            .replacen("emit cadence_result", &format!("emit {}", bad_ident), 1);
+        assert_ne!(cad_bad_src, orig_m1_cad);
+        fs::write(&cad_bad_p, cad_bad_src).unwrap();
+        let cad_bad_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&cad_bad_p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            cad_bad_out.status.code(),
+            Some(66),
+            "dec-cadence bad ident `{}` expected 66, got {:?}: {}",
+            bad_ident,
+            cad_bad_out.status.code(),
+            String::from_utf8_lossy(&cad_bad_out.stderr)
         );
     }
 }

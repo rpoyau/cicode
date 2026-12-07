@@ -6,13 +6,124 @@ use std::collections::BTreeMap;
 
 use cicode_core::dag::CiDag;
 use cicode_core::json::JsonValue;
-use cicode_front::ast::{Expr, ScopeDecl, Stmt};
+use cicode_front::ast::{ActionClause, BinaryOp, Expr, ScopeDecl, Stmt};
 
 use crate::jit::check_scope_no_reserved_idents;
 use crate::{
-    eval_const_i128_in_scope, eval_const_int_list_in_scope, eval_const_window_in_scope,
-    ordered_scope_steps, parse_local_adapter_entry, sanitize_dec_comment,
+    DomainPureEnv, DomainPureVal, build_domain_pure_env, eval_const_i128_in_scope,
+    eval_const_int_list_in_scope, eval_const_window_in_scope, is_valid_dec_ident,
+    lower_domain_bool_expr, lower_domain_expr, ordered_scope_steps, parse_local_adapter_entry,
+    sanitize_dec_comment,
 };
+
+fn is_ident_named(expr: &Expr, target: &str) -> bool {
+    matches!(expr, Expr::Ident(id) if id == target)
+}
+
+fn is_field_named(expr: &Expr, base_name: &str, field_name: &str) -> bool {
+    matches!(
+        expr,
+        Expr::Field { base, field }
+            if field == field_name && is_ident_named(base, base_name)
+    )
+}
+
+fn is_canonical_cadence_lineage_gate(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary { op: BinaryOp::NotEq, left, right }
+            if (is_ident_named(left, "compared_lineage") && is_ident_named(right, "reference_lineage"))
+                || (is_ident_named(left, "reference_lineage") && is_ident_named(right, "compared_lineage"))
+    )
+}
+
+fn is_canonical_cadence_window_gate(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary { op: BinaryOp::Lt, left, right }
+            if is_field_named(left, "window", "start") && is_field_named(right, "window", "end")
+    ) || matches!(
+        expr,
+        Expr::Binary { op: BinaryOp::Gt, left, right }
+            if is_field_named(left, "window", "end") && is_field_named(right, "window", "start")
+    )
+}
+
+fn is_canonical_cadence_lineage_falsifier(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary { op: BinaryOp::Eq, left, right }
+            if (is_ident_named(left, "compared_lineage") && is_ident_named(right, "reference_lineage"))
+                || (is_ident_named(left, "reference_lineage") && is_ident_named(right, "compared_lineage"))
+    )
+}
+
+fn is_canonical_cadence_window_falsifier(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary { op: BinaryOp::GtEq, left, right }
+            if is_field_named(left, "window", "start") && is_field_named(right, "window", "end")
+    ) || matches!(
+        expr,
+        Expr::Binary { op: BinaryOp::LtEq, left, right }
+            if is_field_named(left, "window", "end") && is_field_named(right, "window", "start")
+    )
+}
+
+fn is_canonical_timeline_recurrence_gate(expr: &Expr) -> bool {
+    let is_stride_ok = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Binary { op: BinaryOp::GtEq, left, right }
+                if is_ident_named(left, "stride_bips") && matches!(right.as_ref(), Expr::Int(1))
+        )
+    };
+    let is_due_ok = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Binary { op: BinaryOp::GtEq, left, right }
+                if is_ident_named(left, "initial_due") && matches!(right.as_ref(), Expr::Int(0))
+        )
+    };
+    matches!(
+        expr,
+        Expr::Binary { op: BinaryOp::And, left, right }
+            if (is_stride_ok(left) && is_due_ok(right)) || (is_due_ok(left) && is_stride_ok(right))
+    )
+}
+
+fn is_canonical_timeline_falsifier(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary { op: BinaryOp::Lt, left, right }
+            if is_ident_named(left, "stride_bips") && matches!(right.as_ref(), Expr::Int(1))
+    )
+}
+
+fn lower_pure_derive_clause_in_domain(
+    cl: &ActionClause,
+    domain_env: &mut DomainPureEnv,
+    backend_name: &str,
+) -> Result<(), String> {
+    let src_expr = cl
+        .prepositions
+        .iter()
+        .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using" | "on" | "over"))
+        .map(|(_, e)| e)
+        .or(cl.direct_object.as_ref())
+        .ok_or_else(|| {
+            format!(
+                "line {}: verb '{}' lacks value expression in {} lowering",
+                cl.line, cl.verb, backend_name
+            )
+        })?;
+    let val =
+        lower_domain_expr(src_expr, domain_env).map_err(|e| format!("line {}: {}", cl.line, e))?;
+    for b in &cl.yields {
+        domain_env.vars.insert(b.name.clone(), val.clone());
+    }
+    Ok(())
+}
 
 pub fn emit_dec_cadence(
     dag: &CiDag,
@@ -23,6 +134,8 @@ pub fn emit_dec_cadence(
     let decl = imported_declarations.get("aod.main.cadence_ratio").ok_or(
         "dec-cadence requires an admitted 'use declaration aod.main.cadence_ratio ...' import",
     )?;
+
+    let mut domain_env = build_domain_pure_env(scope, "dec-cadence")?;
 
     let decl_id = decl
         .get("semantic_id")
@@ -141,26 +254,35 @@ pub fn emit_dec_cadence(
         }
     }
 
-    // Also extract inline constant arguments on `evaluate_cadence` clauses in canonical topological order.
-    for st in ordered_scope_steps(dag, scope)? {
+    let ordered_steps = ordered_scope_steps(dag, scope)?;
+
+    // First scan `evaluate_cadence` for inline overrides and verify unique primary action.
+    let mut eval_cadence_count = 0usize;
+    let mut has_inline_lineage_override = false;
+    let mut has_inline_window_override = false;
+    for st in &ordered_steps {
         for stmt in &st.body {
             if let Stmt::ActionChain { clauses, .. } = stmt {
                 for (_, cl) in clauses {
                     if cl.verb == "evaluate_cadence" {
+                        eval_cadence_count += 1;
                         if let Some(dobj) = &cl.direct_object {
                             if !matches!(dobj, Expr::Ident(_)) {
                                 compared_id = eval_const_i128_in_scope(dobj, Some(scope), 0)?;
+                                has_inline_lineage_override = true;
                             }
                         }
                         for (prep, arg) in &cl.prepositions {
                             match prep.as_str() {
                                 "relative_to" if !matches!(arg, Expr::Ident(_)) => {
                                     reference_id = eval_const_i128_in_scope(arg, Some(scope), 0)?;
+                                    has_inline_lineage_override = true;
                                 }
                                 "over" if !matches!(arg, Expr::Ident(_)) => {
                                     let (lo, hi) = eval_const_window_in_scope(arg, Some(scope), 0)?;
                                     win_lo = lo;
                                     win_hi = hi;
+                                    has_inline_window_override = true;
                                 }
                                 "with" if !matches!(arg, Expr::Ident(_)) => {
                                     let cs = eval_const_int_list_in_scope(arg, Some(scope), 0)?;
@@ -177,6 +299,123 @@ pub fn emit_dec_cadence(
                     }
                 }
             }
+        }
+    }
+    if eval_cadence_count == 0 {
+        return Err(format!(
+            "scope '{}' contains no 'evaluate_cadence' action for dec-cadence",
+            scope.name
+        ));
+    }
+    if eval_cadence_count > 1 {
+        return Err(format!(
+            "scope '{}' contains multiple 'evaluate_cadence' actions; dec-cadence requires exactly one",
+            scope.name
+        ));
+    }
+
+    // Inspect EVERY statement in EVERY step in canonical topological order:
+    // lower extra `verify` / `check` / `require` gates and `Stmt::Hold`, and fail closed on unsupported statements/verbs.
+    let mut extra_assert_lines: Vec<String> = Vec::new();
+    let mut cadence_yield_vars: Vec<String> = Vec::new();
+    for st in ordered_steps {
+        for stmt in &st.body {
+            match stmt {
+                Stmt::ActionChain { clauses, .. } => {
+                    for (_, cl) in clauses {
+                        for b in &cl.yields {
+                            if !is_valid_dec_ident(&b.name) {
+                                return Err(format!(
+                                    "line {}: identifier '{}' is not a valid D.E.C. binding identifier in dec-cadence lowering",
+                                    b.line, b.name
+                                ));
+                            }
+                        }
+                        if cl.verb == "evaluate_cadence" {
+                            for b in &cl.yields {
+                                cadence_yield_vars.push(b.name.clone());
+                            }
+                        } else if matches!(cl.verb.as_str(), "verify" | "check" | "require") {
+                            if !cl.prepositions.is_empty() {
+                                return Err(format!(
+                                    "line {}: prepositional gate '{}' is unsupported in dec-cadence lowering",
+                                    cl.line, cl.verb
+                                ));
+                            }
+                            let obj = cl.direct_object.as_ref().ok_or_else(|| {
+                                format!(
+                                    "line {}: gate '{}' requires a boolean condition in dec-cadence",
+                                    cl.line, cl.verb
+                                )
+                            })?;
+                            let cond_dec = lower_domain_bool_expr(obj, &domain_env)
+                                .map_err(|e| format!("line {}: {}", cl.line, e))?;
+                            let covered_by_template = cl.yields.is_empty()
+                                && ((!has_inline_lineage_override
+                                    && is_canonical_cadence_lineage_gate(obj))
+                                    || (!has_inline_window_override
+                                        && is_canonical_cadence_window_gate(obj)));
+                            if !covered_by_template {
+                                extra_assert_lines.push(format!("    assert ({})", cond_dec));
+                            }
+                            for b in &cl.yields {
+                                domain_env
+                                    .vars
+                                    .insert(b.name.clone(), DomainPureVal::Num("1".to_string()));
+                            }
+                        } else if matches!(cl.verb.as_str(), "derive" | "compute") {
+                            lower_pure_derive_clause_in_domain(cl, &mut domain_env, "dec-cadence")?;
+                        } else {
+                            return Err(format!(
+                                "line {}: unsupported action verb '{}' in dec-cadence scope '{}'",
+                                cl.line, cl.verb, scope.name
+                            ));
+                        }
+                    }
+                }
+                Stmt::Hold { code, .. } => {
+                    extra_assert_lines.push(format!("    # hold {}", sanitize_dec_comment(code)));
+                    extra_assert_lines.push("    assert 0 == 1".to_string());
+                }
+                Stmt::When { line, .. }
+                | Stmt::ForEach { line, .. }
+                | Stmt::Quarantine { line, .. }
+                | Stmt::WhileLoop { line, .. } => {
+                    return Err(format!(
+                        "line {}: unsupported imperative statement in dec-cadence scope '{}'",
+                        line, scope.name
+                    ));
+                }
+            }
+        }
+    }
+
+    if scope.emits.is_empty() {
+        return Err("dec-cadence scope must emit its cadence outcome".to_string());
+    }
+    for (e, line) in &scope.emits {
+        let is_cadence_out = matches!(e, Expr::Ident(id) if cadence_yield_vars.contains(id));
+        if !is_cadence_out && lower_domain_expr(e, &domain_env).is_err() {
+            return Err(format!(
+                "line {}: unsupported emit expression '{}' in dec-cadence",
+                line,
+                e.to_canonical_string()
+            ));
+        }
+    }
+
+    for (fexpr, line) in &scope.falsifiers {
+        let cond_dec = lower_domain_bool_expr(fexpr, &domain_env).map_err(|e| {
+            format!(
+                "line {}: unsupported falsifier expression in dec-cadence: {}",
+                line, e
+            )
+        })?;
+        let covered_by_template = (!has_inline_lineage_override
+            && is_canonical_cadence_lineage_falsifier(fexpr))
+            || (!has_inline_window_override && is_canonical_cadence_window_falsifier(fexpr));
+        if !covered_by_template {
+            extra_assert_lines.push(format!("    assert not ({})", cond_dec));
         }
     }
 
@@ -217,6 +456,11 @@ pub fn emit_dec_cadence(
 
     let sanitized_premises: Vec<String> =
         premises.iter().map(|p| sanitize_dec_comment(p)).collect();
+    let extra_assert_block = if extra_assert_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", extra_assert_lines.join("\n"))
+    };
 
     Ok(format!(
         "\
@@ -242,7 +486,7 @@ dec main() -> ():
     let win_hi = {win_hi}
     assert compared_lineage != reference_lineage
     assert win_lo >= 0 and win_lo < win_hi
-    let _hdr = write_stdout(join_text([\"declaration aod.main.cadence_ratio sha256 {decl_sha_esc} scope {scope_name_esc} profile {profile_str}\\n\"]))
+{extra_assert_block}    let _hdr = write_stdout(join_text([\"declaration aod.main.cadence_ratio sha256 {decl_sha_esc} scope {scope_name_esc} profile {profile_str}\\n\"]))
     let _ok = {entry_fn}(\"{decl_sha_esc}\", compared_lineage, reference_lineage, win_lo, win_hi)
     assert _ok == 1
 ",
@@ -261,6 +505,7 @@ dec main() -> ():
         reference_id = reference_id,
         win_lo = win_lo,
         win_hi = win_hi,
+        extra_assert_block = extra_assert_block,
         profile_str = escape_dec_str(&profile_str),
     ))
 }
@@ -270,6 +515,8 @@ pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, Strin
     if !dag.lexicon_pins.contains_key("bip_timeline") {
         return Err("dec-timeline requires 'use lexicon bip_timeline'".to_string());
     }
+
+    let mut domain_env = build_domain_pure_env(scope, "dec-timeline")?;
 
     let mut reference_clock = "ref_clock".to_string();
     let mut event_id: i128 = 0;
@@ -302,12 +549,17 @@ pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, Strin
         }
     }
 
+    let ordered_steps = ordered_scope_steps(dag, scope)?;
+
     // Also honor inline constant operands directly on `repeat_bip` action clauses in canonical topological order.
-    for st in ordered_scope_steps(dag, scope)? {
+    let mut repeat_bip_count = 0usize;
+    let mut has_inline_recurrence_override = false;
+    for st in &ordered_steps {
         for stmt in &st.body {
             if let Stmt::ActionChain { clauses, .. } = stmt {
                 for (_, cl) in clauses {
                     if cl.verb == "repeat_bip" {
+                        repeat_bip_count += 1;
                         if let Some(dobj) = &cl.direct_object {
                             if !matches!(dobj, Expr::Ident(_)) {
                                 event_id = eval_const_i128_in_scope(dobj, Some(scope), 0)?;
@@ -326,9 +578,11 @@ pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, Strin
                                 },
                                 "from" if !matches!(arg, Expr::Ident(_)) => {
                                     initial_due = eval_const_i128_in_scope(arg, Some(scope), 0)?;
+                                    has_inline_recurrence_override = true;
                                 }
                                 "with" if !matches!(arg, Expr::Ident(_)) => {
                                     stride_bips = eval_const_i128_in_scope(arg, Some(scope), 0)?;
+                                    has_inline_recurrence_override = true;
                                 }
                                 "at" if !matches!(arg, Expr::Ident(_)) => {
                                     observations =
@@ -340,6 +594,124 @@ pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, Strin
                     }
                 }
             }
+        }
+    }
+    if repeat_bip_count == 0 {
+        return Err(format!(
+            "scope '{}' contains no 'repeat_bip' action for dec-timeline",
+            scope.name
+        ));
+    }
+    if repeat_bip_count > 1 {
+        return Err(format!(
+            "scope '{}' contains multiple 'repeat_bip' actions; dec-timeline requires exactly one",
+            scope.name
+        ));
+    }
+
+    // Inspect EVERY statement in EVERY step in canonical topological order:
+    // lower extra `verify` / `check` / `require` gates and `Stmt::Hold`, and fail closed on unsupported statements/verbs.
+    let mut extra_assert_lines: Vec<String> = Vec::new();
+    let mut schedule_yield_vars: Vec<String> = Vec::new();
+    for st in ordered_steps {
+        for stmt in &st.body {
+            match stmt {
+                Stmt::ActionChain { clauses, .. } => {
+                    for (_, cl) in clauses {
+                        for b in &cl.yields {
+                            if !is_valid_dec_ident(&b.name) {
+                                return Err(format!(
+                                    "line {}: identifier '{}' is not a valid D.E.C. binding identifier in dec-timeline lowering",
+                                    b.line, b.name
+                                ));
+                            }
+                        }
+                        if cl.verb == "repeat_bip" {
+                            for b in &cl.yields {
+                                schedule_yield_vars.push(b.name.clone());
+                            }
+                        } else if matches!(cl.verb.as_str(), "verify" | "check" | "require") {
+                            if !cl.prepositions.is_empty() {
+                                return Err(format!(
+                                    "line {}: prepositional gate '{}' is unsupported in dec-timeline lowering",
+                                    cl.line, cl.verb
+                                ));
+                            }
+                            let obj = cl.direct_object.as_ref().ok_or_else(|| {
+                                format!(
+                                    "line {}: gate '{}' requires a boolean condition in dec-timeline",
+                                    cl.line, cl.verb
+                                )
+                            })?;
+                            let cond_dec = lower_domain_bool_expr(obj, &domain_env)
+                                .map_err(|e| format!("line {}: {}", cl.line, e))?;
+                            let covered_by_template = cl.yields.is_empty()
+                                && !has_inline_recurrence_override
+                                && is_canonical_timeline_recurrence_gate(obj);
+                            if !covered_by_template {
+                                extra_assert_lines.push(format!("    assert ({})", cond_dec));
+                            }
+                            for b in &cl.yields {
+                                domain_env
+                                    .vars
+                                    .insert(b.name.clone(), DomainPureVal::Num("1".to_string()));
+                            }
+                        } else if matches!(cl.verb.as_str(), "derive" | "compute") {
+                            lower_pure_derive_clause_in_domain(
+                                cl,
+                                &mut domain_env,
+                                "dec-timeline",
+                            )?;
+                        } else {
+                            return Err(format!(
+                                "line {}: unsupported action verb '{}' in dec-timeline scope '{}'",
+                                cl.line, cl.verb, scope.name
+                            ));
+                        }
+                    }
+                }
+                Stmt::Hold { code, .. } => {
+                    extra_assert_lines.push(format!("    # hold {}", sanitize_dec_comment(code)));
+                    extra_assert_lines.push("    assert 0 == 1".to_string());
+                }
+                Stmt::When { line, .. }
+                | Stmt::ForEach { line, .. }
+                | Stmt::Quarantine { line, .. }
+                | Stmt::WhileLoop { line, .. } => {
+                    return Err(format!(
+                        "line {}: unsupported imperative statement in dec-timeline scope '{}'",
+                        line, scope.name
+                    ));
+                }
+            }
+        }
+    }
+
+    if scope.emits.is_empty() {
+        return Err("dec-timeline scope must emit its schedule outcome".to_string());
+    }
+    for (e, line) in &scope.emits {
+        let is_sched_out = matches!(e, Expr::Ident(id) if schedule_yield_vars.contains(id));
+        if !is_sched_out && lower_domain_expr(e, &domain_env).is_err() {
+            return Err(format!(
+                "line {}: unsupported emit expression '{}' in dec-timeline",
+                line,
+                e.to_canonical_string()
+            ));
+        }
+    }
+
+    for (fexpr, line) in &scope.falsifiers {
+        let cond_dec = lower_domain_bool_expr(fexpr, &domain_env).map_err(|e| {
+            format!(
+                "line {}: unsupported falsifier expression in dec-timeline: {}",
+                line, e
+            )
+        })?;
+        let covered_by_template =
+            !has_inline_recurrence_override && is_canonical_timeline_falsifier(fexpr);
+        if !covered_by_template {
+            extra_assert_lines.push(format!("    assert not ({})", cond_dec));
         }
     }
 
@@ -355,6 +727,12 @@ pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, Strin
             neg_obs
         ));
     }
+
+    let extra_assert_block = if extra_assert_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", extra_assert_lines.join("\n"))
+    };
 
     let obs_lits: Vec<String> = observations.iter().map(ToString::to_string).collect();
     Ok(format!(
@@ -388,7 +766,7 @@ dec main() -> ():
     let init_due = {initial_due}
     let stride = {stride_bips}
     assert stride >= 1 and init_due >= 0
-    let obs: [num] = [{obs_joined}]
+{extra_assert_block}    let obs: [num] = [{obs_joined}]
     let _final_due = step_bip_loop(obs, 0, len(obs), ev_id, stride, init_due)
 ",
         scope_name = sanitize_dec_comment(&scope.name),
@@ -397,6 +775,7 @@ dec main() -> ():
         event_id = event_id,
         initial_due = initial_due,
         stride_bips = stride_bips,
+        extra_assert_block = extra_assert_block,
         obs_joined = obs_lits.join(", "),
     ))
 }
@@ -445,6 +824,16 @@ mod tests {
             "local::mod\na::fn_b",
             "local::mod_a::fn\rb",
             "local::mod_a::let",
+            "local::mod_a::emit",
+            "local::mod_a::where",
+            "local::mod_a::return",
+            "local::mod_a::true",
+            "local::mod_a::false",
+            "local::emit::fn_b",
+            "local::where::fn_b",
+            "local::return::fn_b",
+            "local::true::fn_b",
+            "local::false::fn_b",
             "local::dec::fn_b",
             "local::mod_a::__cicode_helper",
             "local::mod_a::__CicodeWhenOut_1",
@@ -472,17 +861,21 @@ mod tests {
         let reg = LexiconRegistry::with_builtins().unwrap();
         let src = concat!(
             "use lexicon core\n",
+            "use lexicon aod\n",
             "scope cad_consumer frozen:\n",
             "    given immutable value adapter_entry = \"local::manual_one_cadence_adapter::run_manual_one_cadence\"\n",
-            "    given immutable count compared_lineage = 1\n",
-            "    given immutable count reference_lineage = 2\n",
+            "    given immutable lineage compared_lineage = 1\n",
+            "    given immutable lineage reference_lineage = 2\n",
+            "    given immutable boundary boundary = \"B_12\"\n",
             "    given immutable window window = (0, 10]\n",
+            "    given immutable contact_history bound_contacts = [1, 2]\n",
+            "    given immutable cadence_profile profile = \"coupled_wavelet_reference\"\n",
             "    step s1:\n",
             "        verify compared_lineage != reference_lineage strictly\n",
             "        otherwise hold with HOLD_SAME\n",
             "        then\n",
-            "        derive from 1\n",
-            "        yielding immutable count ok\n",
+            "        evaluate_cadence compared_lineage relative_to reference_lineage at boundary over window with bound_contacts under profile\n",
+            "        yielding immutable cadence_outcome ok\n",
             "    emit ok\n",
             "    falsify when:\n",
             "        compared_lineage == reference_lineage\n"

@@ -390,6 +390,10 @@ fn exec_stmts(
                 ..
             } => {
                 let val = eval_expr(iter, env)?;
+                let is_seq = matches!(
+                    val,
+                    RuntimeValue::List(_) | RuntimeValue::Set(_) | RuntimeValue::Tuple(_)
+                );
                 let items = match val {
                     RuntimeValue::List(xs) | RuntimeValue::Set(xs) | RuntimeValue::Tuple(xs) => xs,
                     _ => Vec::new(),
@@ -404,9 +408,22 @@ fn exec_stmts(
                         return Ok(());
                     }
                 }
+                let implicit_fold_target = if is_seq {
+                    detect_implicit_additive_fold_target(body, var, env, opts)
+                } else {
+                    None
+                };
+                let mut fold_acc = RuntimeValue::Int(0);
+                if let Some(utv) = &implicit_fold_target {
+                    env.insert(utv.clone(), RuntimeValue::Int(0));
+                    step_outputs.insert(utv.clone(), RuntimeValue::Int(0));
+                }
                 let prev = env.get(var).cloned();
                 for item in items {
                     env.insert(var.clone(), item);
+                    if let Some(utv) = &implicit_fold_target {
+                        env.remove(utv);
+                    }
                     exec_stmts(
                         body,
                         step_name,
@@ -420,6 +437,26 @@ fn exec_stmts(
                     )?;
                     if step_hold.is_some() {
                         break;
+                    }
+                    if let Some(utv) = &implicit_fold_target {
+                        if let Some(iter_val) = env.get(utv).cloned() {
+                            if matches!(iter_val, RuntimeValue::Int(_) | RuntimeValue::Ratio(_)) {
+                                let acc_rat = fold_acc
+                                    .as_rational()
+                                    .ok_or("invalid fold accumulator state")?;
+                                let iter_rat = iter_val
+                                    .as_rational()
+                                    .ok_or("invalid fold iteration value")?;
+                                let sum = acc_rat.checked_add(iter_rat)?;
+                                fold_acc = if sum.is_integer() {
+                                    RuntimeValue::Int(sum.num())
+                                } else {
+                                    RuntimeValue::Ratio(sum)
+                                };
+                                env.insert(utv.clone(), fold_acc.clone());
+                                step_outputs.insert(utv.clone(), fold_acc.clone());
+                            }
+                        }
                     }
                 }
                 match prev {
@@ -455,6 +492,99 @@ fn exec_stmts(
         }
     }
     Ok(())
+}
+
+fn collect_eval_body_idents(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::ActionChain { clauses, .. } => {
+                for (_, cl) in clauses {
+                    if let Some(d) = &cl.direct_object {
+                        d.collect_root_idents(out);
+                    }
+                    for (_, e) in &cl.prepositions {
+                        e.collect_root_idents(out);
+                    }
+                    if let Some((_, Some(c))) = &cl.otherwise_hold {
+                        c.collect_root_idents(out);
+                    }
+                }
+            }
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (c, b, _) in branches {
+                    c.collect_root_idents(out);
+                    collect_eval_body_idents(b, out);
+                }
+                if let Some(ob) = otherwise {
+                    collect_eval_body_idents(ob, out);
+                }
+            }
+            Stmt::ForEach {
+                var,
+                iter,
+                body,
+                otherwise_hold,
+                ..
+            } => {
+                iter.collect_root_idents(out);
+                let mut sub = BTreeSet::new();
+                collect_eval_body_idents(body, &mut sub);
+                sub.remove(var);
+                out.extend(sub);
+                if let Some((_, Some(c))) = otherwise_hold {
+                    c.collect_root_idents(out);
+                }
+            }
+            Stmt::Quarantine { body, .. } => collect_eval_body_idents(body, out),
+            Stmt::Hold { carrying, .. } => {
+                if let Some(c) = carrying {
+                    c.collect_root_idents(out);
+                }
+            }
+            Stmt::WhileLoop { cond, body, .. } => {
+                cond.collect_root_idents(out);
+                collect_eval_body_idents(body, out);
+            }
+        }
+    }
+}
+
+fn detect_implicit_additive_fold_target(
+    body: &[Stmt],
+    loop_var: &str,
+    env: &BTreeMap<String, RuntimeValue>,
+    opts: &RunOptions,
+) -> Option<String> {
+    let [Stmt::ActionChain { clauses, .. }] = body else {
+        return None;
+    };
+    let (_, last_cl) = clauses.last()?;
+    if matches!(last_cl.verb.as_str(), "verify" | "check" | "require") || last_cl.yields.len() != 1
+    {
+        return None;
+    }
+    let utv = &last_cl.yields[0].name;
+    if utv == loop_var || env.contains_key(utv) || opts.inputs.contains_key(utv) {
+        return None;
+    }
+    // Reject if any earlier clause in the chain mutates a pre-bound outer variable.
+    for (_, cl) in clauses {
+        for b in &cl.yields {
+            if b.name != *utv && env.contains_key(&b.name) {
+                return None;
+            }
+        }
+    }
+    let mut referenced = BTreeSet::new();
+    collect_eval_body_idents(body, &mut referenced);
+    if referenced.contains(utv) {
+        return None;
+    }
+    Some(utv.clone())
 }
 
 fn expr_all_idents_bound(
