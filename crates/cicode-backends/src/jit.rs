@@ -2282,15 +2282,16 @@ pub fn run_dec_aot(req: &DecAotRequest) -> Result<DecAotRunResult, String> {
             .map_err(|e| format!("failed to write staged main.dec: {}", e))?;
 
         let bin_out = work_dir.join("aot_program");
-        let mut build_cmd = Command::new(&dec_bin);
-        build_cmd.arg("build");
-        if let Some(root) = &aod_root {
-            build_cmd.arg("-I").arg(root);
-        }
-        build_cmd.arg(&main_dec_path).arg("-o").arg(&bin_out);
-        let build_out = build_cmd
-            .output()
-            .map_err(|e| format!("failed to invoke `{} build`: {}", dec_bin.display(), e))?;
+        let build_out = run_command_retry_etxtbsy(|| {
+            let mut build_cmd = Command::new(&dec_bin);
+            build_cmd.arg("build");
+            if let Some(root) = &aod_root {
+                build_cmd.arg("-I").arg(root);
+            }
+            build_cmd.arg(&main_dec_path).arg("-o").arg(&bin_out);
+            build_cmd
+        })
+        .map_err(|e| format!("failed to invoke `{} build`: {}", dec_bin.display(), e))?;
         if !build_out.status.success() {
             return Err(format!(
                 "dec build failed (exit {:?}): {}",
@@ -2302,10 +2303,12 @@ pub fn run_dec_aot(req: &DecAotRequest) -> Result<DecAotRunResult, String> {
             .map_err(|e| format!("dec build did not produce ELF binary: {}", e))?;
         let binary_sha256 = sha256_hex(&bin_bytes);
 
-        let exec_out = Command::new(&bin_out)
-            .args(&req.args)
-            .output()
-            .map_err(|e| format!("failed to execute compiled AOT binary: {}", e))?;
+        let exec_out = run_command_retry_etxtbsy(|| {
+            let mut c = Command::new(&bin_out);
+            c.args(&req.args);
+            c
+        })
+        .map_err(|e| format!("failed to execute compiled AOT binary: {}", e))?;
         let exit_code = exec_out.status.code().unwrap_or(1);
         let stdout_sha256 = sha256_hex(&exec_out.stdout);
 
@@ -2509,6 +2512,21 @@ pub struct JitSession {
     closed: bool,
 }
 
+fn run_command_retry_etxtbsy(
+    mut make_cmd: impl FnMut() -> Command,
+) -> std::io::Result<std::process::Output> {
+    let mut attempts = 0u32;
+    loop {
+        match make_cmd().output() {
+            Err(e) if e.raw_os_error() == Some(26) && attempts < 60 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
 impl JitSession {
     pub fn open(config: JitConfig) -> Result<Self, JitError> {
         let seq = SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
@@ -2632,7 +2650,11 @@ impl JitSession {
         };
         let compiler_sha256 = sha256_hex(&compiler_bytes);
 
-        let probe = Command::new(&dec_bin).arg("jit").output();
+        let probe = run_command_retry_etxtbsy(|| {
+            let mut c = Command::new(&dec_bin);
+            c.arg("jit");
+            c
+        });
         let jit_supported = match &probe {
             Ok(out) => {
                 out.status.code() == Some(64)
@@ -2959,17 +2981,19 @@ impl JitSession {
         ));
         let main_dec_path = self.units[&unit_id].work_dir.join("main.dec");
 
-        let mut cmd = Command::new(&self.dec_bin);
-        cmd.arg("jit");
-        if let Some(root) = &self.aod_root {
-            cmd.arg("-I").arg(root);
-        }
-        cmd.arg("--evidence").arg(&sub_ev_path).arg(&main_dec_path);
-        if !args.is_empty() {
-            cmd.arg("--").args(args);
-        }
-
-        let out = cmd.output().map_err(|e| {
+        let out = run_command_retry_etxtbsy(|| {
+            let mut cmd = Command::new(&self.dec_bin);
+            cmd.arg("jit");
+            if let Some(root) = &self.aod_root {
+                cmd.arg("-I").arg(root);
+            }
+            cmd.arg("--evidence").arg(&sub_ev_path).arg(&main_dec_path);
+            if !args.is_empty() {
+                cmd.arg("--").args(args);
+            }
+            cmd
+        })
+        .map_err(|e| {
             let err = JitError {
                 phase: "dispatch".to_string(),
                 code: "dispatch_unavailable".to_string(),
