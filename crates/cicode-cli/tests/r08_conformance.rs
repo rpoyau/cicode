@@ -2594,3 +2594,224 @@ exit 0
     }
 }
 
+#[test]
+fn pass2_parser_recovery_and_trailing_dot_destination_regressions() {
+    let tmp = TempDirGuard::new("pass2-adversarial-regressions");
+    let valid_ci = tmp.path().join("valid_unit.ci");
+    fs::write(
+        &valid_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope simple_unit frozen:\n",
+            "    given immutable count x = 5\n",
+            "    step s0:\n",
+            "        verify x >= 0 strictly\n",
+            "        otherwise hold with HOLD_NEG_X\n",
+            "    step s1 after s0:\n",
+            "        compute x + 2 from x + 2\n",
+            "        yielding immutable count y\n",
+            "    emit y\n",
+            "    falsify when:\n",
+            "        y < 0\n"
+        ),
+    )
+    .unwrap();
+
+    let guest_runs_file = tmp.path().join("guest_runs.txt");
+    let counting_fake_dec = tmp.path().join("counting_fake_dec.sh");
+    write_executable_script(
+        &counting_fake_dec,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+if [ "$#" -eq 1 ] && [ "$1" = "jit" ]; then
+    echo "usage: dec jit [--evidence <path>] <file.dec>" >&2
+    exit 64
+fi
+printf "ran\n" >> "{runs}"
+SUB_EV=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --evidence)
+            shift
+            SUB_EV="$1"
+            ;;
+        --evidence=*)
+            SUB_EV="${{1#--evidence=}}"
+            ;;
+    esac
+    shift
+done
+SHA_A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+SHA_C="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+cat <<EOF > "$SUB_EV"
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":0,"event":"start","requested_backend":"jit","target_abi":"dec-num-jit-linux-x86_64-v1","process_id":4242,"compiler_sha256":"$SHA_C","runtime_sha256":"$SHA_C"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":1,"event":"compiled","unit_id":"$SHA_C","entry":"main","code_sha256":"$SHA_A","signature":{{"parameters":[],"result":"()"}},"sources":[{{"path":"main.dec","sha256":"$SHA_C"}}]}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":2,"event":"ready","unit_id":"$SHA_C","code_sha256":"$SHA_A","process_id":4242,"target_abi":"dec-num-jit-linux-x86_64-v1"}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":3,"event":"entered","unit_id":"$SHA_C","code_sha256":"$SHA_A","call_id":1,"entry_count":1,"actual_backend":"jit","process_id":4242}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":4,"event":"returned","unit_id":"$SHA_C","call_id":1,"value":{{"kind":"unit"}}}}
+{{"schema":"aod.dec.jit.events.v1","acceptance_id":"JIT","run_id":"fake-sub","seq":5,"event":"end","status":"ok","exit":0,"entry_count":1,"return_count":1}}
+EOF
+exit 0
+"#,
+            runs = guest_runs_file.display()
+        ),
+    );
+
+    // =========================================================================
+    // Defect 2.A: Malformed top-level & nested indentation in `cicode check` and `cicode jit --evidence`
+    // =========================================================================
+    for (tag, bad_src) in [
+        ("top_level_indent", "  unexpected_indented_line\n"),
+        (
+            "nested_scope_indent",
+            concat!(
+                "scope probe_ok:\n",
+                "  target: \"x86_64-linux\"\n",
+                "  entrypoint main() -> Int:\n",
+                "    emit 42\n"
+            ),
+        ),
+        (
+            "step_non_ident_and_nested",
+            concat!(
+                "use lexicon core\n",
+                "scope broken_step frozen:\n",
+                "    step s0:\n",
+                "        123\n",
+                "        : bogus\n",
+                "        when :\n",
+                "            compute x from 1\n"
+            ),
+        ),
+    ] {
+        let bad_ci = tmp.path().join(format!("{}.ci", tag));
+        fs::write(&bad_ci, bad_src).unwrap();
+
+        let chk = Command::new(cicode_bin())
+            .args(["check"])
+            .arg(&bad_ci)
+            .output()
+            .unwrap();
+        assert_eq!(chk.status.code(), Some(1), "check {}", tag);
+
+        let ev_path = tmp.path().join(format!("{}_ev.jsonl", tag));
+        let jit_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&counting_fake_dec)
+            .arg("--cache-dir")
+            .arg(tmp.path().join(format!("cache_{}", tag)))
+            .arg("--evidence")
+            .arg(&ev_path)
+            .arg(&bad_ci)
+            .output()
+            .unwrap();
+        assert_eq!(
+            jit_out.status.code(),
+            Some(65),
+            "jit {} stderr={}",
+            tag,
+            String::from_utf8_lossy(&jit_out.stderr)
+        );
+        let rows = assert_valid_jit_witness(&ev_path, "error", 65);
+        assert_eq!(rows.len(), 3, "{}", tag);
+        assert_eq!(
+            rows[1].get("phase").and_then(JsonValue::as_str),
+            Some("compile")
+        );
+        assert_eq!(
+            rows[1].get("code").and_then(JsonValue::as_str),
+            Some("invalid_source")
+        );
+    }
+    assert!(
+        !guest_runs_file.exists(),
+        "guest must never run on malformed source"
+    );
+
+    // =========================================================================
+    // Defect 2.B: Nonexistent paths ending in `/.`, `/..`, `..`, `\.`, `\..` rejected BEFORE running guest
+    // =========================================================================
+    let ok_plan = tmp.path().join("ok_plan.json");
+    fs::write(
+        &ok_plan,
+        format!(
+            r#"{{"units":[{{"id":"u1","file":"{}"}}],"calls":[{{"unit":"u1"}}]}}"#,
+            valid_ci.display()
+        ),
+    )
+    .unwrap();
+
+    let bad_dot_paths = [
+        PathBuf::from(".."),
+        PathBuf::from(format!("{}/no_such_dir/.", tmp.path().display())),
+        PathBuf::from(format!("{}/no_such_dir/..", tmp.path().display())),
+        PathBuf::from(format!("{}/no_such_dir\\.", tmp.path().display())),
+        PathBuf::from(format!("{}/no_such_dir\\..", tmp.path().display())),
+    ];
+
+    for (idx, bad_dest) in bad_dot_paths.iter().enumerate() {
+        // 1. `JitSession::open` rejects `evidence_path` with `evidence / evidence_io` (exit 73)
+        let open_err = JitSession::open(JitConfig {
+            dec_bin: Some(counting_fake_dec.clone()),
+            cache_dir: tmp.path().join(format!("cache_open_dot_{}", idx)),
+            evidence_path: Some(bad_dest.clone()),
+            ..JitConfig::default()
+        })
+        .err()
+        .expect("trailing-dot directory path must be rejected in JitSession::open");
+        assert_eq!(open_err.phase, "evidence", "{:?}", bad_dest);
+        assert_eq!(open_err.code, "evidence_io", "{:?}", bad_dest);
+        assert_eq!(open_err.exit_code, 73, "{:?}", bad_dest);
+
+        // 2. `cicode jit --evidence <bad_dest>` rejects upfront with exit 73 without running guest
+        let jit_ev_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&counting_fake_dec)
+            .arg("--evidence")
+            .arg(bad_dest)
+            .arg(&valid_ci)
+            .output()
+            .unwrap();
+        assert_eq!(jit_ev_out.status.code(), Some(73), "{:?}", bad_dest);
+        assert!(String::from_utf8_lossy(&jit_ev_out.stderr).contains("evidence_io"));
+
+        // 3. `cicode jit session -o <bad_dest> --evidence <ev>` fails pre-session with exit 64 + 3-row witness without running guest
+        let sess_ev = tmp.path().join(format!("sess_dot_ev_{}.jsonl", idx));
+        let sess_out = Command::new(cicode_bin())
+            .args(["jit", "session", "--plan"])
+            .arg(&ok_plan)
+            .arg("--dec-bin")
+            .arg(&counting_fake_dec)
+            .arg("--evidence")
+            .arg(&sess_ev)
+            .arg("-o")
+            .arg(bad_dest)
+            .output()
+            .unwrap();
+        assert_eq!(
+            sess_out.status.code(),
+            Some(64),
+            "bad_dest={:?} stderr={}",
+            bad_dest,
+            String::from_utf8_lossy(&sess_out.stderr)
+        );
+        let sess_rows = assert_valid_jit_witness(&sess_ev, "error", 64);
+        assert_eq!(sess_rows.len(), 3, "{:?}", bad_dest);
+        assert_eq!(
+            sess_rows[1].get("phase").and_then(JsonValue::as_str),
+            Some("usage")
+        );
+        assert_eq!(
+            sess_rows[1].get("code").and_then(JsonValue::as_str),
+            Some("invalid_arguments")
+        );
+    }
+
+    assert!(
+        !guest_runs_file.exists(),
+        "guest code must NEVER execute when --evidence or -o has trailing /. or /.."
+    );
+}
+
+

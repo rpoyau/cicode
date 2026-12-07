@@ -2418,11 +2418,22 @@ fn publish_evidence_rows(
     })
 }
 
+fn has_directory_only_raw_suffix(p: &Path) -> bool {
+    let raw = p.as_os_str().to_string_lossy();
+    raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || raw.ends_with("\\.")
+        || raw.ends_with("\\..")
+}
+
 /// Validates that `dest` is a non-empty regular-file path inside an existing writable directory.
 pub fn validate_output_destination(dest: &Path, label: &str) -> Result<(), String> {
-    let raw_os = dest.as_os_str();
-    let raw_lossy = raw_os.to_string_lossy();
-    if raw_os.is_empty() || dest.file_name().is_none() || raw_lossy.ends_with('/') {
+    if has_directory_only_raw_suffix(dest) || dest.file_name().is_none() {
         return Err(format!(
             "{} path must not be empty and must name a regular file (got {:?})",
             label, dest
@@ -2468,7 +2479,7 @@ pub fn validate_evidence_destination(ep: &Path) -> Result<(), JitError> {
 /// Resolves a path to its normalized canonicalparent + filename key for separate-path collision checks,
 /// catching `./victim.ci` vs `victim.ci`, `..` segments, and symlinked parent directories.
 pub fn normalize_path_for_collision(p: &Path) -> Option<PathBuf> {
-    if p.as_os_str().is_empty() || p.file_name().is_none() || p.to_string_lossy().ends_with('/') {
+    if has_directory_only_raw_suffix(p) || p.file_name().is_none() {
         return None;
     }
     if p.exists() {

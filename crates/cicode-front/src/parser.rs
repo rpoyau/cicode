@@ -141,14 +141,62 @@ impl Parser {
         }
     }
 
+    fn skip_indented_region(&mut self) {
+        if !matches!(self.peek().kind, TokenKind::Indent) {
+            return;
+        }
+        let mut depth = 0usize;
+        while !matches!(self.peek().kind, TokenKind::Eof) {
+            match self.peek().kind {
+                TokenKind::Indent => {
+                    depth += 1;
+                    self.advance();
+                }
+                TokenKind::Dedent => {
+                    self.advance();
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {
+                    self.advance();
+                }
+            }
+        }
+    }
+
     fn skip_to_newline(&mut self) {
         while !matches!(
             self.peek().kind,
             TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
         ) {
-            self.advance();
+            if matches!(self.peek().kind, TokenKind::Indent) {
+                self.skip_indented_region();
+            } else {
+                self.advance();
+            }
         }
         if matches!(self.peek().kind, TokenKind::Newline) {
+            self.advance();
+        }
+    }
+
+    /// Consumes a malformed line and any immediately nested `Indent .. Dedent` block owned
+    /// by that malformed item, strictly advancing `self.pos` whenever not at `TokenKind::Eof`.
+    fn skip_recovery_stmt(&mut self) {
+        let start = self.pos;
+        if matches!(self.peek().kind, TokenKind::Indent) {
+            self.skip_indented_region();
+            return;
+        }
+        self.skip_to_newline();
+        self.skip_newlines();
+        while matches!(self.peek().kind, TokenKind::Indent) {
+            self.skip_indented_region();
+            self.skip_newlines();
+        }
+        if self.pos == start && !matches!(self.peek().kind, TokenKind::Eof) {
             self.advance();
         }
     }
@@ -225,6 +273,7 @@ impl Parser {
 
         self.skip_newlines();
         while !matches!(self.peek().kind, TokenKind::Eof) {
+            let iter_start = self.pos;
             if self.is_ident("use") {
                 let line = self.peek().line;
                 self.advance();
@@ -313,9 +362,16 @@ impl Parser {
                         tok.kind
                     ),
                 );
-                self.skip_to_newline();
+                self.skip_recovery_stmt();
             }
             self.skip_newlines();
+            if self.pos == iter_start && !matches!(self.peek().kind, TokenKind::Eof) {
+                self.advance();
+            }
+            assert!(
+                self.pos > iter_start || matches!(self.peek().kind, TokenKind::Eof),
+                "parser forward-progress invariant violated in parse_program"
+            );
         }
 
         Program {
@@ -394,7 +450,10 @@ impl Parser {
     fn parse_declaration_export(&mut self) -> Option<DeclarationExport> {
         let line = self.peek().line;
         self.advance(); // declaration
-        let semantic_id = self.parse_dotted_ident("declaration semantic ID")?;
+        let Some(semantic_id) = self.parse_dotted_ident("declaration semantic ID") else {
+            self.skip_recovery_stmt();
+            return None;
+        };
         if !self.consume_ident("version") {
             let tok = self.peek().clone();
             self.error(
@@ -404,7 +463,7 @@ impl Parser {
                 tok.column,
                 "Expected 'version <int>' after declaration ID.".to_string(),
             );
-            self.skip_to_newline();
+            self.skip_recovery_stmt();
             return None;
         }
         let version = match self.peek().kind {
@@ -440,6 +499,7 @@ impl Parser {
             if matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
                 break;
             }
+            let iter_start = self.pos;
             if self.consume_ident("owner") {
                 let _ = self.consume_ident("repository");
                 let repository = self.expect_str_lit("owner repository").unwrap_or_default();
@@ -500,8 +560,17 @@ impl Parser {
                         tok.kind, semantic_id
                     ),
                 );
-                self.skip_to_newline();
+                self.skip_recovery_stmt();
             }
+            if self.pos == iter_start
+                && !matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof)
+            {
+                self.skip_recovery_stmt();
+            }
+            assert!(
+                self.pos > iter_start || matches!(self.peek().kind, TokenKind::Eof),
+                "parser forward-progress invariant violated in parse_declaration_export"
+            );
         }
         if matches!(self.peek().kind, TokenKind::Dedent) {
             self.advance();
@@ -561,13 +630,19 @@ impl Parser {
                 tok.column,
                 "Expected 'noun' after 'define'.".to_string(),
             );
-            self.skip_to_newline();
+            self.skip_recovery_stmt();
             return None;
         }
-        let (name, _) = self.expect_ident("define noun")?;
+        let Some((name, _)) = self.expect_ident("define noun") else {
+            self.skip_recovery_stmt();
+            return None;
+        };
         if matches!(self.peek().kind, TokenKind::Eq) {
             self.advance();
-            let expr = self.parse_expr(true)?;
+            let Some(expr) = self.parse_expr(true) else {
+                self.skip_recovery_stmt();
+                return None;
+            };
             self.skip_to_newline();
             Some(NounDef {
                 name,
@@ -585,13 +660,23 @@ impl Parser {
                     if matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
                         break;
                     }
+                    let iter_start = self.pos;
                     if let Some((fname, _)) = self.expect_ident("noun field") {
                         self.expect_kind(&TokenKind::Colon, "':'");
                         if let Some((fty, _)) = self.expect_ident("noun field type") {
                             fields.push((fname, fty));
                         }
                     }
-                    self.skip_to_newline();
+                    self.skip_recovery_stmt();
+                    if self.pos == iter_start
+                        && !matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof)
+                    {
+                        self.advance();
+                    }
+                    assert!(
+                        self.pos > iter_start || matches!(self.peek().kind, TokenKind::Eof),
+                        "parser forward-progress invariant violated in parse_noun_def"
+                    );
                 }
                 if matches!(self.peek().kind, TokenKind::Dedent) {
                     self.advance();
@@ -615,7 +700,10 @@ impl Parser {
     fn parse_scope(&mut self) -> Option<ScopeDecl> {
         let line = self.peek().line;
         self.advance(); // scope
-        let (name, _) = self.expect_ident("scope name")?;
+        let Some((name, _)) = self.expect_ident("scope name") else {
+            self.skip_recovery_stmt();
+            return None;
+        };
         let frozen = self.consume_ident("frozen");
         self.expect_kind(&TokenKind::Colon, "':' after scope header");
         self.skip_to_newline();
@@ -644,6 +732,7 @@ impl Parser {
             if matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
                 break;
             }
+            let iter_start = self.pos;
             if self.is_ident("given") {
                 if let Some(g) = self.parse_given() {
                     if steps.is_empty() {
@@ -686,11 +775,22 @@ impl Parser {
                         if matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
                             break;
                         }
+                        let falsify_iter_start = self.pos;
                         let fline = self.peek().line;
                         if let Some(ex) = self.parse_expr(true) {
                             falsifiers.push((ex, fline));
                         }
-                        self.skip_to_newline();
+                        self.skip_recovery_stmt();
+                        if self.pos == falsify_iter_start
+                            && !matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof)
+                        {
+                            self.advance();
+                        }
+                        assert!(
+                            self.pos > falsify_iter_start
+                                || matches!(self.peek().kind, TokenKind::Eof),
+                            "parser forward-progress invariant violated in falsify block"
+                        );
                     }
                     if matches!(self.peek().kind, TokenKind::Dedent) {
                         self.advance();
@@ -708,8 +808,17 @@ impl Parser {
                         tok.kind, name
                     ),
                 );
-                self.skip_to_newline();
+                self.skip_recovery_stmt();
             }
+            if self.pos == iter_start
+                && !matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof)
+            {
+                self.skip_recovery_stmt();
+            }
+            assert!(
+                self.pos > iter_start || matches!(self.peek().kind, TokenKind::Eof),
+                "parser forward-progress invariant violated in parse_scope"
+            );
         }
         if matches!(self.peek().kind, TokenKind::Dedent) {
             self.advance();
@@ -746,7 +855,7 @@ impl Parser {
                 1,
                 "A 'given' premise requires at least '<noun_type> <name>'.".to_string(),
             );
-            self.skip_to_newline();
+            self.skip_recovery_stmt();
             return None;
         }
         let name = words.pop().unwrap();
@@ -778,7 +887,10 @@ impl Parser {
     fn parse_step(&mut self) -> Option<StepDecl> {
         let line = self.peek().line;
         self.advance(); // step
-        let (name, _) = self.expect_ident("step name")?;
+        let Some((name, _)) = self.expect_ident("step name") else {
+            self.skip_recovery_stmt();
+            return None;
+        };
 
         let mut mode = StepMode::Normal;
         if self.consume_ident("passively") || self.consume_ident("passive") {
@@ -826,6 +938,7 @@ impl Parser {
             if matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof) {
                 break;
             }
+            let iter_start = self.pos;
             // Standalone `then` acts as an explicit sequential separator between statements.
             if self.is_ident("then")
                 && matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::Newline))
@@ -836,7 +949,18 @@ impl Parser {
             }
             if let Some(st) = self.parse_stmt() {
                 stmts.push(st);
+            } else {
+                self.skip_recovery_stmt();
             }
+            if self.pos == iter_start
+                && !matches!(self.peek().kind, TokenKind::Dedent | TokenKind::Eof)
+            {
+                self.skip_recovery_stmt();
+            }
+            assert!(
+                self.pos > iter_start || matches!(self.peek().kind, TokenKind::Eof),
+                "parser forward-progress invariant violated in parse_block"
+            );
         }
         if matches!(self.peek().kind, TokenKind::Dedent) {
             self.advance();
@@ -1599,3 +1723,78 @@ pub fn collect_stmt_idents(stmts: &[Stmt], out: &mut BTreeSet<String>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cicode_core::lexicon::LexiconRegistry;
+
+    use super::parse_source;
+
+    #[test]
+    fn terminates_cleanly_on_top_level_and_nested_malformed_indentation() {
+        let reg = LexiconRegistry::with_builtins().unwrap();
+
+        // 1. Top-level leading indentation (`TokenKind::Indent` followed by `TokenKind::Dedent`)
+        let (_, diags_top) = parse_source("top_indent.ci", "  unexpected_indented_line\n", &reg);
+        assert!(
+            diags_top.iter().any(|d| d.code == "UnexpectedTopLevelItem"),
+            "diags={:?}",
+            diags_top
+        );
+        assert!(diags_top.len() <= 4, "must not spin emitting unbounded diagnostics: {:?}", diags_top);
+
+        // 2. Unrecognized nested indented blocks inside `scope`, `declaration`, `define noun`, `falsify when`, and `step`
+        let nested_scope = concat!(
+            "scope probe_ok:\n",
+            "  target: \"x86_64-linux\"\n",
+            "  entrypoint main() -> Int:\n",
+            "    emit 42\n",
+        );
+        let (prog, diags_scope) = parse_source("nested_scope.ci", nested_scope, &reg);
+        assert_eq!(prog.scopes.len(), 1);
+        assert_eq!(prog.scopes[0].name, "probe_ok");
+        assert!(
+            diags_scope.iter().any(|d| d.code == "UnexpectedScopeItem"),
+            "diags={:?}",
+            diags_scope
+        );
+        assert!(
+            !diags_scope.iter().any(|d| d.code == "UnexpectedTopLevelItem"),
+            "nested Dedent inside scope must not leak to parse_program: {:?}",
+            diags_scope
+        );
+
+        // 3. Hostile corpus covering declaration, define noun, step non-ident statements, and inconsistent multi-level dedents
+        for (tag, bad_src) in [
+            (
+                "decl_nested",
+                "declaration bad.decl version 1:\n    bogus_header:\n        nested_item 1\n            deeply_nested 2\n",
+            ),
+            (
+                "noun_nested",
+                "define noun BadNoun:\n    123: bad\n        nested_field: int\n",
+            ),
+            (
+                "step_non_ident_and_nested",
+                "scope s frozen:\n    step a:\n        123\n        : bogus\n        when :\n            compute x from 1\n        for each 99:\n            compute y from 2\n",
+            ),
+            (
+                "falsify_nested",
+                "scope s frozen:\n    falsify when:\n        :\n            nested_junk\n",
+            ),
+            (
+                "malformed_headers_with_blocks",
+                "scope 123:\n    step 456:\n        emit 1\ndeclaration 789:\n    owner \"a\"\ndefine 000:\n    x: int\n",
+            ),
+            (
+                "inconsistent_dedent_cascade",
+                "    level4\n        level8\n      level6\n  level2\n",
+            ),
+        ] {
+            let (_, diags) = parse_source(tag, bad_src, &reg);
+            assert!(!diags.is_empty(), "{} must report diagnostics", tag);
+            assert!(diags.len() < 32, "{} emitted too many diagnostics: {:?}", tag, diags);
+        }
+    }
+}
+
