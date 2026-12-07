@@ -1278,7 +1278,8 @@ impl Parser {
             // Check whether the next line continues this same action clause (`yielding`, `otherwise hold`, or a preposition).
             if self.is_ident("yielding")
                 || (self.is_ident("otherwise") && self.is_ident_at(1, "hold"))
-                || matches!(&self.peek().kind, TokenKind::Ident(w) if self.is_preposition_word(w))
+                || (matches!(&self.peek().kind, TokenKind::Ident(w) if self.is_preposition_word(w))
+                    && !(self.is_ident("for") && self.is_ident_at(1, "each")))
             {
                 continue;
             }

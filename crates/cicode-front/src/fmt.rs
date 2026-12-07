@@ -2,7 +2,7 @@ use cicode_core::dag::StepMode;
 
 use crate::ast::{
     ActionClause, BinaryOp, BindingDecl, ChainJoin, Expr, GivenDecl, NounBody, Program, ScopeDecl,
-    StepDecl, Stmt,
+    StepDecl, Stmt, escape_ci_str,
 };
 
 /// Canonical idempotent `.ci` formatter (`format_program(parse(format_program(p))) == format_program(p)`).
@@ -17,7 +17,9 @@ pub fn format_program(program: &Program) -> String {
     for ud in &program.use_declarations {
         out.push_str(&format!(
             "use declaration {} from \"{}\" sha256 \"{}\"\n",
-            ud.semantic_id, ud.from_path, ud.expected_sha256
+            ud.semantic_id,
+            escape_ci_str(&ud.from_path),
+            escape_ci_str(&ud.expected_sha256)
         ));
     }
     for fd in &program.foundations {
@@ -59,13 +61,22 @@ pub fn format_program(program: &Program) -> String {
         ));
         out.push_str(&format!(
             "    owner repository \"{}\" commit \"{}\" tree \"{}\"\n",
-            decl.owner.repository, decl.owner.commit, decl.owner.tree
+            escape_ci_str(&decl.owner.repository),
+            escape_ci_str(&decl.owner.commit),
+            escape_ci_str(&decl.owner.tree)
         ));
         out.push_str(&format!(
             "    source driver \"{}\" unit \"{}\" blob \"{}\" sha256 \"{}\"\n",
-            decl.source.driver, decl.source.unit, decl.source.blob, decl.source.sha256
+            escape_ci_str(&decl.source.driver),
+            escape_ci_str(&decl.source.unit),
+            escape_ci_str(&decl.source.blob),
+            escape_ci_str(&decl.source.sha256)
         ));
-        let prems: Vec<String> = decl.premises.iter().map(|p| format!("\"{}\"", p)).collect();
+        let prems: Vec<String> = decl
+            .premises
+            .iter()
+            .map(|p| format!("\"{}\"", escape_ci_str(p)))
+            .collect();
         out.push_str(&format!("    premises [{}]\n\n", prems.join(", ")));
         let mut sc_buf = String::new();
         format_scope(&decl.scope, &mut sc_buf);
@@ -265,7 +276,11 @@ fn format_action_clause(cl: &ActionClause, pad: &str, out: &mut String) {
         out.push(' ');
         out.push_str(prep);
         out.push(' ');
-        out.push_str(&format_clause_slot_expr(arg, false));
+        if prep == "over" && matches!(arg, Expr::Ident(id) if id == "bounded") {
+            out.push_str("(bounded)");
+        } else {
+            out.push_str(&format_clause_slot_expr(arg, false));
+        }
     }
     for adv in &cl.adverbs {
         out.push(' ');
@@ -378,5 +393,121 @@ mod tests {
             scope_semantic_sha256(&r2.program.scopes[0])
         );
         assert_eq!(r1.dags[0].graph_sha256, r2.dags[0].graph_sha256);
+    }
+
+    #[test]
+    fn w4_one_tuple_field_bases_over_bounded_and_declaration_escapes() {
+        let reg = LexiconRegistry::with_builtins().unwrap();
+
+        // [P0-1] 1-tuple `(k == 1,) == (k == 1)` vs scalar `(k == 1) == (k == 1)` distinct digests
+        let mk_decl = |expr_s: &str| {
+            format!(
+                concat!(
+                    "use lexicon core\n",
+                    "declaration test.tuple.hash version 1:\n",
+                    "    owner repository \"rpoyau/test\" commit \"0123456789abcdef0123456789abcdef01234567\" tree \"0123456789abcdef0123456789abcdef01234567\"\n",
+                    "    source driver \"main.typ\" unit \"sec.typ\" blob \"0123456789abcdef0123456789abcdef01234567\" sha256 \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+                    "    premises [\"eq:1\"]\n\n",
+                    "    scope s frozen:\n",
+                    "        given open immutable count k\n",
+                    "        step s1:\n",
+                    "            verify k == 1 strictly\n",
+                    "            otherwise hold with HOLD_K\n",
+                    "            then\n",
+                    "            derive from {}\n",
+                    "            yielding immutable verdict out\n",
+                    "        emit out\n",
+                    "        falsify when:\n",
+                    "            k != 1\n"
+                ),
+                expr_s
+            )
+        };
+        let d_tup = check_source("d_tup.ci", &mk_decl("(k == 1,) == (k == 1)"), &reg, false);
+        let d_sca = check_source("d_sca.ci", &mk_decl("(k == 1) == (k == 1)"), &reg, false);
+        assert!(d_tup.diagnostics.is_empty(), "{:?}", d_tup.diagnostics);
+        assert!(d_sca.diagnostics.is_empty(), "{:?}", d_sca.diagnostics);
+        assert_ne!(
+            scope_semantic_sha256(&d_tup.program.declarations[0].scope),
+            scope_semantic_sha256(&d_sca.program.declarations[0].scope)
+        );
+        assert_ne!(
+            d_tup.exported_declarations["test.tuple.hash"]
+                .get("declaration_sha256")
+                .and_then(|v| v.as_str()),
+            d_sca.exported_declarations["test.tuple.hash"]
+                .get("declaration_sha256")
+                .and_then(|v| v.as_str())
+        );
+
+        let mk_sc = |expr_s: &str| {
+            format!(
+                concat!(
+                    "use lexicon core\n",
+                    "scope s frozen:\n",
+                    "    given immutable count k = 1\n",
+                    "    step s1:\n",
+                    "        verify k == 1 strictly\n",
+                    "        otherwise hold with HOLD_K\n",
+                    "        then\n",
+                    "        derive from {}\n",
+                    "        yielding immutable value out\n",
+                    "    emit out, (1,)\n",
+                    "    falsify when:\n",
+                    "        k != 1\n"
+                ),
+                expr_s
+            )
+        };
+        let s_tup = check_source("s_tup.ci", &mk_sc("(k == 1,) == (k == 1)"), &reg, true);
+        let s_sca = check_source("s_sca.ci", &mk_sc("(k == 1) == (k == 1)"), &reg, true);
+        assert!(s_tup.rubric.is_converged(), "{:?}", s_tup.diagnostics);
+        assert!(s_sca.rubric.is_converged(), "{:?}", s_sca.diagnostics);
+        assert_ne!(
+            scope_semantic_sha256(&s_tup.program.scopes[0]),
+            scope_semantic_sha256(&s_sca.program.scopes[0])
+        );
+        assert_ne!(s_tup.dags[0].graph_sha256, s_sca.dags[0].graph_sha256);
+
+        // [P1-3] `(5).f`, `(0000).f`, `over (bounded)`, `(1,)`, and escaped declaration strings roundtrip idempotently
+        let edge_src = concat!(
+            "use lexicon core\n",
+            "use declaration ext.decl from \"dir\\\\sub\\\"q\\\".ci\" sha256 \"0011\"\n\n",
+            "declaration my.decl version 1:\n",
+            "    owner repository \"org/\\\"repo\\\"\" commit \"c\\\\1\" tree \"t1\"\n",
+            "    source driver \"d\\\"1\" unit \"u\\\\1\" blob \"b1\" sha256 \"s1\"\n",
+            "    premises [\"eq:\\\"1\\\"\", \"eq:\\\\2\"]\n\n",
+            "    scope ds frozen:\n",
+            "        given open immutable count bounded\n",
+            "        step st:\n",
+            "            verify bounded == 1 strictly\n",
+            "            otherwise hold with HOLD_B\n",
+            "            then\n",
+            "            derive (1,) from (5).f + (0000).f over (bounded)\n",
+            "            yielding immutable value v\n",
+            "        emit (1,), v\n",
+            "        falsify when:\n",
+            "            bounded != 1\n"
+        );
+        let (p1, diags1) = crate::parser::parse_source("edge.ci", edge_src, &reg);
+        assert!(diags1.is_empty(), "initial parse failed: {:?}", diags1);
+        let fmt1 = format_program(&p1);
+        assert!(fmt1.contains("(1,)"), "missing 1-tuple comma:\n{}", fmt1);
+        assert!(fmt1.contains("(5).f"), "missing (5).f:\n{}", fmt1);
+        assert!(fmt1.contains("(0000).f"), "missing (0000).f:\n{}", fmt1);
+        assert!(
+            fmt1.contains("over (bounded)"),
+            "missing over (bounded):\n{}",
+            fmt1
+        );
+        let (p2, diags2) = crate::parser::parse_source("edge_fmt.ci", &fmt1, &reg);
+        assert!(
+            diags2.is_empty(),
+            "re-parse failed: {:?}\nformatted:\n{}",
+            diags2,
+            fmt1
+        );
+        let fmt2 = format_program(&p2);
+        assert_eq!(fmt1, fmt2);
     }
 }

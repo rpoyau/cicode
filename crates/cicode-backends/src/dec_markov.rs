@@ -5,7 +5,10 @@
 
 use cicode_core::dag::CiDag;
 use cicode_core::json::{JsonValue, parse_json};
-use cicode_front::ast::{ActionClause, ChainJoin, Expr, ScopeDecl, Stmt};
+use cicode_front::ast::{ActionClause, ChainJoin, Expr, ScopeDecl, Stmt, UnaryOp};
+
+use crate::jit::check_scope_no_reserved_idents;
+use crate::{eval_const_i128_in_scope, eval_const_int_list_in_scope, eval_const_window_in_scope};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarkovLoweringParams {
@@ -52,9 +55,10 @@ impl MarkovLoweringParams {
             if !(0..=3).contains(&a) {
                 return Err(format!("r05_q4 axis {} out of 0..=3", a));
             }
-            if !admissible_axes.contains(&a) {
-                admissible_axes.push(a);
+            if admissible_axes.contains(&a) {
+                return Err(format!("r05_q4 duplicate axis {}", a));
             }
+            admissible_axes.push(a);
         }
         if admissible_axes.is_empty() {
             return Err("r05_q4 axes must be non-empty".to_string());
@@ -88,11 +92,41 @@ impl MarkovLoweringParams {
     }
 }
 
+pub(crate) fn parse_model_tag_origin(tag: &str) -> Result<Option<i128>, String> {
+    let Some(rest) = tag.split("origin=").nth(1) else {
+        return Ok(None);
+    };
+    let mut tok = String::new();
+    for (idx, ch) in rest.chars().enumerate() {
+        if idx == 0 && ch == '-' {
+            tok.push('-');
+        } else if ch.is_ascii_digit() {
+            tok.push(ch);
+        } else {
+            break;
+        }
+    }
+    if tok.is_empty() || tok == "-" {
+        return Err(format!(
+            "invalid origin=<int> in finite_model tag '{}'",
+            tag
+        ));
+    }
+    let ov = tok
+        .parse::<i128>()
+        .map_err(|_| format!("invalid origin=<int> in finite_model tag '{}'", tag))?;
+    if !(0..=15).contains(&ov) {
+        return Err(format!("origin_vertex {} out of Q4 range 0..=15", ov));
+    }
+    Ok(Some(ov))
+}
+
 pub fn emit_dec_markov(
     dag: &CiDag,
     scope: &ScopeDecl,
     params: &MarkovLoweringParams,
 ) -> Result<String, String> {
+    check_scope_no_reserved_idents(scope)?;
     if !dag.lexicon_pins.contains_key("markov") {
         return Err("dec-markov requires 'use lexicon markov'".to_string());
     }
@@ -137,7 +171,7 @@ pub fn emit_dec_markov(
         .map(|(_, e)| e)
         .ok_or("propagate requires 'over <window>'")?;
 
-    let (cut_lo, cut_hi) = resolve_window_bounds(over_expr, scope)?;
+    let (cut_lo, cut_hi) = eval_const_window_in_scope(over_expr, Some(scope), 0)?;
     if cut_hi < cut_lo || cut_lo < 0 {
         return Err(format!(
             "invalid propagation window ({}, {}]: require 0 <= lo <= hi",
@@ -145,48 +179,63 @@ pub fn emit_dec_markov(
         ));
     }
 
-    // Allow `.ci` premise overrides for `origin_vertex`, `exclude_reversal` / `model`, and `legal_axes`!
+    // Validate all declared window/origin/axes premise overrides fail-closed!
     let mut eff = params.clone();
     for g in &scope.givens {
+        if g.noun_type == "window" {
+            if let Some(def) = &g.default_expr {
+                let (w_lo, w_hi) = eval_const_window_in_scope(def, Some(scope), 0)?;
+                if w_hi < w_lo || w_lo < 0 {
+                    return Err(format!(
+                        "invalid window premise '{}' = ({}, {}]: require 0 <= lo <= hi",
+                        g.name, w_lo, w_hi
+                    ));
+                }
+            }
+        }
         if g.name == "origin_vertex" {
-            if let Some(Expr::Int(v)) = &g.default_expr {
-                if !(0..=15).contains(v) {
+            if let Some(def) = &g.default_expr {
+                let v = eval_const_i128_in_scope(def, Some(scope), 0)?;
+                if !(0..=15).contains(&v) {
                     return Err(format!("origin_vertex {} out of Q4 range 0..=15", v));
                 }
-                eff.origin_vertex = *v;
+                eff.origin_vertex = v;
             }
         } else if g.noun_type == "finite_model" {
-            if let Some(Expr::Str(tag)) = &g.default_expr {
+            if let Some(def) = &g.default_expr {
+                let Expr::Str(tag) = def else {
+                    return Err(format!(
+                        "finite_model premise '{}' default must be string literal, got '{}'",
+                        g.name,
+                        def.to_canonical_string()
+                    ));
+                };
                 if tag.contains("immediate_reversal") || tag.contains("allow_reversal") {
                     eff.exclude_reversal = false;
                 } else if tag.contains("incoming_axis_memory") || tag.contains("exclude_reversal") {
                     eff.exclude_reversal = true;
                 }
-                if let Some(rest) = tag.split("origin=").nth(1) {
-                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    if let Ok(ov) = digits.parse::<i128>() {
-                        if (0..=15).contains(&ov) {
-                            eff.origin_vertex = ov;
-                        }
-                    }
+                if let Some(ov) = parse_model_tag_origin(tag)? {
+                    eff.origin_vertex = ov;
                 }
             }
         } else if g.name == "legal_axes" || g.name == "axes" {
-            if let Some(Expr::List(xs)) = &g.default_expr {
-                let mut parsed = Vec::new();
-                for x in xs {
-                    if let Expr::Int(a) = x {
-                        if !(0..=3).contains(a) {
-                            return Err(format!("axis {} out of 0..=3", a));
-                        }
-                        if !parsed.contains(a) {
-                            parsed.push(*a);
-                        }
+            if let Some(def) = &g.default_expr {
+                let xs = eval_const_int_list_in_scope(def, Some(scope), 0)?;
+                if xs.is_empty() {
+                    return Err(format!("premise '{}' must be non-empty", g.name));
+                }
+                let mut parsed = Vec::with_capacity(xs.len());
+                for a in xs {
+                    if !(0..=3).contains(&a) {
+                        return Err(format!("axis {} out of 0..=3", a));
                     }
+                    if parsed.contains(&a) {
+                        return Err(format!("duplicate axis {} in '{}'", a, g.name));
+                    }
+                    parsed.push(a);
                 }
-                if !parsed.is_empty() {
-                    eff.admissible_axes = parsed;
-                }
+                eff.admissible_axes = parsed;
             }
         }
     }
@@ -208,7 +257,7 @@ pub fn emit_dec_markov(
         falsify_asserts.push(format!("    assert not ({})", lowered));
     }
     if falsify_asserts.is_empty() {
-        falsify_asserts.push("    assert not (endpoint_total != 1)".to_string());
+        falsify_asserts.push("    assert not (__cicode_mk_endpoint_total != 1)".to_string());
     }
 
     let axes_lit: Vec<String> = eff
@@ -232,25 +281,25 @@ use dec::stdlib::q4:
 use dec::stdlib::text:
     join_text
 
-struct FullQ4Dist:
+struct __cicode_mk_FullQ4Dist:
     none_mass: [num]
     dir_mass: [num]
     total: num
 
-dec zeros_loop(rem: num, acc: [num]) -> [num]:
-    select(rem <= 0, acc, zeros_loop(rem - 1, push(acc, 0)))
+dec __cicode_mk_zeros_loop(rem: num, acc: [num]) -> [num]:
+    select(rem <= 0, acc, __cicode_mk_zeros_loop(rem - 1, push(acc, 0)))
 
-dec add_slot(xs: [num], idx: num, delta: num) -> [num]:
+dec __cicode_mk_add_slot(xs: [num], idx: num, delta: num) -> [num]:
     concat(slice(xs, 0, idx), concat([xs[idx] + delta], slice(xs, idx + 1, len(xs))))
 
-dec sum_vec_loop(xs: [num], idx: num, n: num, acc: num) -> num:
-    select(idx >= n, acc, sum_vec_loop(xs, idx + 1, n, acc + xs[idx]))
+dec __cicode_mk_sum_vec_loop(xs: [num], idx: num, n: num, acc: num) -> num:
+    select(idx >= n, acc, __cicode_mk_sum_vec_loop(xs, idx + 1, n, acc + xs[idx]))
 
-dec filter_elig_loop(axes: [num], idx: num, n: num, exclude_rev: num, prev_a: num, acc: [num]) -> [num]:
+dec __cicode_mk_filter_elig_loop(axes: [num], idx: num, n: num, exclude_rev: num, prev_a: num, acc: [num]) -> [num]:
     select(
         idx >= n,
         acc,
-        filter_elig_loop(
+        __cicode_mk_filter_elig_loop(
             axes,
             idx + 1,
             n,
@@ -264,108 +313,108 @@ dec filter_elig_loop(axes: [num], idx: num, n: num, exclude_rev: num, prev_a: nu
         ),
     )
 
-dec scatter_axes_loop(v: num, step_mass: num, elig: [num], idx: num, n: num, dir_acc: [num]) -> [num]:
+dec __cicode_mk_scatter_axes_loop(v: num, step_mass: num, elig: [num], idx: num, n: num, dir_acc: [num]) -> [num]:
     select(
         idx >= n,
         dir_acc,
-        scatter_axes_loop(
+        __cicode_mk_scatter_axes_loop(
             v,
             step_mass,
             elig,
             idx + 1,
             n,
-            add_slot(dir_acc, (q4_flip_axis(v, elig[idx]) * 4) + elig[idx], step_mass),
+            __cicode_mk_add_slot(dir_acc, (q4_flip_axis(v, elig[idx]) * 4) + elig[idx], step_mass),
         ),
     )
 
-dec step_prev_axes_loop(v: num, prev_a: num, cur_dir: [num], exclude_rev: num, axes: [num], dir_acc: [num]) -> [num]:
+dec __cicode_mk_step_prev_axes_loop(v: num, prev_a: num, cur_dir: [num], exclude_rev: num, axes: [num], dir_acc: [num]) -> [num]:
     select(
         prev_a >= 4,
         dir_acc,
-        step_prev_axes_one(v, prev_a, cur_dir, exclude_rev, axes, dir_acc),
+        __cicode_mk_step_prev_axes_one(v, prev_a, cur_dir, exclude_rev, axes, dir_acc),
     )
 
-dec step_prev_axes_one(v: num, prev_a: num, cur_dir: [num], exclude_rev: num, axes: [num], dir_acc: [num]) -> [num]:
+dec __cicode_mk_step_prev_axes_one(v: num, prev_a: num, cur_dir: [num], exclude_rev: num, axes: [num], dir_acc: [num]) -> [num]:
     let m = cur_dir[(v * 4) + prev_a]
     let empty_a: [num] = []
-    let elig = filter_elig_loop(axes, 0, len(axes), exclude_rev, prev_a, empty_a)
+    let elig = __cicode_mk_filter_elig_loop(axes, 0, len(axes), exclude_rev, prev_a, empty_a)
     let next_dir = select(
         m == 0,
         dir_acc,
-        scatter_axes_loop(v, m / len(elig), elig, 0, len(elig), dir_acc),
+        __cicode_mk_scatter_axes_loop(v, m / len(elig), elig, 0, len(elig), dir_acc),
     )
-    step_prev_axes_loop(v, prev_a + 1, cur_dir, exclude_rev, axes, next_dir)
+    __cicode_mk_step_prev_axes_loop(v, prev_a + 1, cur_dir, exclude_rev, axes, next_dir)
 
-dec step_vertices_loop(v: num, dist: FullQ4Dist, exclude_rev: num, axes: [num], dir_acc: [num]) -> [num]:
+dec __cicode_mk_step_vertices_loop(v: num, dist: __cicode_mk_FullQ4Dist, exclude_rev: num, axes: [num], dir_acc: [num]) -> [num]:
     select(
         v >= 16,
         dir_acc,
-        step_vertices_one(v, dist, exclude_rev, axes, dir_acc),
+        __cicode_mk_step_vertices_one(v, dist, exclude_rev, axes, dir_acc),
     )
 
-dec step_vertices_one(v: num, dist: FullQ4Dist, exclude_rev: num, axes: [num], dir_acc: [num]) -> [num]:
+dec __cicode_mk_step_vertices_one(v: num, dist: __cicode_mk_FullQ4Dist, exclude_rev: num, axes: [num], dir_acc: [num]) -> [num]:
     let nm = dist.none_mass[v]
     let after_none = select(
         nm == 0,
         dir_acc,
-        scatter_axes_loop(v, nm / len(axes), axes, 0, len(axes), dir_acc),
+        __cicode_mk_scatter_axes_loop(v, nm / len(axes), axes, 0, len(axes), dir_acc),
     )
-    let after_dir = step_prev_axes_loop(v, 0, dist.dir_mass, exclude_rev, axes, after_none)
-    step_vertices_loop(v + 1, dist, exclude_rev, axes, after_dir)
+    let after_dir = __cicode_mk_step_prev_axes_loop(v, 0, dist.dir_mass, exclude_rev, axes, after_none)
+    __cicode_mk_step_vertices_loop(v + 1, dist, exclude_rev, axes, after_dir)
 
-dec q4_full_step_one(dist: FullQ4Dist, exclude_rev: num, axes: [num]) -> FullQ4Dist:
+dec __cicode_mk_q4_full_step_one(dist: __cicode_mk_FullQ4Dist, exclude_rev: num, axes: [num]) -> __cicode_mk_FullQ4Dist:
     let empty_n: [num] = []
-    let z16 = zeros_loop(16, empty_n)
-    let z64 = zeros_loop(64, empty_n)
-    let next_dir = step_vertices_loop(0, dist, exclude_rev, axes, z64)
-    let tot = sum_vec_loop(next_dir, 0, 64, 0)
-    FullQ4Dist(z16, next_dir, tot)
+    let z16 = __cicode_mk_zeros_loop(16, empty_n)
+    let z64 = __cicode_mk_zeros_loop(64, empty_n)
+    let next_dir = __cicode_mk_step_vertices_loop(0, dist, exclude_rev, axes, z64)
+    let tot = __cicode_mk_sum_vec_loop(next_dir, 0, 64, 0)
+    __cicode_mk_FullQ4Dist(z16, next_dir, tot)
 
-dec propagate_steps_loop(rem: num, dist: FullQ4Dist, exclude_rev: num, axes: [num]) -> FullQ4Dist:
+dec __cicode_mk_propagate_steps_loop(rem: num, dist: __cicode_mk_FullQ4Dist, exclude_rev: num, axes: [num]) -> __cicode_mk_FullQ4Dist:
     select(
         rem <= 0,
         dist,
-        propagate_steps_loop(rem - 1, q4_full_step_one(dist, exclude_rev, axes), exclude_rev, axes),
+        __cicode_mk_propagate_steps_loop(rem - 1, __cicode_mk_q4_full_step_one(dist, exclude_rev, axes), exclude_rev, axes),
     )
 
-dec propagate_q4_full_state(origin_vertex: num, exclude_rev: num, axes: [num], cut_lo: num, cut_hi: num) -> FullQ4Dist:
+dec propagate_q4_full_state(origin_vertex: num, exclude_rev: num, axes: [num], cut_lo: num, cut_hi: num) -> __cicode_mk_FullQ4Dist:
     assert origin_vertex >= 0 and origin_vertex <= 15
     assert cut_lo >= 0 and cut_hi >= cut_lo and len(axes) >= 1
     let empty_n: [num] = []
-    let z16 = add_slot(zeros_loop(16, empty_n), origin_vertex, 1)
-    let z64 = zeros_loop(64, empty_n)
-    let init = FullQ4Dist(z16, z64, 1)
-    propagate_steps_loop(cut_hi - cut_lo, init, exclude_rev, axes)
+    let z16 = __cicode_mk_add_slot(__cicode_mk_zeros_loop(16, empty_n), origin_vertex, 1)
+    let z64 = __cicode_mk_zeros_loop(64, empty_n)
+    let init = __cicode_mk_FullQ4Dist(z16, z64, 1)
+    __cicode_mk_propagate_steps_loop(cut_hi - cut_lo, init, exclude_rev, axes)
 
-dec emit_none_states_loop(none_mass: [num], v: num) -> num:
+dec __cicode_mk_emit_none_states_loop(none_mass: [num], v: num) -> num:
     select(
         v >= 16,
         0,
-        emit_none_states_step(none_mass, v),
+        __cicode_mk_emit_none_states_step(none_mass, v),
     )
 
-dec emit_none_states_step(none_mass: [num], v: num) -> num:
+dec __cicode_mk_emit_none_states_step(none_mass: [num], v: num) -> num:
     let _w = write_stdout(join_text([\"state (\", num_to_text(v), \",null) \", num_to_text(none_mass[v]), \"\\n\"]))
-    emit_none_states_loop(none_mass, v + 1)
+    __cicode_mk_emit_none_states_loop(none_mass, v + 1)
 
-dec emit_dir_states_loop(dir_mass: [num], slot: num) -> num:
+dec __cicode_mk_emit_dir_states_loop(dir_mass: [num], slot: num) -> num:
     select(
         slot >= 64,
         0,
-        emit_dir_states_step(dir_mass, slot),
+        __cicode_mk_emit_dir_states_step(dir_mass, slot),
     )
 
-dec emit_dir_states_step(dir_mass: [num], slot: num) -> num:
+dec __cicode_mk_emit_dir_states_step(dir_mass: [num], slot: num) -> num:
     let v = slot // 4
     let a = slot % 4
     let _w = write_stdout(join_text([\"state (\", num_to_text(v), \",\", num_to_text(a), \") \", num_to_text(dir_mass[slot]), \"\\n\"]))
-    emit_dir_states_loop(dir_mass, slot + 1)
+    __cicode_mk_emit_dir_states_loop(dir_mass, slot + 1)
 
-dec shell_sum_dir_loop(dir_mass: [num], slot: num, target_h: num, acc: num) -> num:
+dec __cicode_mk_shell_sum_dir_loop(dir_mass: [num], slot: num, target_h: num, acc: num) -> num:
     select(
         slot >= 64,
         acc,
-        shell_sum_dir_loop(
+        __cicode_mk_shell_sum_dir_loop(
             dir_mass,
             slot + 1,
             target_h,
@@ -373,11 +422,11 @@ dec shell_sum_dir_loop(dir_mass: [num], slot: num, target_h: num, acc: num) -> n
         ),
     )
 
-dec shell_sum_none_loop(none_mass: [num], v: num, target_h: num, acc: num) -> num:
+dec __cicode_mk_shell_sum_none_loop(none_mass: [num], v: num, target_h: num, acc: num) -> num:
     select(
         v >= 16,
         acc,
-        shell_sum_none_loop(
+        __cicode_mk_shell_sum_none_loop(
             none_mass,
             v + 1,
             target_h,
@@ -385,35 +434,35 @@ dec shell_sum_none_loop(none_mass: [num], v: num, target_h: num, acc: num) -> nu
         ),
     )
 
-dec emit_shells_loop(dist: FullQ4Dist, steps: num, h: num) -> num:
+dec __cicode_mk_emit_shells_loop(dist: __cicode_mk_FullQ4Dist, steps: num, h: num) -> num:
     select(
         h >= 5,
         0,
-        emit_shells_step(dist, steps, h),
+        __cicode_mk_emit_shells_step(dist, steps, h),
     )
 
-dec emit_shells_step(dist: FullQ4Dist, steps: num, h: num) -> num:
+dec __cicode_mk_emit_shells_step(dist: __cicode_mk_FullQ4Dist, steps: num, h: num) -> num:
     let sh_mass = select(
         steps == 0,
-        shell_sum_none_loop(dist.none_mass, 0, h, 0),
-        shell_sum_dir_loop(dist.dir_mass, 0, h, 0),
+        __cicode_mk_shell_sum_none_loop(dist.none_mass, 0, h, 0),
+        __cicode_mk_shell_sum_dir_loop(dist.dir_mass, 0, h, 0),
     )
     let _w = write_stdout(join_text([\"shell \", num_to_text(h), \" \", num_to_text(sh_mass), \"\\n\"]))
-    emit_shells_loop(dist, steps, h + 1)
+    __cicode_mk_emit_shells_loop(dist, steps, h + 1)
 
 dec main() -> ():
-    let origin_vertex = {origin_vertex}
-    let exclude_rev = {excl_lit}
-    let axes = [{axes_joined}]
-    let cut_lo = {cut_lo}
-    let cut_hi = {cut_hi}
-    let {dist_var} = propagate_q4_full_state(origin_vertex, exclude_rev, axes, cut_lo, cut_hi)
-    let endpoint_total = {dist_var}.total
+    let __cicode_mk_origin_vertex = {origin_vertex}
+    let __cicode_mk_exclude_rev = {excl_lit}
+    let __cicode_mk_axes = [{axes_joined}]
+    let __cicode_mk_cut_lo = {cut_lo}
+    let __cicode_mk_cut_hi = {cut_hi}
+    let {dist_var} = propagate_q4_full_state(__cicode_mk_origin_vertex, __cicode_mk_exclude_rev, __cicode_mk_axes, __cicode_mk_cut_lo, __cicode_mk_cut_hi)
+    let __cicode_mk_endpoint_total = {dist_var}.total
 {falsifiers}
-    let _hdr = write_stdout(join_text([\"scope {scope_name} symbol propagate_q4_full_state origin \", num_to_text(origin_vertex), \" window (\", num_to_text(cut_lo), \",\", num_to_text(cut_hi), \"] exclude_reversal \", num_to_text(exclude_rev), \" total \", num_to_text(endpoint_total), \"\\n\"]))
-    let steps = cut_hi - cut_lo
-    let _states = select(steps == 0, emit_none_states_loop({dist_var}.none_mass, 0), emit_dir_states_loop({dist_var}.dir_mass, 0))
-    let _shells = emit_shells_loop({dist_var}, steps, 0)
+    let __cicode_mk_hdr = write_stdout(join_text([\"scope {scope_name} symbol propagate_q4_full_state origin \", num_to_text(__cicode_mk_origin_vertex), \" window (\", num_to_text(__cicode_mk_cut_lo), \",\", num_to_text(__cicode_mk_cut_hi), \"] exclude_reversal \", num_to_text(__cicode_mk_exclude_rev), \" total \", num_to_text(__cicode_mk_endpoint_total), \"\\n\"]))
+    let __cicode_mk_steps = __cicode_mk_cut_hi - __cicode_mk_cut_lo
+    let __cicode_mk_states = select(__cicode_mk_steps == 0, __cicode_mk_emit_none_states_loop({dist_var}.none_mass, 0), __cicode_mk_emit_dir_states_loop({dist_var}.dir_mass, 0))
+    let __cicode_mk_shells = __cicode_mk_emit_shells_loop({dist_var}, __cicode_mk_steps, 0)
 ",
         scope_name = scope.name,
         graph_sha = dag.graph_sha256,
@@ -429,50 +478,19 @@ dec main() -> ():
     Ok(code)
 }
 
-fn resolve_window_bounds(expr: &Expr, scope: &ScopeDecl) -> Result<(i128, i128), String> {
-    match expr {
-        Expr::Window { start, end } => {
-            let lo = eval_const_int(start)?;
-            let hi = eval_const_int(end)?;
-            Ok((lo, hi))
-        }
-        Expr::Ident(name) => {
-            let g = scope
-                .givens
-                .iter()
-                .find(|g| g.name == *name)
-                .ok_or_else(|| format!("unknown window premise '{}'", name))?;
-            let def = g.default_expr.as_ref().ok_or_else(|| {
-                format!(
-                    "window premise '{}' requires concrete (lo, hi] bounds",
-                    name
-                )
-            })?;
-            resolve_window_bounds(def, scope)
-        }
-        _ => Err("expected half-open window literal (lo, hi]".to_string()),
-    }
-}
-
-fn eval_const_int(expr: &Expr) -> Result<i128, String> {
-    match expr {
-        Expr::Int(n) => Ok(*n),
-        Expr::Unary {
-            op: cicode_front::ast::UnaryOp::Neg,
-            operand,
-        } => eval_const_int(operand)?
-            .checked_neg()
-            .ok_or_else(|| "integer window endpoint negation overflow".to_string()),
-        _ => Err("expected exact integer window endpoint".to_string()),
-    }
-}
-
 fn lower_markov_falsifier(expr: &Expr, dist_var: &str) -> Option<String> {
     match expr {
         Expr::Int(n) => Some(n.to_string()),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => Some(format!(
+            "(-({}))",
+            lower_markov_falsifier(operand, dist_var)?
+        )),
         Expr::Field { base, field } => {
             if matches!(base.as_ref(), Expr::Ident(id) if id == dist_var) && field == "total" {
-                Some("endpoint_total".to_string())
+                Some("__cicode_mk_endpoint_total".to_string())
             } else {
                 None
             }

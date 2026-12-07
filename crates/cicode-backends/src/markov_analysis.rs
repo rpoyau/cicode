@@ -244,17 +244,52 @@ fn validate_emitted_contract(
     expected_contract: &str,
     expected_setup_sha: &str,
 ) -> Result<(), String> {
-    if doc.get("contract").and_then(JsonValue::as_str) != Some(expected_contract) {
+    let actual_contract = if expected_contract == "aod.markov.empirical.v1" {
+        doc.get("contract")
+            .or_else(|| doc.get("schema_version"))
+            .and_then(JsonValue::as_str)
+    } else {
+        doc.get("contract").and_then(JsonValue::as_str)
+    };
+    if actual_contract != Some(expected_contract) {
         return Err(format!(
             "output contract mismatch (expected '{}')",
             expected_contract
         ));
     }
-    if doc.get("setup_sha256").and_then(JsonValue::as_str) != Some(expected_setup_sha) {
-        return Err("output setup_sha256 does not match input setup bytes".to_string());
-    }
-    if expected_contract == "aod.markov.fixture.v1" {
-        if doc.get("evidence_kind").and_then(JsonValue::as_str) != Some("declared_finite_exact") {
+    if expected_contract == "aod.markov.empirical.v1" {
+        if let Some(actual_sha) = doc.get("setup_sha256").and_then(JsonValue::as_str) {
+            if actual_sha != expected_setup_sha {
+                return Err("output setup_sha256 does not match input setup bytes".to_string());
+            }
+        }
+        let has_kernel_rows = doc
+            .get("state_rows")
+            .and_then(JsonValue::as_object)
+            .is_some_and(|m| !m.is_empty())
+            || doc
+                .get("rows")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|a| !a.is_empty())
+            || doc.get("estimated_kernel").is_some();
+        let has_empirical_meta = doc.get("train_summary").is_some()
+            || doc.get("summary").is_some()
+            || doc.get("run_id").is_some()
+            || doc.get("trajectories").is_some()
+            || doc.get("held_out_evaluation").is_some();
+        if !has_kernel_rows || !has_empirical_meta {
+            return Err(
+                "empirical v1 output missing required kernel rows or summary/trajectory metadata"
+                    .to_string(),
+            );
+        }
+    } else {
+        if doc.get("setup_sha256").and_then(JsonValue::as_str) != Some(expected_setup_sha) {
+            return Err("output setup_sha256 does not match input setup bytes".to_string());
+        }
+        if expected_contract == "aod.markov.fixture.v1"
+            && doc.get("evidence_kind").and_then(JsonValue::as_str) != Some("declared_finite_exact")
+        {
             return Err("fixture v1 requires evidence_kind='declared_finite_exact'".to_string());
         }
     }
@@ -1198,33 +1233,149 @@ pub fn run_compare(req: &CompareRequest) -> Result<JsonValue, String> {
             .first()
             .ok_or("CICode source has no scope")?;
         let mut prop_line = sc.line;
+        let mut prop_over_expr: Option<&Expr> = None;
         for st in &sc.steps {
             for stmt in &st.body {
                 if let cicode_front::ast::Stmt::ActionChain { clauses, .. } = stmt {
                     for (_, cl) in clauses {
                         if cl.verb == "propagate" {
                             prop_line = cl.line;
+                            if let Some((_, ov_e)) =
+                                cl.prepositions.iter().find(|(p, _)| p == "over")
+                            {
+                                prop_over_expr = Some(ov_e);
+                            }
                         }
                     }
                 }
             }
         }
+        let check_window_against_setup = |lo: i128, hi: i128, line: usize| -> Result<(), String> {
+            if lo < 0 || hi < lo {
+                return Err(format!(
+                    "{}:{}:1: invalid source propagation window ({}, {}]: require 0 <= lo <= hi",
+                    ci_file.display(),
+                    line,
+                    lo,
+                    hi
+                ));
+            }
+            let span = hi.checked_sub(lo).ok_or("source window span overflow")?;
+            if span != setup_horizon {
+                return Err(format!(
+                    "{}:{}:1: source window ({}, {}] disagrees with setup window_steps [{}, {}]",
+                    ci_file.display(),
+                    line,
+                    lo,
+                    hi,
+                    q4_spec.start_step,
+                    q4_spec.stop_step
+                ));
+            }
+            Ok(())
+        };
+        if let Some(ov_e) = prop_over_expr {
+            let is_open_given = matches!(ov_e, Expr::Ident(name) if sc.givens.iter().any(|g| g.name == *name && g.default_expr.is_none()));
+            if !is_open_given {
+                let (lo, hi) = crate::eval_const_window_in_scope(ov_e, Some(sc), 0)
+                    .map_err(|e| format!("{}:{}:1: {}", ci_file.display(), prop_line, e))?;
+                check_window_against_setup(lo, hi, prop_line)?;
+            }
+        }
         for g in &sc.givens {
             if g.noun_type == "window" {
-                if let Some(Expr::Window { start, end }) = &g.default_expr {
-                    if let (Expr::Int(lo), Expr::Int(hi)) = (start.as_ref(), end.as_ref()) {
-                        let span = hi.checked_sub(*lo).ok_or("source window span overflow")?;
-                        if span != setup_horizon {
+                if let Some(def) = &g.default_expr {
+                    let (lo, hi) = crate::eval_const_window_in_scope(def, Some(sc), 0)
+                        .map_err(|e| format!("{}:{}:1: {}", ci_file.display(), g.line, e))?;
+                    check_window_against_setup(lo, hi, g.line)?;
+                }
+            } else if g.name == "origin_vertex" {
+                if let Some(def) = &g.default_expr {
+                    let ov = crate::eval_const_i128_in_scope(def, Some(sc), 0)
+                        .map_err(|e| format!("{}:{}:1: {}", ci_file.display(), g.line, e))?;
+                    if !(0..=15).contains(&ov) {
+                        return Err(format!(
+                            "{}:{}:1: origin_vertex {} out of Q4 range 0..=15",
+                            ci_file.display(),
+                            g.line,
+                            ov
+                        ));
+                    }
+                    if ov as usize != q4_spec.origin_vertex {
+                        return Err(format!(
+                            "{}:{}:1: source origin_vertex {} disagrees with setup origin_vertex {}",
+                            ci_file.display(),
+                            g.line,
+                            ov,
+                            q4_spec.origin_vertex
+                        ));
+                    }
+                }
+            } else if g.noun_type == "finite_model" {
+                if let Some(def) = &g.default_expr {
+                    let Expr::Str(tag) = def else {
+                        return Err(format!(
+                            "{}:{}:1: finite_model premise '{}' default must be string literal",
+                            ci_file.display(),
+                            g.line,
+                            g.name
+                        ));
+                    };
+                    if let Some(ov) = crate::dec_markov::parse_model_tag_origin(tag)
+                        .map_err(|e| format!("{}:{}:1: {}", ci_file.display(), g.line, e))?
+                    {
+                        if ov as usize != q4_spec.origin_vertex {
                             return Err(format!(
-                                "{}:{}:1: source window ({}, {}] disagrees with setup window_steps [{}, {}]",
+                                "{}:{}:1: source model origin={} disagrees with setup origin_vertex {}",
                                 ci_file.display(),
                                 g.line,
-                                lo,
-                                hi,
-                                q4_spec.start_step,
-                                q4_spec.stop_step
+                                ov,
+                                q4_spec.origin_vertex
                             ));
                         }
+                    }
+                }
+            } else if g.name == "legal_axes" || g.name == "axes" {
+                if let Some(def) = &g.default_expr {
+                    let xs = crate::eval_const_int_list_in_scope(def, Some(sc), 0)
+                        .map_err(|e| format!("{}:{}:1: {}", ci_file.display(), g.line, e))?;
+                    if xs.is_empty() {
+                        return Err(format!(
+                            "{}:{}:1: source '{}' must be non-empty",
+                            ci_file.display(),
+                            g.line,
+                            g.name
+                        ));
+                    }
+                    let mut parsed = Vec::with_capacity(xs.len());
+                    for a in xs {
+                        if !(0..=3).contains(&a) {
+                            return Err(format!(
+                                "{}:{}:1: axis {} out of 0..=3",
+                                ci_file.display(),
+                                g.line,
+                                a
+                            ));
+                        }
+                        if parsed.contains(&(a as usize)) {
+                            return Err(format!(
+                                "{}:{}:1: duplicate axis {} in '{}'",
+                                ci_file.display(),
+                                g.line,
+                                a,
+                                g.name
+                            ));
+                        }
+                        parsed.push(a as usize);
+                    }
+                    if parsed != q4_spec.axes {
+                        return Err(format!(
+                            "{}:{}:1: source axes {:?} disagree with setup axes {:?}",
+                            ci_file.display(),
+                            g.line,
+                            parsed,
+                            q4_spec.axes
+                        ));
                     }
                 }
             }

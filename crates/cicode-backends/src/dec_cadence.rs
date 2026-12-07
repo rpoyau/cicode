@@ -6,13 +6,17 @@ use std::collections::BTreeMap;
 
 use cicode_core::dag::CiDag;
 use cicode_core::json::JsonValue;
-use cicode_front::ast::{Expr, ScopeDecl};
+use cicode_front::ast::{Expr, ScopeDecl, Stmt};
+
+use crate::jit::check_scope_no_reserved_idents;
+use crate::{eval_const_i128_in_scope, eval_const_int_list_in_scope, eval_const_window_in_scope};
 
 pub fn emit_dec_cadence(
     dag: &CiDag,
     scope: &ScopeDecl,
     imported_declarations: &BTreeMap<String, JsonValue>,
 ) -> Result<String, String> {
+    check_scope_no_reserved_idents(scope)?;
     let decl = imported_declarations.get("aod.main.cadence_ratio").ok_or(
         "dec-cadence requires an admitted 'use declaration aod.main.cadence_ratio ...' import",
     )?;
@@ -45,6 +49,8 @@ pub fn emit_dec_cadence(
     let mut reference_id: i128 = 2;
     let mut win_lo: i128 = 0;
     let mut win_hi: i128 = 100;
+    let mut comp_returns_opt: Option<Vec<i128>> = None;
+    let mut ref_returns_opt: Option<Vec<i128>> = None;
 
     for g in &scope.givens {
         match (g.name.as_str(), &g.default_expr) {
@@ -60,16 +66,106 @@ pub fn emit_dec_cadence(
                     ));
                 }
             }
+            ("adapter_entry", Some(other)) => {
+                return Err(format!(
+                    "adapter_entry premise must be string literal, got '{}'",
+                    other.to_canonical_string()
+                ));
+            }
             ("profile", Some(Expr::Str(p))) => profile_str = p.clone(),
-            ("compared_lineage", Some(Expr::Int(n))) => compared_id = *n,
-            ("reference_lineage", Some(Expr::Int(n))) => reference_id = *n,
-            ("window", Some(Expr::Window { start, end })) => {
-                if let (Expr::Int(lo), Expr::Int(hi)) = (start.as_ref(), end.as_ref()) {
-                    win_lo = *lo;
-                    win_hi = *hi;
+            ("profile", Some(other)) => {
+                return Err(format!(
+                    "profile premise must be string literal, got '{}'",
+                    other.to_canonical_string()
+                ));
+            }
+            ("boundary", Some(Expr::Str(_))) => {}
+            ("boundary", Some(other)) => {
+                return Err(format!(
+                    "boundary premise must be string literal, got '{}'",
+                    other.to_canonical_string()
+                ));
+            }
+            ("compared_lineage", Some(expr)) => {
+                compared_id = eval_const_i128_in_scope(expr, Some(scope), 0)?;
+            }
+            ("reference_lineage", Some(expr)) => {
+                reference_id = eval_const_i128_in_scope(expr, Some(scope), 0)?;
+            }
+            ("window", Some(expr)) => {
+                let (lo, hi) = eval_const_window_in_scope(expr, Some(scope), 0)?;
+                win_lo = lo;
+                win_hi = hi;
+            }
+            ("bound_contacts", Some(expr)) => {
+                let cs = eval_const_int_list_in_scope(expr, Some(scope), 0)?;
+                if let Some(neg) = cs.iter().find(|&&t| t < 0) {
+                    return Err(format!(
+                        "HOLD_INVALID_CONTACT: negative bound_contacts entry {} is forbidden",
+                        neg
+                    ));
                 }
             }
+            ("compared_returns", Some(expr)) => {
+                let rs = eval_const_int_list_in_scope(expr, Some(scope), 0)?;
+                if let Some(neg) = rs.iter().find(|&&t| t < 0) {
+                    return Err(format!(
+                        "HOLD_INVALID_RETURN_HISTORY: negative compared_returns timestamp {} is forbidden",
+                        neg
+                    ));
+                }
+                comp_returns_opt = Some(rs);
+            }
+            ("reference_returns", Some(expr)) => {
+                let rs = eval_const_int_list_in_scope(expr, Some(scope), 0)?;
+                if let Some(neg) = rs.iter().find(|&&t| t < 0) {
+                    return Err(format!(
+                        "HOLD_INVALID_RETURN_HISTORY: negative reference_returns timestamp {} is forbidden",
+                        neg
+                    ));
+                }
+                ref_returns_opt = Some(rs);
+            }
             _ => {}
+        }
+    }
+
+    // Also extract inline constant arguments on `evaluate_cadence` clauses if supplied directly.
+    for st in &scope.steps {
+        for stmt in &st.body {
+            if let Stmt::ActionChain { clauses, .. } = stmt {
+                for (_, cl) in clauses {
+                    if cl.verb == "evaluate_cadence" {
+                        if let Some(dobj) = &cl.direct_object {
+                            if !matches!(dobj, Expr::Ident(_)) {
+                                compared_id = eval_const_i128_in_scope(dobj, Some(scope), 0)?;
+                            }
+                        }
+                        for (prep, arg) in &cl.prepositions {
+                            match prep.as_str() {
+                                "relative_to" if !matches!(arg, Expr::Ident(_)) => {
+                                    reference_id = eval_const_i128_in_scope(arg, Some(scope), 0)?;
+                                }
+                                "over" if !matches!(arg, Expr::Ident(_)) => {
+                                    let (lo, hi) = eval_const_window_in_scope(arg, Some(scope), 0)?;
+                                    win_lo = lo;
+                                    win_hi = hi;
+                                }
+                                "with" if !matches!(arg, Expr::Ident(_)) => {
+                                    let cs = eval_const_int_list_in_scope(arg, Some(scope), 0)?;
+                                    if let Some(neg) = cs.iter().find(|&&t| t < 0) {
+                                        return Err(format!(
+                                            "HOLD_INVALID_CONTACT: negative bound_contacts entry {} is forbidden",
+                                            neg
+                                        ));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -79,11 +175,19 @@ pub fn emit_dec_cadence(
                 .to_string(),
         );
     }
-    if win_lo >= win_hi {
+    if win_lo < 0 || win_lo >= win_hi {
         return Err(format!(
-            "HOLD_INVALID_WINDOW: expected half-open window lo < hi, got ({}, {}]",
+            "HOLD_INVALID_WINDOW: expected nonnegative half-open window 0 <= lo < hi, got ({}, {}]",
             win_lo, win_hi
         ));
+    }
+    if let (Some(cr), Some(rr)) = (&comp_returns_opt, &ref_returns_opt) {
+        if cr.is_empty() && rr.is_empty() {
+            return Err(
+                "HOLD_MISSING_HISTORY: compared_returns and reference_returns cannot both be empty"
+                    .to_string(),
+            );
+        }
     }
 
     let (module, entry_fn) = match (adapter_module, adapter_fn) {
@@ -122,7 +226,7 @@ dec main() -> ():
     let win_lo = {win_lo}
     let win_hi = {win_hi}
     assert compared_lineage != reference_lineage
-    assert win_lo < win_hi
+    assert win_lo >= 0 and win_lo < win_hi
     let _hdr = write_stdout(join_text([\"declaration aod.main.cadence_ratio sha256 {decl_sha_esc} scope {scope_name_esc} profile {profile_str}\\n\"]))
     let _ok = {entry_fn}(\"{decl_sha_esc}\", compared_lineage, reference_lineage, win_lo, win_hi)
     assert _ok == 1
@@ -145,6 +249,7 @@ dec main() -> ():
 }
 
 pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
+    check_scope_no_reserved_idents(scope)?;
     if !dag.lexicon_pins.contains_key("bip_timeline") {
         return Err("dec-timeline requires 'use lexicon bip_timeline'".to_string());
     }
@@ -158,17 +263,66 @@ pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, Strin
     for g in &scope.givens {
         match (g.name.as_str(), &g.default_expr) {
             ("reference_clock", Some(Expr::Str(s))) => reference_clock = s.clone(),
-            ("event_id", Some(Expr::Int(n))) => event_id = *n,
-            ("initial_due", Some(Expr::Int(n))) => initial_due = *n,
-            ("stride_bips", Some(Expr::Int(n))) => stride_bips = *n,
-            ("observations", Some(Expr::List(xs))) => {
-                for x in xs {
-                    if let Expr::Int(v) = x {
-                        observations.push(*v);
+            ("reference_clock", Some(other)) => {
+                return Err(format!(
+                    "reference_clock premise must be string literal, got '{}'",
+                    other.to_canonical_string()
+                ));
+            }
+            ("event_id", Some(expr)) => {
+                event_id = eval_const_i128_in_scope(expr, Some(scope), 0)?;
+            }
+            ("initial_due", Some(expr)) => {
+                initial_due = eval_const_i128_in_scope(expr, Some(scope), 0)?;
+            }
+            ("stride_bips", Some(expr)) => {
+                stride_bips = eval_const_i128_in_scope(expr, Some(scope), 0)?;
+            }
+            ("observations", Some(expr)) => {
+                observations = eval_const_int_list_in_scope(expr, Some(scope), 0)?;
+            }
+            _ => {}
+        }
+    }
+
+    // Also honor inline constant operands directly on `repeat_bip` action clauses.
+    for st in &scope.steps {
+        for stmt in &st.body {
+            if let Stmt::ActionChain { clauses, .. } = stmt {
+                for (_, cl) in clauses {
+                    if cl.verb == "repeat_bip" {
+                        if let Some(dobj) = &cl.direct_object {
+                            if !matches!(dobj, Expr::Ident(_)) {
+                                event_id = eval_const_i128_in_scope(dobj, Some(scope), 0)?;
+                            }
+                        }
+                        for (prep, arg) in &cl.prepositions {
+                            match prep.as_str() {
+                                "on" if !matches!(arg, Expr::Ident(_)) => match arg {
+                                    Expr::Str(s) => reference_clock = s.clone(),
+                                    other => {
+                                        return Err(format!(
+                                            "repeat_bip 'on' reference must be string, got '{}'",
+                                            other.to_canonical_string()
+                                        ));
+                                    }
+                                },
+                                "from" if !matches!(arg, Expr::Ident(_)) => {
+                                    initial_due = eval_const_i128_in_scope(arg, Some(scope), 0)?;
+                                }
+                                "with" if !matches!(arg, Expr::Ident(_)) => {
+                                    stride_bips = eval_const_i128_in_scope(arg, Some(scope), 0)?;
+                                }
+                                "at" if !matches!(arg, Expr::Ident(_)) => {
+                                    observations =
+                                        eval_const_int_list_in_scope(arg, Some(scope), 0)?;
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -177,6 +331,12 @@ pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, Strin
             "HOLD_INVALID_BIP_RECURRENCE: stride_bips >= 1 and initial_due >= 0 required"
                 .to_string(),
         );
+    }
+    if let Some(neg_obs) = observations.iter().find(|&&v| v < 0) {
+        return Err(format!(
+            "HOLD_INVALID_BIP_OBSERVATION: negative bip observation {} is forbidden",
+            neg_obs
+        ));
     }
 
     let obs_lits: Vec<String> = observations.iter().map(ToString::to_string).collect();
@@ -199,6 +359,7 @@ dec step_bip_loop(obs_list: [num], idx: num, n: num, ev_id: num, stride: num, cu
 
 dec step_bip_one(obs_list: [num], idx: num, n: num, ev_id: num, stride: num, cur_due: num) -> num:
     let obs = obs_list[idx]
+    assert obs >= 0
     let fired = obs >= cur_due
     let next_due = select(fired, cur_due + stride, cur_due)
     let status = select(fired, \"emitted\", \"idle\")

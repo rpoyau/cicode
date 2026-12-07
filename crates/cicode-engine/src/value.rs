@@ -163,7 +163,11 @@ impl fmt::Display for RuntimeValue {
             }
             Self::Tuple(xs) => {
                 let s: Vec<String> = xs.iter().map(ToString::to_string).collect();
-                write!(f, "({})", s.join(", "))
+                if s.len() == 1 {
+                    write!(f, "({},)", s[0])
+                } else {
+                    write!(f, "({})", s.join(", "))
+                }
             }
             Self::Record(map) => {
                 let s: Vec<String> = map.iter().map(|(k, v)| format!("{}={}", k, v)).collect();

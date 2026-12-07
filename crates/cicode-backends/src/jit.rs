@@ -241,7 +241,7 @@ fn check_stmts_no_reserved_idents(stmts: &[Stmt]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_scope_no_reserved_idents(scope: &ScopeDecl) -> Result<(), String> {
+pub(crate) fn check_scope_no_reserved_idents(scope: &ScopeDecl) -> Result<(), String> {
     check_no_reserved_ident(&scope.name)?;
     for g in scope.givens.iter().chain(scope.midstream_givens.iter()) {
         check_no_reserved_ident(&g.name)?;
@@ -319,6 +319,23 @@ dec _cicode_parse_cli_arg(s: [num], is_int: num) -> num:
     )
 ";
 
+const DEC_NUM_LIST_FMT_HELPERS: &str = "\
+dec __cicode_fmt_num_list_loop(xs: [num], idx: num, n: num, acc: [num]) -> [num]:
+    select(
+        idx >= n,
+        concat(acc, \"]\"),
+        __cicode_fmt_num_list_loop(
+            xs,
+            idx + 1,
+            n,
+            concat(select(idx == 0, acc, concat(acc, \", \")), num_to_text(xs[idx])),
+        ),
+    )
+
+dec __cicode_fmt_num_list(xs: [num]) -> [num]:
+    __cicode_fmt_num_list_loop(xs, 0, len(xs), \"[\")
+";
+
 /// Lowers a converged pure-`num` `ScopeDecl` into a directly executable D.E.C. unit (`dec main() -> ():`).
 pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     if scope_has_foundation_null(scope) {
@@ -334,6 +351,7 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     let mut helper_fns: Vec<String> = Vec::new();
     let mut helper_counter: usize = 0;
     let mut bound_vars: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut text_vars: BTreeSet<String> = BTreeSet::new();
     let mut cli_arg_slot: usize = 1;
 
     // 1. Lower `given` premises (supporting `adapter_entry = "local::<mod>::<fn>"` and CLI `-- <args>` overrides).
@@ -371,8 +389,9 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
             Some(Expr::Str(s)) => {
                 main_lines.push(format!("    let {} = \"{}\"", g.name, escape_dec_str(s)));
                 bound_vars.insert(g.name.clone(), "[num]");
+                text_vars.insert(g.name.clone());
             }
-            Some(Expr::List(items)) => {
+            Some(Expr::List(items) | Expr::Tuple(items) | Expr::Set(items)) => {
                 let elems: Result<Vec<String>, String> =
                     items.iter().map(lower_pure_expr).collect();
                 let elems = elems?;
@@ -385,7 +404,7 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
             }
             Some(def_expr) => {
                 let def_dec = lower_pure_expr(def_expr)?;
-                if is_num_cli_type && !matches!(def_expr, Expr::Bool(_)) {
+                if is_num_cli_type && !matches!(def_expr, Expr::Bool(_) | Expr::Window { .. }) {
                     main_lines.push(format!(
                         "    let {} = select(len(__cicode_cli) > {}, _cicode_parse_cli_arg(__cicode_cli[{}], {}), {})",
                         g.name, cli_arg_slot, cli_arg_slot, is_int_flag, def_dec
@@ -394,7 +413,12 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
                 } else {
                     main_lines.push(format!("    let {} = {}", g.name, def_dec));
                 }
-                bound_vars.insert(g.name.clone(), "num");
+                let g_ty = if matches!(def_expr, Expr::Window { .. }) {
+                    "[num]"
+                } else {
+                    "num"
+                };
+                bound_vars.insert(g.name.clone(), g_ty);
             }
             None => {
                 main_lines.push(format!("    assert len(__cicode_cli) > {}", cli_arg_slot));
@@ -426,13 +450,43 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     }
 
     // 4. Lower `emit` outputs via `write_stdout`.
+    let mut needs_list_fmt = false;
     for (idx, (e, line)) in scope.emits.iter().enumerate() {
         let lowered = lower_pure_expr(e).map_err(|err| format!("line {}: {}", line, err))?;
-        main_lines.push(format!(
-            "    let __cicode_emit_{} = write_stdout(concat(num_to_text({}), \"\\n\"))",
-            idx + 1,
-            lowered
-        ));
+        let is_empty_seq =
+            matches!(e, Expr::List(xs) | Expr::Tuple(xs) | Expr::Set(xs) if xs.is_empty());
+        let is_text =
+            matches!(e, Expr::Str(_)) || matches!(e, Expr::Ident(id) if text_vars.contains(id));
+        let is_num_list = matches!(
+            e,
+            Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Window { .. }
+        ) || matches!(e, Expr::Ident(id) if bound_vars.get(id) == Some(&"[num]") && !text_vars.contains(id));
+
+        if is_empty_seq {
+            main_lines.push(format!(
+                "    let __cicode_emit_{} = write_stdout(\"[]\\n\")",
+                idx + 1
+            ));
+        } else if is_text {
+            main_lines.push(format!(
+                "    let __cicode_emit_{} = write_stdout(concat({}, \"\\n\"))",
+                idx + 1,
+                lowered
+            ));
+        } else if is_num_list {
+            needs_list_fmt = true;
+            main_lines.push(format!(
+                "    let __cicode_emit_{} = write_stdout(concat(__cicode_fmt_num_list({}), \"\\n\"))",
+                idx + 1,
+                lowered
+            ));
+        } else {
+            main_lines.push(format!(
+                "    let __cicode_emit_{} = write_stdout(concat(num_to_text({}), \"\\n\"))",
+                idx + 1,
+                lowered
+            ));
+        }
     }
 
     let mut header = String::new();
@@ -450,6 +504,10 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
 
     if cli_arg_slot > 1 {
         header.push_str(DEC_CLI_ARG_PARSER_HELPERS);
+        header.push('\n');
+    }
+    if needs_list_fmt {
+        header.push_str(DEC_NUM_LIST_FMT_HELPERS);
         header.push('\n');
     }
 
@@ -552,11 +610,28 @@ fn lower_pure_step_stmts(
             Stmt::When {
                 branches,
                 otherwise,
-                ..
+                line,
             } => {
                 // Lazy branch-helper lowering for BOTH yielding and non-yielding `Stmt::When`:
                 // only the first matching `when` branch (or `otherwise`) executes at runtime!
-                let target_var = find_stmt_yield_var(stmt);
+                let mut non_div_yields = BTreeSet::new();
+                for (_, body, _) in branches {
+                    if let Some(v) = find_stmts_yield_var(body) {
+                        non_div_yields.insert(v);
+                    }
+                }
+                if let Some(ob) = otherwise {
+                    if let Some(v) = find_stmts_yield_var(ob) {
+                        non_div_yields.insert(v);
+                    }
+                }
+                if non_div_yields.len() > 1 {
+                    return Err(format!(
+                        "line {}: mismatched yielded bindings across 'when' branches in dec-pure lowering",
+                        line
+                    ));
+                }
+                let target_var = non_div_yields.into_iter().next();
                 let mut acc = match otherwise {
                     Some(ob) => lower_when_branch_helper(
                         ob,
@@ -565,7 +640,10 @@ fn lower_pure_step_stmts(
                         helper_counter,
                         bound_vars,
                     )?,
-                    None => "0".to_string(),
+                    None => match target_var.as_deref() {
+                        Some(v) if bound_vars.contains_key(v) => v.to_string(),
+                        _ => "0".to_string(),
+                    },
                 };
                 for (cond, body, _) in branches.iter().rev() {
                     let cond_s = lower_pure_expr(cond)?;
@@ -604,16 +682,58 @@ fn lower_pure_step_stmts(
                         line
                     ));
                 }
+                if body.is_empty() {
+                    return Err(format!(
+                        "line {}: empty 'for each' body cannot be lowered in dec-pure",
+                        line
+                    ));
+                }
+                let mut yielded_in_body = BTreeSet::new();
+                collect_non_diverging_yields(body, &mut yielded_in_body);
+                let mutated_prebound: Vec<String> = yielded_in_body
+                    .iter()
+                    .filter(|v| bound_vars.contains_key(*v))
+                    .cloned()
+                    .collect();
+                if mutated_prebound.len() > 1 {
+                    return Err(format!(
+                        "line {}: 'for each' updating multiple outer accumulators ({}) is unsupported in dec-pure",
+                        line,
+                        mutated_prebound.join(", ")
+                    ));
+                }
+
+                let user_target_var = find_stmts_yield_var(body);
+                if mutated_prebound.len() == 1
+                    && user_target_var.as_deref() != Some(mutated_prebound[0].as_str())
+                {
+                    return Err(format!(
+                        "line {}: 'for each' body updates outer accumulator '{}' without yielding it as the step result",
+                        line, mutated_prebound[0]
+                    ));
+                }
+                if user_target_var.is_none() && !stmts_are_pure_guards(body) {
+                    return Err(format!(
+                        "line {}: non-accumulating statement in 'for each' body cannot be lowered in dec-pure",
+                        line
+                    ));
+                }
+                if let Some(utv) = &user_target_var {
+                    if utv == var {
+                        return Err(format!(
+                            "line {}: 'for each' loop variable '{}' collides with yielded accumulator",
+                            line, var
+                        ));
+                    }
+                }
+
                 let iter_dec = lower_pure_expr(iter)?;
                 *helper_counter += 1;
                 let loop_id = *helper_counter;
-                let user_target_var = find_stmts_yield_var(body);
                 let target_var = user_target_var
                     .clone()
                     .unwrap_or_else(|| format!("__cicode_loop_acc_{}", loop_id));
-                let (body_expr, mentions_acc) =
-                    extract_loop_step_expr(body, var, user_target_var.as_deref())?;
-                let fn_name = format!("fold_foreach_{}", loop_id);
+                let fn_name = format!("__cicode_fold_foreach_{}", loop_id);
                 let iter_var = format!("__cicode_iter_{}", loop_id);
 
                 // Pass currently bound variables needed by `body` without colliding with `__cicode_*` parameters.
@@ -627,6 +747,59 @@ fn lower_pure_step_stmts(
                     .into_iter()
                     .filter_map(|id| bound_vars.get(&id).map(|&ty| (id, ty)))
                     .collect();
+
+                let pre_bound = user_target_var
+                    .as_ref()
+                    .is_some_and(|utv| bound_vars.contains_key(utv));
+                let mentions_utv = user_target_var
+                    .as_ref()
+                    .is_some_and(|utv| body_mentions_ident(body, utv));
+                let explicit_acc_mode = pre_bound || mentions_utv;
+
+                if let Some(utv) = &user_target_var {
+                    if !explicit_acc_mode && !is_implicit_additive_fold_body(body, utv) {
+                        return Err(format!(
+                            "line {}: 'for each' accumulator '{}' must be initialized before multi-statement or conditional loop body in dec-pure",
+                            line, utv
+                        ));
+                    }
+                }
+
+                let mut step_bound: BTreeMap<String, &'static str> =
+                    extra_vars.iter().cloned().collect();
+                step_bound.insert(var.clone(), "num");
+                let mut step_lines = vec![format!("    let {} = __cicode_xs[__cicode_idx]", var)];
+                if let Some(utv) = &user_target_var {
+                    if explicit_acc_mode {
+                        step_lines.push(format!("    let {} = __cicode_acc", utv));
+                        step_bound.insert(utv.clone(), "num");
+                    }
+                }
+
+                lower_pure_step_stmts(
+                    body,
+                    &mut step_lines,
+                    helper_fns,
+                    helper_counter,
+                    &mut step_bound,
+                )?;
+
+                let next_acc_expr = match &user_target_var {
+                    Some(utv) => {
+                        if !step_bound.contains_key(utv) {
+                            return Err(format!(
+                                "line {}: 'for each' body failed to bind accumulator '{}'",
+                                line, utv
+                            ));
+                        }
+                        if explicit_acc_mode {
+                            utv.clone()
+                        } else {
+                            format!("__cicode_acc + ({})", utv)
+                        }
+                    }
+                    None => "__cicode_acc".to_string(),
+                };
 
                 let mut sig_params = vec![
                     "__cicode_xs: [num]".to_string(),
@@ -644,10 +817,10 @@ fn lower_pure_step_stmts(
                     "__cicode_xs".to_string(),
                     "__cicode_idx + 1".to_string(),
                     "__cicode_n".to_string(),
-                    body_expr,
+                    next_acc_expr,
                 ];
                 let init_acc = match &user_target_var {
-                    Some(utv) if bound_vars.contains_key(utv) => utv.clone(),
+                    Some(utv) if pre_bound => utv.clone(),
                     _ => "0".to_string(),
                 };
                 let mut call_args = vec![
@@ -663,23 +836,23 @@ fn lower_pure_step_stmts(
                     call_args.push(ev.clone());
                 }
 
-                let bind_acc_line = match (&user_target_var, mentions_acc) {
-                    (Some(utv), true) if utv != var => format!("    let {} = __cicode_acc\n", utv),
-                    _ => String::new(),
-                };
+                step_lines.push(format!("    {}({})", fn_name, rec_args.join(", ")));
 
                 let helper = format!(
-                    "dec {fn_name}({sig}) -> num:\n    select(\n        __cicode_idx >= __cicode_n,\n        __cicode_acc,\n        {fn_name}_step({fwd}),\n    )\n\ndec {fn_name}_step({sig}) -> num:\n    let {loop_var} = __cicode_xs[__cicode_idx]\n{bind_acc_line}    {fn_name}({rec})\n",
+                    "dec {fn_name}({sig}) -> num:\n    select(\n        __cicode_idx >= __cicode_n,\n        __cicode_acc,\n        {fn_name}_step({fwd}),\n    )\n\ndec {fn_name}_step({sig}) -> num:\n{step_body}\n",
                     fn_name = fn_name,
                     sig = sig_params.join(", "),
                     fwd = fwd_args.join(", "),
-                    loop_var = var,
-                    bind_acc_line = bind_acc_line,
-                    rec = rec_args.join(", "),
+                    step_body = step_lines.join("\n"),
                 );
                 helper_fns.push(helper);
 
-                main_lines.push(format!("    let {} = {}", iter_var, iter_dec));
+                if matches!(iter, Expr::List(xs) | Expr::Tuple(xs) | Expr::Set(xs) if xs.is_empty())
+                {
+                    main_lines.push(format!("    let {}: [num] = []", iter_var));
+                } else {
+                    main_lines.push(format!("    let {} = {}", iter_var, iter_dec));
+                }
                 if let Some(mb) = max_bound {
                     main_lines.push(format!("    assert len({}) <= {}", iter_var, mb));
                 }
@@ -697,8 +870,11 @@ fn lower_pure_step_stmts(
                 main_lines.push(format!("    # hold {}", code));
                 main_lines.push("    assert 0 == 1".to_string());
             }
-            Stmt::Quarantine { body, .. } => {
-                lower_pure_step_stmts(body, main_lines, helper_fns, helper_counter, bound_vars)?;
+            Stmt::Quarantine { line, .. } => {
+                return Err(format!(
+                    "line {}: quarantine zone is unsupported in pure-num dec-pure lowering",
+                    line
+                ));
             }
             Stmt::WhileLoop { line, .. } => {
                 return Err(format!(
@@ -717,11 +893,31 @@ fn lower_pure_clause(
     helper_counter: &mut usize,
     bound_vars: &mut BTreeMap<String, &'static str>,
 ) -> Result<(), String> {
+    if matches!(
+        cl.verb.as_str(),
+        "remove"
+            | "propagate"
+            | "repeat_bip"
+            | "evaluate_cadence"
+            | "ingest"
+            | "fetch"
+            | "execute"
+            | "query_external"
+    ) {
+        return Err(format!(
+            "line {}: verb '{}' is unsupported in pure-num dec-pure lowering",
+            cl.line, cl.verb
+        ));
+    }
     if cl.verb == "verify" || cl.verb == "check" || cl.verb == "require" {
-        if let Some(obj) = &cl.direct_object {
-            let cond = lower_pure_expr(obj)?;
-            main_lines.push(format!("    assert {}", cond));
-        }
+        let obj = cl.direct_object.as_ref().ok_or_else(|| {
+            format!(
+                "line {}: gate '{}' requires a boolean condition in dec-pure",
+                cl.line, cl.verb
+            )
+        })?;
+        let cond = lower_pure_expr(obj)?;
+        main_lines.push(format!("    assert {}", cond));
         for b in &cl.yields {
             main_lines.push(format!("    let {} = 1", b.name));
             bound_vars.insert(b.name.clone(), "num");
@@ -729,34 +925,80 @@ fn lower_pure_clause(
         return Ok(());
     }
 
-    let val_expr = if let Some((_, e)) = cl
+    let src_expr = cl
         .prepositions
         .iter()
         .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using" | "on" | "over"))
-    {
-        lower_pure_expr(e)?
-    } else if let Some(obj) = &cl.direct_object {
-        lower_pure_expr(obj)?
-    } else {
-        "0".to_string()
+        .map(|(_, e)| e)
+        .or(cl.direct_object.as_ref())
+        .ok_or_else(|| {
+            format!(
+                "line {}: verb '{}' lacks value expression in dec-pure lowering",
+                cl.line, cl.verb
+            )
+        })?;
+    let val_expr = lower_pure_expr(src_expr)?;
+    let inferred_ty = match src_expr {
+        Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Window { .. } | Expr::Str(_) => {
+            "[num]"
+        }
+        _ => "num",
     };
+
+    let is_empty_seq =
+        matches!(src_expr, Expr::List(xs) | Expr::Tuple(xs) | Expr::Set(xs) if xs.is_empty());
 
     if cl.yields.is_empty() {
         *helper_counter += 1;
-        main_lines.push(format!(
-            "    let __cicode_tmp_{} = {}",
-            *helper_counter, val_expr
-        ));
+        if is_empty_seq {
+            main_lines.push(format!(
+                "    let __cicode_tmp_{}: [num] = []",
+                *helper_counter
+            ));
+        } else {
+            main_lines.push(format!(
+                "    let __cicode_tmp_{} = {}",
+                *helper_counter, val_expr
+            ));
+        }
     } else {
         for b in &cl.yields {
-            main_lines.push(format!("    let {} = {}", b.name, val_expr));
-            bound_vars.insert(b.name.clone(), "num");
+            if is_empty_seq {
+                main_lines.push(format!("    let {}: [num] = []", b.name));
+            } else {
+                main_lines.push(format!("    let {} = {}", b.name, val_expr));
+            }
+            bound_vars.insert(b.name.clone(), inferred_ty);
         }
     }
     Ok(())
 }
 
+fn stmt_diverges_on_hold(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Hold { .. } => true,
+        Stmt::Quarantine { body, .. } => stmts_diverge_on_hold(body),
+        Stmt::When {
+            branches,
+            otherwise: Some(ob),
+            ..
+        } => {
+            !branches.is_empty()
+                && branches.iter().all(|(_, b, _)| stmts_diverge_on_hold(b))
+                && stmts_diverge_on_hold(ob)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_diverge_on_hold(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_diverges_on_hold)
+}
+
 fn find_stmt_yield_var(stmt: &Stmt) -> Option<String> {
+    if stmt_diverges_on_hold(stmt) {
+        return None;
+    }
     match stmt {
         Stmt::When {
             branches,
@@ -788,6 +1030,9 @@ fn find_stmt_yield_var(stmt: &Stmt) -> Option<String> {
 }
 
 fn find_stmts_yield_var(stmts: &[Stmt]) -> Option<String> {
+    if stmts_diverge_on_hold(stmts) {
+        return None;
+    }
     let mut last = None;
     for s in stmts {
         if let Some(v) = find_stmt_yield_var(s) {
@@ -797,45 +1042,83 @@ fn find_stmts_yield_var(stmts: &[Stmt]) -> Option<String> {
     last
 }
 
-fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
-    let mut ids = BTreeSet::new();
-    expr.collect_root_idents(&mut ids);
-    ids.contains(target)
-}
-
-fn extract_loop_step_expr(
-    stmts: &[Stmt],
-    loop_var: &str,
-    acc_var: Option<&str>,
-) -> Result<(String, bool), String> {
+fn collect_non_diverging_yields(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    if stmts_diverge_on_hold(stmts) {
+        return;
+    }
     for s in stmts {
-        if let Stmt::ActionChain { clauses, .. } = s {
-            for (_, cl) in clauses {
-                if let Some((_, e)) = cl
-                    .prepositions
-                    .iter()
-                    .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using"))
-                {
-                    let rendered = lower_pure_expr(e)?;
-                    if acc_var.is_some_and(|av| expr_mentions_ident(e, av)) {
-                        return Ok((rendered, true));
+        match s {
+            Stmt::ActionChain { clauses, .. } => {
+                for (_, cl) in clauses {
+                    for b in &cl.yields {
+                        out.insert(b.name.clone());
                     }
-                    return Ok((format!("(__cicode_acc + ({}))", rendered), false));
-                }
-                if let Some(obj) = &cl.direct_object {
-                    if acc_var.is_some_and(|av| matches!(obj, Expr::Ident(id) if id == av)) {
-                        return Ok((format!("(__cicode_acc + {})", loop_var), false));
-                    }
-                    let rendered = lower_pure_expr(obj)?;
-                    if acc_var.is_some_and(|av| expr_mentions_ident(obj, av)) {
-                        return Ok((rendered, true));
-                    }
-                    return Ok((format!("(__cicode_acc + ({}))", rendered), false));
                 }
             }
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                for (_, b, _) in branches {
+                    if let Some(v) = find_stmts_yield_var(b) {
+                        out.insert(v);
+                    }
+                }
+                if let Some(ob) = otherwise {
+                    if let Some(v) = find_stmts_yield_var(ob) {
+                        out.insert(v);
+                    }
+                }
+            }
+            Stmt::ForEach { body, .. } => {
+                if let Some(v) = find_stmts_yield_var(body) {
+                    out.insert(v);
+                }
+            }
+            Stmt::Quarantine { body, .. } => collect_non_diverging_yields(body, out),
+            Stmt::Hold { .. } | Stmt::WhileLoop { .. } => {}
         }
     }
-    Ok((format!("(__cicode_acc + {})", loop_var), false))
+}
+
+fn stmts_are_pure_guards(stmts: &[Stmt]) -> bool {
+    !stmts.is_empty()
+        && stmts.iter().all(|s| match s {
+            Stmt::Hold { .. } => true,
+            Stmt::When {
+                branches,
+                otherwise,
+                ..
+            } => {
+                branches.iter().all(|(_, b, _)| stmts_are_pure_guards(b))
+                    && otherwise
+                        .as_ref()
+                        .is_none_or(|ob| stmts_are_pure_guards(ob))
+            }
+            Stmt::ForEach { body, .. } => stmts_are_pure_guards(body),
+            Stmt::ActionChain { clauses, .. } => clauses.iter().all(|(_, cl)| {
+                matches!(cl.verb.as_str(), "verify" | "check" | "require") && cl.yields.is_empty()
+            }),
+            Stmt::Quarantine { .. } | Stmt::WhileLoop { .. } => false,
+        })
+}
+
+fn is_implicit_additive_fold_body(stmts: &[Stmt], target_var: &str) -> bool {
+    let [Stmt::ActionChain { clauses, .. }] = stmts else {
+        return false;
+    };
+    let Some((_, last_cl)) = clauses.last() else {
+        return false;
+    };
+    !matches!(last_cl.verb.as_str(), "verify" | "check" | "require")
+        && last_cl.yields.last().is_some_and(|b| b.name == target_var)
+}
+
+fn body_mentions_ident(stmts: &[Stmt], target: &str) -> bool {
+    let mut ids = BTreeSet::new();
+    collect_body_idents(stmts, &mut ids);
+    ids.contains(target)
 }
 
 fn collect_body_idents(stmts: &[Stmt], out: &mut BTreeSet<String>) {
@@ -1028,6 +1311,7 @@ pub fn resolve_executable_target(
 enum PrepareError {
     InvalidSource(String),
     InvalidOperand(String),
+    UnsupportedFeature(String),
 }
 
 impl From<String> for PrepareError {
@@ -1045,7 +1329,9 @@ impl From<&str> for PrepareError {
 impl fmt::Display for PrepareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSource(m) | Self::InvalidOperand(m) => write!(f, "{}", m),
+            Self::InvalidSource(m) | Self::InvalidOperand(m) | Self::UnsupportedFeature(m) => {
+                write!(f, "{}", m)
+            }
         }
     }
 }
@@ -1208,7 +1494,7 @@ fn prepare_unit(
         return Err(PrepareError::InvalidSource(first));
     }
     if checked.program.scopes.len() != 1 {
-        return Err(PrepareError::InvalidSource(format!(
+        return Err(PrepareError::UnsupportedFeature(format!(
             "executable D.E.C. backend requires exactly 1 scope, found {}",
             checked.program.scopes.len()
         )));
@@ -1239,14 +1525,15 @@ fn prepare_unit(
 
     let scope = &checked.program.scopes[0];
     let dag = &checked.dags[0];
-    let target = resolve_executable_target(&checked, catalog, explicit_target)?;
+    let target = resolve_executable_target(&checked, catalog, explicit_target)
+        .map_err(PrepareError::UnsupportedFeature)?;
 
     if target == Target::DecNativeManual
         && (!checked.program.use_scopes.is_empty()
             || !checked.program.noun_defs.is_empty()
             || !matches!(checked.program.use_lexicons.as_slice(), [(name, _)] if name == "core"))
     {
-        return Err(PrepareError::InvalidSource(
+        return Err(PrepareError::UnsupportedFeature(
             "dec-native-manual requires one bound manual scope and one core lexicon".into(),
         ));
     }
@@ -1264,7 +1551,8 @@ fn prepare_unit(
         markov_params: Some(&markov_params),
         imported_declarations: &checked.imported_declarations,
     };
-    let dec_source = compile_scope_with_context(dag, Some(scope), target, &ctx)?;
+    let dec_source = compile_scope_with_context(dag, Some(scope), target, &ctx)
+        .map_err(PrepareError::UnsupportedFeature)?;
     let dec_sha256 = sha256_hex(dec_source.as_bytes());
     let ast_sha256 = scope_semantic_sha256(scope);
 
@@ -2014,6 +2302,15 @@ impl JitSession {
             Ok(p) => p,
             Err(PrepareError::InvalidOperand(msg)) => {
                 let err = JitError::invalid_operand(msg);
+                return Err(self.record_terminal_failure(err, None, None));
+            }
+            Err(PrepareError::UnsupportedFeature(msg)) => {
+                let err = JitError {
+                    phase: "admit".to_string(),
+                    code: "unsupported_feature".to_string(),
+                    exit_code: 66,
+                    message: msg,
+                };
                 return Err(self.record_terminal_failure(err, None, None));
             }
             Err(PrepareError::InvalidSource(msg)) => {

@@ -424,27 +424,32 @@ fn normalize_phrase(raw: &str) -> Result<String, String> {
     Ok(words.join(" "))
 }
 
-/// Detects whether raw UTF-8 text begins with a compact structured-English header
-/// (`use manual ...` or `use timeline ...`), ignoring leading whitespace and `#` comments.
-pub fn is_compact_source(source: &str) -> bool {
-    let mut words = Vec::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        for tok in trimmed.split_whitespace() {
+fn first_two_compact_header_words(source: &str) -> Option<(String, String)> {
+    let mut words = Vec::with_capacity(2);
+    for line in source.split('\n') {
+        let before_comment = line.split('#').next().unwrap_or("");
+        for tok in before_comment.split_whitespace() {
             let clean = tok.trim_end_matches('.');
             if !clean.is_empty() {
                 words.push(clean.to_ascii_lowercase());
-                if words.len() >= 2 {
-                    return words[0] == "use" && (words[1] == "manual" || words[1] == "timeline");
+                if words.len() == 2 {
+                    let w1 = words.pop().unwrap();
+                    let w0 = words.pop().unwrap();
+                    return Some((w0, w1));
                 }
             }
         }
-        break;
     }
-    false
+    None
+}
+
+/// Detects whether raw UTF-8 text begins with a compact structured-English header
+/// (`use manual ...` or `use timeline ...`), ignoring leading/inline whitespace and `#` comments.
+pub fn is_compact_source(source: &str) -> bool {
+    matches!(
+        first_two_compact_header_words(source).as_ref(),
+        Some((w0, w1)) if w0 == "use" && (w1 == "manual" || w1 == "timeline")
+    )
 }
 
 pub fn decode_utf8_located(bytes: &[u8]) -> Result<&str, CompactCompileError> {
@@ -536,24 +541,10 @@ pub fn expand_compact_bytes(
 }
 
 fn starts_with_use_timeline(source: &str) -> bool {
-    let mut words = Vec::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        for tok in trimmed.split_whitespace() {
-            let clean = tok.trim_end_matches('.');
-            if !clean.is_empty() {
-                words.push(clean.to_ascii_lowercase());
-                if words.len() >= 2 {
-                    return words[0] == "use" && words[1] == "timeline";
-                }
-            }
-        }
-        break;
-    }
-    false
+    matches!(
+        first_two_compact_header_words(source).as_ref(),
+        Some((w0, w1)) if w0 == "use" && w1 == "timeline"
+    )
 }
 
 fn tokenize_manual(
@@ -568,6 +559,12 @@ fn tokenize_manual(
         let ch = index.chars[i];
         if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             i += 1;
+            continue;
+        }
+        if ch == '#' {
+            while i < n && index.chars[i] != '\n' {
+                i += 1;
+            }
             continue;
         }
         if ch == '.' {
@@ -1463,5 +1460,67 @@ mod tests {
             exp.expanded_source
                 .contains("scope timeline_primary_schedule frozen:")
         );
+    }
+
+    #[test]
+    fn w4_manual_comments_and_multiline_inline_comment_headers() {
+        let cat = CompactCatalog::builtin_manuals();
+
+        // 1. `# comment\nuse manual one.` + inline `#` comments inside manual body
+        let manual_with_comments = concat!(
+            "# leading manual comment\n",
+            "use # inline header comment\n",
+            "manual one. # after period\n",
+            "# mid-body comment\n",
+            "show exposed perimeter of adjacent squares # inline operand comment\n",
+            "before and after fold.\n",
+            "show occupied area of adjacent squares before and after fold.\n",
+        );
+        assert!(super::is_compact_source(manual_with_comments));
+        assert!(!super::starts_with_use_timeline(manual_with_comments));
+        let exp_m = expand_compact_bytes(manual_with_comments.as_bytes(), &cat).unwrap();
+        assert_eq!(
+            exp_m.kind,
+            CompactProfileKind::Manual {
+                manual: "one".to_string()
+            }
+        );
+        assert_eq!(
+            exp_m
+                .source_map
+                .get("expanded_ci_sha256")
+                .and_then(|v| v.as_str()),
+            Some("0eb2074c0f28fc4168fedcf8d04173ed8ec4e7267c6262965d7e478fc7e607cd")
+        );
+
+        // 2. `use\nmanual ...` without comments
+        let multiline_manual = concat!(
+            "use\n",
+            "manual one.\n",
+            "show exposed perimeter of adjacent squares before and after fold.\n",
+        );
+        assert!(super::is_compact_source(multiline_manual));
+        assert!(!super::starts_with_use_timeline(multiline_manual));
+        assert!(expand_compact_bytes(multiline_manual.as_bytes(), &cat).is_ok());
+
+        // 3. `use\ntimeline ...` and `use # comment\ntimeline ...`
+        for hdr in ["use\ntimeline", "use # inline comment\ntimeline"] {
+            let tl_src = format!(
+                "{} primary_schedule.\nbind reference ref_clock.\nbind event 1 at due 0 on ref_clock.\nrepeat event 1 every 5 bips.\nobserve ref_clock at 0, 5.\n",
+                hdr
+            );
+            assert!(super::is_compact_source(&tl_src), "hdr={:?}", hdr);
+            assert!(super::starts_with_use_timeline(&tl_src), "hdr={:?}", hdr);
+            let exp_t = expand_compact_bytes(tl_src.as_bytes(), &cat).unwrap();
+            assert_eq!(
+                exp_t.kind,
+                CompactProfileKind::Timeline {
+                    context: "primary_schedule".to_string()
+                }
+            );
+        }
+
+        // Non-compact `.ci` headers (`use\nlexicon core`) remain false
+        assert!(!super::is_compact_source("use # c\nlexicon core\n"));
     }
 }

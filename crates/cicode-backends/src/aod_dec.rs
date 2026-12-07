@@ -405,7 +405,11 @@ fn lower_expr(expr: &Expr) -> String {
         }
         Expr::Tuple(xs) => {
             let a: Vec<String> = xs.iter().map(lower_expr).collect();
-            format!("({})", a.join(", "))
+            if a.len() == 1 {
+                format!("({},)", a[0])
+            } else {
+                format!("({})", a.join(", "))
+            }
         }
         Expr::List(xs) | Expr::Set(xs) => {
             let a: Vec<String> = xs.iter().map(lower_expr).collect();

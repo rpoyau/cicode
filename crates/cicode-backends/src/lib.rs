@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use cicode_core::dag::CiDag;
 use cicode_core::json::JsonValue;
-use cicode_front::ast::ScopeDecl;
+use cicode_front::ast::{BinaryOp, Expr, ScopeDecl, UnaryOp};
 use cicode_front::compact_manual::CompactCatalog;
 use cicode_graph::render::{to_dot, to_mermaid};
 
@@ -175,4 +175,144 @@ pub fn compile_scope_with_context(
         Target::Dot => to_dot(dag),
         Target::DagJson => dag.to_json().to_pretty_string(),
     })
+}
+
+/// Fail-closed signed exact-integer constant evaluator for premise & window extraction.
+pub(crate) fn eval_const_i128_in_scope(
+    expr: &Expr,
+    scope: Option<&ScopeDecl>,
+    depth: usize,
+) -> Result<i128, String> {
+    if depth > 16 {
+        return Err("cyclic constant premise reference".to_string());
+    }
+    match expr {
+        Expr::Int(n) => Ok(*n),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => eval_const_i128_in_scope(operand, scope, depth + 1)?
+            .checked_neg()
+            .ok_or_else(|| "integer constant negation overflow".to_string()),
+        Expr::Binary { op, left, right } => {
+            let l = eval_const_i128_in_scope(left, scope, depth + 1)?;
+            let r = eval_const_i128_in_scope(right, scope, depth + 1)?;
+            match op {
+                BinaryOp::Add => l
+                    .checked_add(r)
+                    .ok_or_else(|| "integer constant addition overflow".to_string()),
+                BinaryOp::Sub => l
+                    .checked_sub(r)
+                    .ok_or_else(|| "integer constant subtraction overflow".to_string()),
+                BinaryOp::Mul => l
+                    .checked_mul(r)
+                    .ok_or_else(|| "integer constant multiplication overflow".to_string()),
+                BinaryOp::Div => {
+                    if r == 0 {
+                        Err("division by zero in integer constant premise".to_string())
+                    } else if l % r != 0 {
+                        Err(format!(
+                            "non-integer rational '{}/{}' in integer constant premise",
+                            l, r
+                        ))
+                    } else {
+                        l.checked_div(r)
+                            .ok_or_else(|| "integer constant division overflow".to_string())
+                    }
+                }
+                _ => Err(format!(
+                    "expected exact integer constant expression, got '{}'",
+                    expr.to_canonical_string()
+                )),
+            }
+        }
+        Expr::Ident(name) => {
+            let sc = scope.ok_or_else(|| format!("unresolved constant identifier '{}'", name))?;
+            let g = sc
+                .givens
+                .iter()
+                .chain(sc.midstream_givens.iter())
+                .find(|g| g.name == *name)
+                .ok_or_else(|| format!("unknown premise '{}'", name))?;
+            let def = g
+                .default_expr
+                .as_ref()
+                .ok_or_else(|| format!("premise '{}' requires a concrete integer value", name))?;
+            eval_const_i128_in_scope(def, scope, depth + 1)
+        }
+        _ => Err(format!(
+            "expected exact integer constant expression, got '{}'",
+            expr.to_canonical_string()
+        )),
+    }
+}
+
+pub(crate) fn eval_const_window_in_scope(
+    expr: &Expr,
+    scope: Option<&ScopeDecl>,
+    depth: usize,
+) -> Result<(i128, i128), String> {
+    if depth > 16 {
+        return Err("cyclic window premise reference".to_string());
+    }
+    match expr {
+        Expr::Window { start, end } => {
+            let lo = eval_const_i128_in_scope(start, scope, depth + 1)?;
+            let hi = eval_const_i128_in_scope(end, scope, depth + 1)?;
+            Ok((lo, hi))
+        }
+        Expr::Ident(name) => {
+            let sc = scope.ok_or_else(|| format!("unknown window premise '{}'", name))?;
+            let g = sc
+                .givens
+                .iter()
+                .chain(sc.midstream_givens.iter())
+                .find(|g| g.name == *name)
+                .ok_or_else(|| format!("unknown window premise '{}'", name))?;
+            let def = g.default_expr.as_ref().ok_or_else(|| {
+                format!(
+                    "window premise '{}' requires concrete (lo, hi] bounds",
+                    name
+                )
+            })?;
+            eval_const_window_in_scope(def, scope, depth + 1)
+        }
+        _ => Err(format!(
+            "expected half-open window literal (lo, hi], got '{}'",
+            expr.to_canonical_string()
+        )),
+    }
+}
+
+pub(crate) fn eval_const_int_list_in_scope(
+    expr: &Expr,
+    scope: Option<&ScopeDecl>,
+    depth: usize,
+) -> Result<Vec<i128>, String> {
+    if depth > 16 {
+        return Err("cyclic list premise reference".to_string());
+    }
+    match expr {
+        Expr::List(xs) => xs
+            .iter()
+            .map(|x| eval_const_i128_in_scope(x, scope, depth + 1))
+            .collect(),
+        Expr::Ident(name) => {
+            let sc = scope.ok_or_else(|| format!("unknown list premise '{}'", name))?;
+            let g = sc
+                .givens
+                .iter()
+                .chain(sc.midstream_givens.iter())
+                .find(|g| g.name == *name)
+                .ok_or_else(|| format!("unknown list premise '{}'", name))?;
+            let def = g.default_expr.as_ref().ok_or_else(|| {
+                format!("list premise '{}' requires concrete [...] elements", name)
+            })?;
+            eval_const_int_list_in_scope(def, scope, depth + 1)
+        }
+        _ => Err(format!(
+            "expected integer list literal, got '{}'",
+            expr.to_canonical_string()
+        )),
+    }
 }

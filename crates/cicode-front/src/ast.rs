@@ -364,6 +364,14 @@ pub enum Expr {
     },
 }
 
+pub fn escape_ci_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
 impl Expr {
     pub fn to_canonical_string(&self) -> String {
         match self {
@@ -376,21 +384,13 @@ impl Expr {
             Self::ScopeB0 => "B_0".to_string(),
             Self::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             Self::Int(n) => n.to_string(),
-            Self::Str(s) => format!(
-                "\"{}\"",
-                s.replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('\n', "\\n")
-                    .replace('\r', "\\r")
-                    .replace('\t', "\\t")
-            ),
+            Self::Str(s) => format!("\"{}\"", escape_ci_str(s)),
             Self::Ident(name) => name.clone(),
             Self::Field { base, field } => {
                 let b = match base.as_ref() {
-                    Self::Binary { .. } | Self::Unary { .. } => {
+                    Self::Binary { .. } | Self::Unary { .. } | Self::Int(_) | Self::Vertex0000 => {
                         format!("({})", base.to_canonical_string())
                     }
-                    Self::Int(n) if *n < 0 => format!("({})", base.to_canonical_string()),
                     _ => base.to_canonical_string(),
                 };
                 format!("{}.{}", b, field)
@@ -401,7 +401,11 @@ impl Expr {
             }
             Self::Tuple(items) => {
                 let joined: Vec<String> = items.iter().map(Expr::to_canonical_string).collect();
-                format!("({})", joined.join(", "))
+                if joined.len() == 1 {
+                    format!("({},)", joined[0])
+                } else {
+                    format!("({})", joined.join(", "))
+                }
             }
             Self::List(items) => {
                 let joined: Vec<String> = items.iter().map(Expr::to_canonical_string).collect();

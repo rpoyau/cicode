@@ -642,6 +642,10 @@ fn exec_action(
                         | RuntimeValue::Ratio(_)
                         | RuntimeValue::Bool(_)
                         | RuntimeValue::Str(_)
+                        | RuntimeValue::Tuple(_)
+                        | RuntimeValue::List(_)
+                        | RuntimeValue::Set(_)
+                        | RuntimeValue::Window(_, _)
                 ) {
                     for b in &cl.yields {
                         let val = opts
