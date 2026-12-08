@@ -440,16 +440,21 @@ fn execute_scope(
     if hold_code.is_none() {
         for (fexpr, _) in &scope.falsifiers {
             check_expr_no_out_of_scope_locals(fexpr, &env, &out_of_scope_loop_locals)?;
-            if eval_expr_checked_or_symbolic(
+            match eval_expr_checked_or_symbolic(
                 fexpr,
                 &env,
                 &synthetic_bindings,
                 &all_scope_yielded_vars,
-            )? == Some(RuntimeValue::Bool(true))
-            {
-                hold_code = Some("HOLD_FALSIFIER_TRIGGERED".to_string());
-                hold_payload = Some(RuntimeValue::Str(fexpr.to_canonical_string()));
-                break;
+            )? {
+                Some(RuntimeValue::Bool(true)) => {
+                    hold_code = Some("HOLD_FALSIFIER_TRIGGERED".to_string());
+                    hold_payload = Some(RuntimeValue::Str(fexpr.to_canonical_string()));
+                    break;
+                }
+                Some(RuntimeValue::Bool(false)) | None => {}
+                Some(_) => {
+                    return Err("falsify when condition must evaluate to boolean".to_string());
+                }
             }
         }
     }
@@ -596,14 +601,18 @@ fn exec_stmts(
                 let mut matched = false;
                 for (cond, body, _) in branches {
                     check_expr_no_out_of_scope_locals(cond, env, out_of_scope_loop_locals)?;
-                    let cond_true = eval_expr_checked_or_symbolic(
+                    let cond_true = match eval_expr_checked_or_symbolic(
                         cond,
                         env,
                         synthetic_bindings,
                         all_scope_yielded_vars,
-                    )?
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                    )? {
+                        Some(RuntimeValue::Bool(b)) => b,
+                        None => false,
+                        Some(_) => {
+                            return Err("when condition must evaluate to boolean".to_string());
+                        }
+                    };
                     if cond_true {
                         exec_stmts(
                             body,
@@ -1204,23 +1213,35 @@ fn exec_action(
     // Handle Gate assertions (`verify` / `require`).
     if cl.verb == "verify" || cl.verb == "require" {
         if let Some(dobj) = &cl.direct_object {
-            if let Some(v) = &dobj_val {
-                if *v == RuntimeValue::Bool(false) {
-                    if let Some((_, Some(carry_expr))) = &cl.otherwise_hold {
-                        let _ = eval_expr_checked_or_symbolic(
-                            carry_expr,
-                            env,
-                            synthetic_bindings,
-                            all_scope_yielded_vars,
-                        )?;
+            let is_payload_forwarding = (!cl.yields.is_empty()
+                || (!cl.prepositions.is_empty()
+                    && matches!(dobj, Expr::Ident(id) if synthetic_bindings.contains(id))))
+                && matches!(dobj, Expr::Ident(_))
+                && matches!(dobj_val, Some(RuntimeValue::Record(_)));
+            if !is_payload_forwarding {
+                match &dobj_val {
+                    Some(RuntimeValue::Bool(true)) | None => {}
+                    Some(RuntimeValue::Bool(false)) => {
+                        if let Some((_, Some(carry_expr))) = &cl.otherwise_hold {
+                            let _ = eval_expr_checked_or_symbolic(
+                                carry_expr,
+                                env,
+                                synthetic_bindings,
+                                all_scope_yielded_vars,
+                            )?;
+                        }
+                        let code = cl
+                            .otherwise_hold
+                            .as_ref()
+                            .map(|(c, _)| c.clone())
+                            .unwrap_or_else(|| "HOLD_ASSERTION_FAILED".to_string());
+                        *step_hold =
+                            Some((code, Some(RuntimeValue::Str(dobj.to_canonical_string()))));
+                        return Ok(());
                     }
-                    let code = cl
-                        .otherwise_hold
-                        .as_ref()
-                        .map(|(c, _)| c.clone())
-                        .unwrap_or_else(|| "HOLD_ASSERTION_FAILED".to_string());
-                    *step_hold = Some((code, Some(RuntimeValue::Str(dobj.to_canonical_string()))));
-                    return Ok(());
+                    Some(_) => {
+                        return Err("verify/require predicate must evaluate to boolean".to_string());
+                    }
                 }
             }
         }
@@ -1953,14 +1974,32 @@ fn eval_expr_inner(
             let bval = eval_expr_inner(base, env, synthetic_bindings, all_scope_yielded_vars)?;
             match bval {
                 RuntimeValue::Record(map) => {
-                    Ok(map.get(field).cloned().unwrap_or(RuntimeValue::Null))
+                    if let Some(v) = map.get(field) {
+                        Ok(v.clone())
+                    } else if expr_mentions_any(base, synthetic_bindings) {
+                        Err(EvalError::Symbolic(format!(
+                            "symbolic placeholder record lacks field '{}'",
+                            field
+                        )))
+                    } else {
+                        Ok(RuntimeValue::Null)
+                    }
                 }
                 RuntimeValue::Window(u, v) => match field.as_str() {
                     "start" => Ok(RuntimeValue::Int(u)),
                     "end" => Ok(RuntimeValue::Int(v)),
                     _ => Ok(RuntimeValue::Null),
                 },
-                _ => Ok(RuntimeValue::Null),
+                _ => {
+                    if expr_mentions_any(base, synthetic_bindings) {
+                        Err(EvalError::Symbolic(format!(
+                            "symbolic placeholder lacks field '{}'",
+                            field
+                        )))
+                    } else {
+                        Ok(RuntimeValue::Null)
+                    }
+                }
             }
         }
         Expr::Call { callee, args } => {
@@ -2091,10 +2130,63 @@ fn eval_expr_inner(
                         ))
                     }
                 }
-                UnaryOp::Not => Ok(RuntimeValue::Bool(!v.as_bool().unwrap_or(false))),
+                UnaryOp::Not => match v.as_bool() {
+                    Some(b) => Ok(RuntimeValue::Bool(!b)),
+                    None => Err(classify_type_mismatch(
+                        operand,
+                        synthetic_bindings,
+                        "logical 'not' requires boolean operand",
+                    )),
+                },
             }
         }
         Expr::Binary { op, left, right } => {
+            if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                return match eval_expr_inner(left, env, synthetic_bindings, all_scope_yielded_vars)
+                {
+                    Err(EvalError::Hard(e)) => Err(EvalError::Hard(e)),
+                    Ok(lv) => {
+                        let lb = lv.as_bool().ok_or_else(|| {
+                            classify_type_mismatch(
+                                left,
+                                synthetic_bindings,
+                                "logical operator requires boolean lhs",
+                            )
+                        })?;
+                        if *op == BinaryOp::Or && lb {
+                            return Ok(RuntimeValue::Bool(true));
+                        }
+                        if *op == BinaryOp::And && !lb {
+                            return Ok(RuntimeValue::Bool(false));
+                        }
+                        let rv = eval_expr_inner(
+                            right,
+                            env,
+                            synthetic_bindings,
+                            all_scope_yielded_vars,
+                        )?;
+                        let rb = rv.as_bool().ok_or_else(|| {
+                            classify_type_mismatch(
+                                right,
+                                synthetic_bindings,
+                                "logical operator requires boolean rhs",
+                            )
+                        })?;
+                        Ok(RuntimeValue::Bool(rb))
+                    }
+                    Err(EvalError::Symbolic(se)) => {
+                        match eval_expr_inner(
+                            right,
+                            env,
+                            synthetic_bindings,
+                            all_scope_yielded_vars,
+                        ) {
+                            Err(EvalError::Hard(he)) => Err(EvalError::Hard(he)),
+                            _ => Err(EvalError::Symbolic(se)),
+                        }
+                    }
+                };
+            }
             let l_res = eval_expr_inner(left, env, synthetic_bindings, all_scope_yielded_vars);
             let r_res = eval_expr_inner(right, env, synthetic_bindings, all_scope_yielded_vars);
             let (l, r) = match (l_res, r_res) {
@@ -2123,12 +2215,7 @@ fn eval_expr_inner(
             match op {
                 BinaryOp::Eq => Ok(RuntimeValue::Bool(l == r)),
                 BinaryOp::NotEq => Ok(RuntimeValue::Bool(l != r)),
-                BinaryOp::And => Ok(RuntimeValue::Bool(
-                    l.as_bool().unwrap_or(false) && r.as_bool().unwrap_or(false),
-                )),
-                BinaryOp::Or => Ok(RuntimeValue::Bool(
-                    l.as_bool().unwrap_or(false) || r.as_bool().unwrap_or(false),
-                )),
+                BinaryOp::And | BinaryOp::Or => unreachable!(),
                 BinaryOp::In => {
                     let found = match r {
                         RuntimeValue::Set(xs) | RuntimeValue::List(xs) => xs.contains(&l),

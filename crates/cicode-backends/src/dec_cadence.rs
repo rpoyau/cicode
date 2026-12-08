@@ -365,7 +365,7 @@ pub fn emit_dec_cadence(
                             for b in &cl.yields {
                                 domain_env
                                     .vars
-                                    .insert(b.name.clone(), DomainPureVal::Num("1".to_string()));
+                                    .insert(b.name.clone(), DomainPureVal::Bool("1".to_string()));
                             }
                         } else if matches!(cl.verb.as_str(), "derive" | "compute") {
                             lower_pure_derive_clause_in_domain(cl, &mut domain_env, "dec-cadence")?;
@@ -656,7 +656,7 @@ pub fn emit_dec_timeline(dag: &CiDag, scope: &ScopeDecl) -> Result<String, Strin
                             for b in &cl.yields {
                                 domain_env
                                     .vars
-                                    .insert(b.name.clone(), DomainPureVal::Num("1".to_string()));
+                                    .insert(b.name.clone(), DomainPureVal::Bool("1".to_string()));
                             }
                         } else if matches!(cl.verb.as_str(), "derive" | "compute") {
                             lower_pure_derive_clause_in_domain(

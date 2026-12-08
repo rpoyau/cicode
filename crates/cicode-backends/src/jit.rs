@@ -325,6 +325,18 @@ dec _cicode_parse_cli_arg(s: [num], is_int: num) -> num:
     )
 ";
 
+const DEC_CLI_BOOL_PARSER_HELPERS: &str = "\
+dec _cicode_parse_cli_bool(s: [num]) -> num:
+    assert s == \"true\" or s == \"false\"
+    select(s == \"true\", 1, 0)
+";
+
+const DEC_WINDOW_HELPER: &str = "\
+dec __cicode_mk_window(lo: num, hi: num) -> [num]:
+    assert den_part(lo) == 1 and den_part(hi) == 1 and lo <= hi
+    [lo, hi]
+";
+
 const DEC_NUM_LIST_FMT_HELPERS: &str = "\
 dec __cicode_fmt_num_list_loop(xs: [num], idx: num, n: num, acc: [num]) -> [num]:
     select(
@@ -359,6 +371,27 @@ dec __cicode_fmt_num_list_2d(xss: [[num]]) -> [num]:
     __cicode_fmt_num_list_2d_loop(xss, 0, len(xss), \"[\")
 ";
 
+fn is_bool_premise_noun(nt: &str) -> bool {
+    matches!(nt, "bool" | "boolean" | "predicate" | "verdict")
+}
+
+fn is_strict_num_premise_noun(nt: &str) -> bool {
+    matches!(
+        nt,
+        "int"
+            | "integer"
+            | "count"
+            | "lineage"
+            | "event"
+            | "num"
+            | "rational"
+            | "fraction"
+            | "ratio"
+            | "threshold"
+            | "score"
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PureSeqKind {
     List,
@@ -369,6 +402,10 @@ enum PureSeqKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PureDecType {
     Num,
+    Bool,
+    Hinge0H,
+    Dwell0D,
+    Vertex0000,
     Text,
     Window,
     EmptyList(PureSeqKind),
@@ -378,12 +415,12 @@ enum PureDecType {
 impl PureDecType {
     fn dec_type_str(&self) -> Result<&'static str, String> {
         match self {
-            Self::Num => Ok("num"),
+            Self::Num | Self::Bool | Self::Hinge0H | Self::Dwell0D | Self::Vertex0000 => Ok("num"),
             Self::Text | Self::Window | Self::EmptyList(_) => Ok("[num]"),
             Self::List(_, inner) => match inner.as_ref() {
-                Self::Num => Ok("[num]"),
+                Self::Num | Self::Bool => Ok("[num]"),
                 Self::EmptyList(_) => Ok("[[num]]"),
-                Self::List(_, sub) if **sub == Self::Num => Ok("[[num]]"),
+                Self::List(_, sub) if matches!(**sub, Self::Num | Self::Bool) => Ok("[[num]]"),
                 _ => Err(
                     "nested sequence depth > 2 is unsupported in pure-num dec-pure lowering"
                         .to_string(),
@@ -392,19 +429,23 @@ impl PureDecType {
         }
     }
 
-    fn is_1d_num_seq(&self) -> bool {
+    fn is_non_numeric_onto(&self) -> bool {
+        matches!(self, Self::Hinge0H | Self::Dwell0D | Self::Vertex0000)
+    }
+
+    fn is_1d_scalar_seq(&self) -> bool {
         match self {
             Self::EmptyList(_) => true,
-            Self::List(_, inner) => **inner == Self::Num,
+            Self::List(_, inner) => matches!(**inner, Self::Num | Self::Bool),
             _ => false,
         }
     }
 
-    fn is_2d_num_seq(&self) -> bool {
+    fn is_2d_scalar_seq(&self) -> bool {
         match self {
             Self::List(_, inner) => match inner.as_ref() {
                 Self::EmptyList(_) => true,
-                Self::List(_, sub) => **sub == Self::Num,
+                Self::List(_, sub) => matches!(**sub, Self::Num | Self::Bool),
                 _ => false,
             },
             _ => false,
@@ -422,17 +463,18 @@ impl PureDecType {
 fn unify_seq_elem_pair(a: &PureDecType, b: &PureDecType) -> Option<PureDecType> {
     match (a, b) {
         (PureDecType::Num, PureDecType::Num) => Some(PureDecType::Num),
+        (PureDecType::Bool, PureDecType::Bool) => Some(PureDecType::Bool),
         (PureDecType::EmptyList(ka), PureDecType::EmptyList(_)) => {
             Some(PureDecType::EmptyList(*ka))
         }
         (PureDecType::EmptyList(_), PureDecType::List(kb, inner))
         | (PureDecType::List(kb, inner), PureDecType::EmptyList(_))
-            if **inner == PureDecType::Num =>
+            if matches!(**inner, PureDecType::Num | PureDecType::Bool) =>
         {
             Some(PureDecType::List(*kb, inner.clone()))
         }
         (PureDecType::List(ka, ia), PureDecType::List(_, ib))
-            if **ia == PureDecType::Num && **ib == PureDecType::Num =>
+            if ia == ib && matches!(**ia, PureDecType::Num | PureDecType::Bool) =>
         {
             Some(PureDecType::List(*ka, ia.clone()))
         }
@@ -450,7 +492,7 @@ fn unify_branch_var_types(a: &PureDecType, b: &PureDecType) -> Option<PureDecTyp
         }
         (PureDecType::EmptyList(ka), PureDecType::List(kb, inner))
         | (PureDecType::List(kb, inner), PureDecType::EmptyList(ka))
-            if ka == kb && **inner == PureDecType::Num =>
+            if ka == kb && matches!(**inner, PureDecType::Num | PureDecType::Bool) =>
         {
             Some(PureDecType::List(*kb, inner.clone()))
         }
@@ -458,7 +500,7 @@ fn unify_branch_var_types(a: &PureDecType, b: &PureDecType) -> Option<PureDecTyp
             match (ia.as_ref(), ib.as_ref()) {
                 (PureDecType::EmptyList(_), PureDecType::List(sk, sub))
                 | (PureDecType::List(sk, sub), PureDecType::EmptyList(_))
-                    if **sub == PureDecType::Num =>
+                    if matches!(**sub, PureDecType::Num | PureDecType::Bool) =>
                 {
                     Some(PureDecType::List(
                         *ka,
@@ -466,7 +508,7 @@ fn unify_branch_var_types(a: &PureDecType, b: &PureDecType) -> Option<PureDecTyp
                     ))
                 }
                 (PureDecType::List(ska, sa), PureDecType::List(_, sb))
-                    if **sa == PureDecType::Num && **sb == PureDecType::Num =>
+                    if sa == sb && matches!(**sa, PureDecType::Num | PureDecType::Bool) =>
                 {
                     Some(PureDecType::List(
                         *ka,
@@ -498,7 +540,7 @@ fn format_typed_let_line(
 ) -> Result<String, String> {
     if matches!(ty, PureDecType::EmptyList(_)) && expr_dec == "[]" {
         Ok(format!("    let {}: [num] = []", var_name))
-    } else if ty.is_2d_num_seq() {
+    } else if ty.is_2d_scalar_seq() {
         Ok(format!("    let {}: [[num]] = {}", var_name, expr_dec))
     } else {
         let _ = ty.dec_type_str()?;
@@ -512,7 +554,9 @@ fn emit_diverging_dummy_expr(
     counter: &mut usize,
 ) -> Result<String, String> {
     match ty {
-        PureDecType::Num => Ok("0".to_string()),
+        PureDecType::Num | PureDecType::Bool | PureDecType::Vertex0000 => Ok("0".to_string()),
+        PureDecType::Hinge0H => Ok("0_H".to_string()),
+        PureDecType::Dwell0D => Ok("0_D".to_string()),
         PureDecType::Text => Ok("\"\"".to_string()),
         PureDecType::Window | PureDecType::EmptyList(_) | PureDecType::List(_, _) => {
             let dec_ty = ty.dec_type_str()?;
@@ -543,6 +587,7 @@ struct PureLoweringCtx {
     helper_fns: Vec<String>,
     helper_counter: usize,
     adapter_syms: BTreeSet<String>,
+    needs_window_helper: bool,
 }
 
 /// Lowers a converged pure-`num` `ScopeDecl` into a directly executable D.E.C. unit (`dec main() -> ():`).
@@ -563,10 +608,13 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
         helper_fns: Vec::new(),
         helper_counter: 0,
         adapter_syms: BTreeSet::new(),
+        needs_window_helper: false,
     };
     let mut main_lines: Vec<String> = Vec::new();
     let mut var_types: BTreeMap<String, PureDecType> = BTreeMap::new();
     let mut cli_arg_slot: usize = 1;
+    let mut needs_num_cli_helper = false;
+    let mut needs_bool_cli_helper = false;
 
     // 1. Lower `given` premises (supporting `adapter_entry = "local::<mod>::<fn>"` and CLI `-- <args>` overrides).
     for g in &scope.givens {
@@ -595,28 +643,47 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
 
         check_valid_dec_binding_name(&g.name)?;
 
+        let is_bool_noun = is_bool_premise_noun(&g.noun_type);
         let is_int_type = matches!(
             g.noun_type.as_str(),
             "int" | "integer" | "count" | "lineage" | "event"
         );
-        let is_num_cli_type = is_int_type
-            || matches!(
-                g.noun_type.as_str(),
-                "num" | "rational" | "fraction" | "ratio" | "value" | "threshold" | "score"
-            );
+        let is_strict_num_noun = is_strict_num_premise_noun(&g.noun_type);
+        let is_num_cli_type = is_strict_num_noun || g.noun_type == "value";
         let is_int_flag = if is_int_type { 1 } else { 0 };
 
         match &g.default_expr {
             Some(def_expr) => {
-                let (def_dec, def_ty) =
-                    lower_typed_pure_expr(def_expr, &var_types, &ctx.adapter_syms)?;
-                if def_ty == PureDecType::Num
-                    && is_num_cli_type
-                    && !matches!(def_expr, Expr::Bool(_))
-                {
+                let (def_dec, def_ty) = lower_typed_pure_expr(
+                    def_expr,
+                    &var_types,
+                    &ctx.adapter_syms,
+                    &mut ctx.needs_window_helper,
+                )?;
+                if is_bool_noun && def_ty != PureDecType::Bool {
+                    return Err(format!(
+                        "line {}: boolean premise '{}' ('{}') requires a boolean default expression in dec-pure lowering",
+                        g.line, g.name, g.noun_type
+                    ));
+                }
+                if is_strict_num_noun && def_ty != PureDecType::Num {
+                    return Err(format!(
+                        "line {}: numeric premise '{}' ('{}') requires an exact numeric default expression in dec-pure lowering",
+                        g.line, g.name, g.noun_type
+                    ));
+                }
+                if def_ty == PureDecType::Num && is_num_cli_type {
+                    needs_num_cli_helper = true;
                     main_lines.push(format!(
                         "    let {} = select(len(__cicode_cli) > {}, _cicode_parse_cli_arg(__cicode_cli[{}], {}), {})",
                         g.name, cli_arg_slot, cli_arg_slot, is_int_flag, def_dec
+                    ));
+                    cli_arg_slot += 1;
+                } else if def_ty == PureDecType::Bool && (is_bool_noun || g.noun_type == "value") {
+                    needs_bool_cli_helper = true;
+                    main_lines.push(format!(
+                        "    let {} = select(len(__cicode_cli) > {}, _cicode_parse_cli_bool(__cicode_cli[{}]), {})",
+                        g.name, cli_arg_slot, cli_arg_slot, def_dec
                     ));
                     cli_arg_slot += 1;
                 } else {
@@ -625,13 +692,25 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
                 var_types.insert(g.name.clone(), def_ty);
             }
             None => {
-                main_lines.push(format!("    assert len(__cicode_cli) > {}", cli_arg_slot));
-                main_lines.push(format!(
-                    "    let {} = _cicode_parse_cli_arg(__cicode_cli[{}], {})",
-                    g.name, cli_arg_slot, is_int_flag
-                ));
-                cli_arg_slot += 1;
-                var_types.insert(g.name.clone(), PureDecType::Num);
+                if is_bool_noun {
+                    needs_bool_cli_helper = true;
+                    main_lines.push(format!("    assert len(__cicode_cli) > {}", cli_arg_slot));
+                    main_lines.push(format!(
+                        "    let {} = _cicode_parse_cli_bool(__cicode_cli[{}])",
+                        g.name, cli_arg_slot
+                    ));
+                    cli_arg_slot += 1;
+                    var_types.insert(g.name.clone(), PureDecType::Bool);
+                } else {
+                    needs_num_cli_helper = true;
+                    main_lines.push(format!("    assert len(__cicode_cli) > {}", cli_arg_slot));
+                    main_lines.push(format!(
+                        "    let {} = _cicode_parse_cli_arg(__cicode_cli[{}], {})",
+                        g.name, cli_arg_slot, is_int_flag
+                    ));
+                    cli_arg_slot += 1;
+                    var_types.insert(g.name.clone(), PureDecType::Num);
+                }
             }
         }
     }
@@ -641,13 +720,18 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
         lower_pure_step_stmts(&st.body, &mut main_lines, &mut var_types, &mut ctx)?;
     }
 
-    // 3. Lower `falsify when:` guards (requiring boolean/numeric indicator conditions).
+    // 3. Lower `falsify when:` guards (requiring boolean conditions).
     for (fexpr, line) in &scope.falsifiers {
-        let (lowered, fty) = lower_typed_pure_expr(fexpr, &var_types, &ctx.adapter_syms)
-            .map_err(|e| format!("line {}: {}", line, e))?;
-        if fty != PureDecType::Num {
+        let (lowered, fty) = lower_typed_pure_expr(
+            fexpr,
+            &var_types,
+            &ctx.adapter_syms,
+            &mut ctx.needs_window_helper,
+        )
+        .map_err(|e| format!("line {}: {}", line, e))?;
+        if fty != PureDecType::Bool {
             return Err(format!(
-                "line {}: 'falsify when' condition must be boolean/numeric in dec-pure lowering",
+                "line {}: 'falsify when' condition must be boolean in dec-pure lowering",
                 line
             ));
         }
@@ -658,8 +742,13 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     let mut needs_list_fmt = false;
     let mut needs_list_2d_fmt = false;
     for (idx, (e, line)) in scope.emits.iter().enumerate() {
-        let (lowered, ety) = lower_typed_pure_expr(e, &var_types, &ctx.adapter_syms)
-            .map_err(|err| format!("line {}: {}", line, err))?;
+        let (lowered, ety) = lower_typed_pure_expr(
+            e,
+            &var_types,
+            &ctx.adapter_syms,
+            &mut ctx.needs_window_helper,
+        )
+        .map_err(|err| format!("line {}: {}", line, err))?;
         let is_literal_empty_seq =
             matches!(e, Expr::List(xs) | Expr::Tuple(xs) | Expr::Set(xs) if xs.is_empty());
 
@@ -674,14 +763,14 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
                 idx + 1,
                 lowered
             ));
-        } else if ety == PureDecType::Window || ety.is_1d_num_seq() {
+        } else if ety == PureDecType::Window || ety.is_1d_scalar_seq() {
             needs_list_fmt = true;
             main_lines.push(format!(
                 "    let __cicode_emit_{} = write_stdout(concat(__cicode_fmt_num_list({}), \"\\n\"))",
                 idx + 1,
                 lowered
             ));
-        } else if ety.is_2d_num_seq() {
+        } else if ety.is_2d_scalar_seq() {
             needs_list_fmt = true;
             needs_list_2d_fmt = true;
             let val_var = format!("__cicode_emit_val_{}", idx + 1);
@@ -690,6 +779,26 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
                 "    let __cicode_emit_{} = write_stdout(concat(__cicode_fmt_num_list_2d({}), \"\\n\"))",
                 idx + 1,
                 val_var
+            ));
+        } else if ety == PureDecType::Vertex0000 {
+            main_lines.push(format!(
+                "    let __cicode_emit_val_{} = {}",
+                idx + 1,
+                lowered
+            ));
+            main_lines.push(format!(
+                "    let __cicode_emit_{} = write_stdout(\"0000\\n\")",
+                idx + 1
+            ));
+        } else if ety == PureDecType::Dwell0D {
+            main_lines.push(format!(
+                "    let __cicode_emit_val_{} = {}",
+                idx + 1,
+                lowered
+            ));
+            main_lines.push(format!(
+                "    let __cicode_emit_{} = write_stdout(\"0_D\\n\")",
+                idx + 1
             ));
         } else {
             main_lines.push(format!(
@@ -713,8 +822,16 @@ pub fn emit_dec_pure(dag: &CiDag, scope: &ScopeDecl) -> Result<String, String> {
     }
     header.push('\n');
 
-    if cli_arg_slot > 1 {
+    if needs_num_cli_helper {
         header.push_str(DEC_CLI_ARG_PARSER_HELPERS);
+        header.push('\n');
+    }
+    if needs_bool_cli_helper {
+        header.push_str(DEC_CLI_BOOL_PARSER_HELPERS);
+        header.push('\n');
+    }
+    if ctx.needs_window_helper {
+        header.push_str(DEC_WINDOW_HELPER);
         header.push('\n');
     }
     if needs_list_fmt {
@@ -881,15 +998,20 @@ fn lower_pure_step_stmts(
                     check_valid_dec_binding_name(v)?;
                 }
 
-                // 2. Lower all branch conditions (requiring boolean/numeric indicators) & prepare branch bodies.
+                // 2. Lower all branch conditions (requiring boolean expressions) & prepare branch bodies.
                 let mut cond_strs = Vec::with_capacity(branches.len());
                 let mut prepped_branches = Vec::with_capacity(branches.len());
                 for (cond, body, bline) in branches {
-                    let (cs, cty) = lower_typed_pure_expr(cond, var_types, &ctx.adapter_syms)
-                        .map_err(|e| format!("line {}: {}", bline, e))?;
-                    if cty != PureDecType::Num {
+                    let (cs, cty) = lower_typed_pure_expr(
+                        cond,
+                        var_types,
+                        &ctx.adapter_syms,
+                        &mut ctx.needs_window_helper,
+                    )
+                    .map_err(|e| format!("line {}: {}", bline, e))?;
+                    if cty != PureDecType::Bool {
                         return Err(format!(
-                            "line {}: 'when' condition must be boolean/numeric in dec-pure lowering",
+                            "line {}: 'when' condition must be boolean in dec-pure lowering",
                             bline
                         ));
                     }
@@ -1028,6 +1150,7 @@ fn lower_pure_step_stmts(
                 }
             }
             Stmt::ForEach {
+                noun_type,
                 var,
                 bounded,
                 iter,
@@ -1103,14 +1226,46 @@ fn lower_pure_step_stmts(
                     }
                 }
 
-                let (iter_dec, iter_ty) =
-                    lower_typed_pure_expr(iter, var_types, &ctx.adapter_syms)?;
-                if !iter_ty.is_1d_num_seq() {
+                let (iter_dec, iter_ty) = lower_typed_pure_expr(
+                    iter,
+                    var_types,
+                    &ctx.adapter_syms,
+                    &mut ctx.needs_window_helper,
+                )?;
+                if !iter_ty.is_1d_scalar_seq() {
                     return Err(format!(
-                        "line {}: 'for each' iterable must be a 1D exact numeric sequence in dec-pure lowering",
+                        "line {}: 'for each' iterable must be a homogeneous 1D exact numeric or boolean sequence in dec-pure lowering",
                         line
                     ));
                 }
+                let elem_ty = match &iter_ty {
+                    PureDecType::List(_, inner) if **inner == PureDecType::Bool => {
+                        if noun_type.as_deref().is_some_and(is_strict_num_premise_noun) {
+                            return Err(format!(
+                                "line {}: 'for each' numeric loop variable '{}' cannot iterate over boolean sequence in dec-pure lowering",
+                                line, var
+                            ));
+                        }
+                        PureDecType::Bool
+                    }
+                    PureDecType::List(_, inner) if **inner == PureDecType::Num => {
+                        if noun_type.as_deref().is_some_and(is_bool_premise_noun) {
+                            return Err(format!(
+                                "line {}: 'for each' boolean loop variable '{}' cannot iterate over numeric sequence in dec-pure lowering",
+                                line, var
+                            ));
+                        }
+                        PureDecType::Num
+                    }
+                    PureDecType::EmptyList(_) => {
+                        if noun_type.as_deref().is_some_and(is_bool_premise_noun) {
+                            PureDecType::Bool
+                        } else {
+                            PureDecType::Num
+                        }
+                    }
+                    _ => unreachable!(),
+                };
 
                 ctx.helper_counter += 1;
                 let loop_id = ctx.helper_counter;
@@ -1135,19 +1290,23 @@ fn lower_pure_step_stmts(
                     }
                 }
 
-                let pre_bound = user_target_var
+                let pre_bound_ty = user_target_var
                     .as_ref()
-                    .is_some_and(|utv| var_types.contains_key(utv));
-                if let Some(utv) = &user_target_var {
-                    if let Some(existing_ty) = var_types.get(utv) {
-                        if *existing_ty != PureDecType::Num {
+                    .and_then(|utv| var_types.get(utv).cloned());
+                let pre_bound = pre_bound_ty.is_some();
+                let expected_acc_ty = match &pre_bound_ty {
+                    Some(existing_ty) => {
+                        if !matches!(existing_ty, PureDecType::Num | PureDecType::Bool) {
                             return Err(format!(
-                                "line {}: 'for each' accumulator '{}' must be numeric in dec-pure lowering",
-                                line, utv
+                                "line {}: 'for each' accumulator '{}' must be exact numeric or boolean in dec-pure lowering",
+                                line,
+                                user_target_var.as_deref().unwrap_or_default()
                             ));
                         }
+                        existing_ty.clone()
                     }
-                }
+                    None => PureDecType::Num,
+                };
                 let explicit_acc_mode = pre_bound;
 
                 if let Some(utv) = &user_target_var {
@@ -1161,12 +1320,12 @@ fn lower_pure_step_stmts(
 
                 let mut step_vars: BTreeMap<String, PureDecType> =
                     extra_vars.iter().cloned().collect();
-                step_vars.insert(var.clone(), PureDecType::Num);
+                step_vars.insert(var.clone(), elem_ty);
                 let mut step_lines = vec![format!("    let {} = __cicode_xs[__cicode_idx]", var)];
                 if let Some(utv) = &user_target_var {
                     if explicit_acc_mode {
                         step_lines.push(format!("    let {} = __cicode_acc", utv));
-                        step_vars.insert(utv.clone(), PureDecType::Num);
+                        step_vars.insert(utv.clone(), expected_acc_ty.clone());
                     }
                 }
 
@@ -1180,9 +1339,9 @@ fn lower_pure_step_stmts(
                                 line, utv
                             ));
                         };
-                        if *acc_ty != PureDecType::Num {
+                        if *acc_ty != expected_acc_ty {
                             return Err(format!(
-                                "line {}: 'for each' body accumulator '{}' must evaluate to exact num in dec-pure",
+                                "line {}: 'for each' body accumulator '{}' has incompatible type in dec-pure",
                                 line, utv
                             ));
                         }
@@ -1252,7 +1411,7 @@ fn lower_pure_step_stmts(
                     call_args.join(", ")
                 ));
                 if user_target_var.is_some() {
-                    var_types.insert(target_var, PureDecType::Num);
+                    var_types.insert(target_var, expected_acc_ty);
                 }
             }
             Stmt::Hold { code, .. } => {
@@ -1295,11 +1454,16 @@ fn lower_pure_clause(
                 cl.line, cl.verb
             )
         })?;
-        let (cond, cty) = lower_typed_pure_expr(obj, var_types, &ctx.adapter_syms)
-            .map_err(|e| format!("line {}: {}", cl.line, e))?;
-        if cty != PureDecType::Num {
+        let (cond, cty) = lower_typed_pure_expr(
+            obj,
+            var_types,
+            &ctx.adapter_syms,
+            &mut ctx.needs_window_helper,
+        )
+        .map_err(|e| format!("line {}: {}", cl.line, e))?;
+        if cty != PureDecType::Bool {
             return Err(format!(
-                "line {}: gate '{}' condition must be boolean/numeric in dec-pure lowering",
+                "line {}: gate '{}' condition must be boolean in dec-pure lowering",
                 cl.line, cl.verb
             ));
         }
@@ -1307,7 +1471,7 @@ fn lower_pure_clause(
         for b in &cl.yields {
             check_valid_dec_binding_name(&b.name)?;
             main_lines.push(format!("    let {} = 1", b.name));
-            var_types.insert(b.name.clone(), PureDecType::Num);
+            var_types.insert(b.name.clone(), PureDecType::Bool);
         }
         return Ok(());
     }
@@ -1340,8 +1504,13 @@ fn lower_pure_clause(
             cl.line, cl.verb
         )
     })?;
-    let (val_expr, val_ty) = lower_typed_pure_expr(src_expr, var_types, &ctx.adapter_syms)
-        .map_err(|e| format!("line {}: {}", cl.line, e))?;
+    let (val_expr, val_ty) = lower_typed_pure_expr(
+        src_expr,
+        var_types,
+        &ctx.adapter_syms,
+        &mut ctx.needs_window_helper,
+    )
+    .map_err(|e| format!("line {}: {}", cl.line, e))?;
 
     if cl.yields.is_empty() {
         ctx.helper_counter += 1;
@@ -1599,19 +1768,20 @@ fn lower_typed_pure_expr(
     expr: &Expr,
     var_types: &BTreeMap<String, PureDecType>,
     adapter_syms: &BTreeSet<String>,
+    needs_window_helper: &mut bool,
 ) -> Result<(String, PureDecType), String> {
     match expr {
         Expr::FoundationNull => {
             Err("IllicitNullInfinityCoercion: Null / ∞ cannot be coerced to num".to_string())
         }
         Expr::Null => Err("null sentinel cannot be coerced to bare num in dec-pure".to_string()),
-        Expr::Hinge0H => Ok(("0_H".to_string(), PureDecType::Num)),
-        Expr::Dwell0D => Ok(("0_D".to_string(), PureDecType::Num)),
-        Expr::Vertex0000 => Ok(("0".to_string(), PureDecType::Num)),
+        Expr::Hinge0H => Ok(("0_H".to_string(), PureDecType::Hinge0H)),
+        Expr::Dwell0D => Ok(("0_D".to_string(), PureDecType::Dwell0D)),
+        Expr::Vertex0000 => Ok(("0".to_string(), PureDecType::Vertex0000)),
         Expr::Anchor00_8 | Expr::ScopeB0 => {
             Err("OntologicalCategoryMismatch: anchor/scope token is not numeric".to_string())
         }
-        Expr::Bool(b) => Ok((if *b { "1" } else { "0" }.to_string(), PureDecType::Num)),
+        Expr::Bool(b) => Ok((if *b { "1" } else { "0" }.to_string(), PureDecType::Bool)),
         Expr::Int(n) => Ok((n.to_string(), PureDecType::Num)),
         Expr::Str(s) => Ok((format!("\"{}\"", escape_dec_str(s)), PureDecType::Text)),
         Expr::Ident(id) => {
@@ -1651,7 +1821,8 @@ fn lower_typed_pure_expr(
             }
             let mut lowered_args = Vec::with_capacity(args.len());
             for a in args {
-                let (la, aty) = lower_typed_pure_expr(a, var_types, adapter_syms)?;
+                let (la, aty) =
+                    lower_typed_pure_expr(a, var_types, adapter_syms, needs_window_helper)?;
                 if aty != PureDecType::Num {
                     return Err(format!(
                         "non-numeric argument to adapter '{}()' is unsupported in pure-num dec-pure lowering",
@@ -1678,10 +1849,12 @@ fn lower_typed_pure_expr(
             let mut lowered_items = Vec::with_capacity(items.len());
             let mut unified_elem: Option<PureDecType> = None;
             for item in items {
-                let (li, ity) = lower_typed_pure_expr(item, var_types, adapter_syms)?;
-                if !(ity == PureDecType::Num || ity.is_1d_num_seq()) {
+                let (li, ity) =
+                    lower_typed_pure_expr(item, var_types, adapter_syms, needs_window_helper)?;
+                if !(matches!(ity, PureDecType::Num | PureDecType::Bool) || ity.is_1d_scalar_seq())
+                {
                     return Err(
-                        "non-numeric or >2D sequence element is unsupported in pure-num dec-pure lowering"
+                        "non-numeric/non-boolean or >2D sequence element is unsupported in pure-num dec-pure lowering"
                             .to_string(),
                     );
                 }
@@ -1699,70 +1872,143 @@ fn lower_typed_pure_expr(
             Ok((format!("[{}]", lowered_items.join(", ")), list_ty))
         }
         Expr::Window { start, end } => {
-            let (ls, sty) = lower_typed_pure_expr(start, var_types, adapter_syms)?;
-            let (le, ety) = lower_typed_pure_expr(end, var_types, adapter_syms)?;
+            let (ls, sty) =
+                lower_typed_pure_expr(start, var_types, adapter_syms, needs_window_helper)?;
+            let (le, ety) =
+                lower_typed_pure_expr(end, var_types, adapter_syms, needs_window_helper)?;
             if sty != PureDecType::Num || ety != PureDecType::Num {
                 return Err(
                     "window bounds must be exact numeric expressions in dec-pure lowering"
                         .to_string(),
                 );
             }
-            Ok((format!("[{}, {}]", ls, le), PureDecType::Window))
+            *needs_window_helper = true;
+            Ok((
+                format!("__cicode_mk_window({}, {})", ls, le),
+                PureDecType::Window,
+            ))
         }
         Expr::Unary { op, operand } => {
-            let (inner, ity) = lower_typed_pure_expr(operand, var_types, adapter_syms)?;
-            if ity != PureDecType::Num {
-                return Err(
-                    "unary numeric/boolean operator requires numeric operand in dec-pure lowering"
-                        .to_string(),
-                );
-            }
+            let (inner, ity) =
+                lower_typed_pure_expr(operand, var_types, adapter_syms, needs_window_helper)?;
             match op {
-                UnaryOp::Neg => Ok((format!("(-({}))", inner), PureDecType::Num)),
-                UnaryOp::Not => Ok((format!("(not ({}))", inner), PureDecType::Num)),
+                UnaryOp::Neg => {
+                    if ity.is_non_numeric_onto() {
+                        return Err(
+                            "OntologicalCategoryMismatch: unary '-' cannot be applied to non-numeric structural/vertex token"
+                                .to_string(),
+                        );
+                    }
+                    if ity != PureDecType::Num {
+                        return Err(
+                            "unary '-' requires exact numeric operand in dec-pure lowering"
+                                .to_string(),
+                        );
+                    }
+                    Ok((format!("(-({}))", inner), PureDecType::Num))
+                }
+                UnaryOp::Not => {
+                    if ity != PureDecType::Bool {
+                        return Err(
+                            "logical 'not' requires boolean operand in dec-pure lowering"
+                                .to_string(),
+                        );
+                    }
+                    Ok((format!("(not ({}))", inner), PureDecType::Bool))
+                }
             }
         }
         Expr::Binary { op, left, right } => {
             if *op == BinaryOp::In {
                 return Err("'in' membership expression not supported in bare dec-pure".to_string());
             }
-            let (l, lty) = lower_typed_pure_expr(left, var_types, adapter_syms)?;
-            let (r, rty) = lower_typed_pure_expr(right, var_types, adapter_syms)?;
+            let (l, lty) =
+                lower_typed_pure_expr(left, var_types, adapter_syms, needs_window_helper)?;
+            let (r, rty) =
+                lower_typed_pure_expr(right, var_types, adapter_syms, needs_window_helper)?;
             match op {
-                BinaryOp::Eq | BinaryOp::NotEq => {
-                    let eq_compatible = (lty == PureDecType::Num && rty == PureDecType::Num)
-                        || (lty == PureDecType::Text && rty == PureDecType::Text)
-                        || (lty == PureDecType::Window && rty == PureDecType::Window)
-                        || (lty.is_1d_num_seq()
-                            && rty.is_1d_num_seq()
-                            && lty.seq_kind() == rty.seq_kind());
-                    if !eq_compatible {
-                        return Err(
-                            "incompatible or >1D operand types for equality comparison in dec-pure lowering"
-                                .to_string(),
-                        );
-                    }
-                }
-                BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Lt
-                | BinaryOp::LtEq
-                | BinaryOp::Gt
-                | BinaryOp::GtEq
-                | BinaryOp::And
-                | BinaryOp::Or => {
-                    if lty != PureDecType::Num || rty != PureDecType::Num {
+                BinaryOp::And | BinaryOp::Or => {
+                    if lty != PureDecType::Bool || rty != PureDecType::Bool {
                         return Err(format!(
-                            "operator '{}' requires numeric/boolean operands in dec-pure lowering",
+                            "logical operator '{}' requires boolean operands in dec-pure lowering",
                             op.as_str()
                         ));
                     }
+                    Ok((format!("({} {} {})", l, op.as_str(), r), PureDecType::Bool))
+                }
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                    if lty.is_non_numeric_onto() || rty.is_non_numeric_onto() {
+                        return Err(
+                            "OntologicalCategoryMismatch: arithmetic operator cannot be applied to non-numeric structural/vertex token"
+                                .to_string(),
+                        );
+                    }
+                    if lty != PureDecType::Num || rty != PureDecType::Num {
+                        return Err(format!(
+                            "arithmetic operator '{}' requires exact numeric operands in dec-pure lowering",
+                            op.as_str()
+                        ));
+                    }
+                    Ok((format!("({} {} {})", l, op.as_str(), r), PureDecType::Num))
+                }
+                BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                    if lty.is_non_numeric_onto() || rty.is_non_numeric_onto() {
+                        return Err(
+                            "OntologicalCategoryMismatch: ordering comparison cannot be applied to non-numeric structural/vertex token"
+                                .to_string(),
+                        );
+                    }
+                    if lty != PureDecType::Num || rty != PureDecType::Num {
+                        return Err(format!(
+                            "ordering operator '{}' requires exact numeric operands in dec-pure lowering",
+                            op.as_str()
+                        ));
+                    }
+                    Ok((format!("({} {} {})", l, op.as_str(), r), PureDecType::Bool))
+                }
+                BinaryOp::Eq | BinaryOp::NotEq => {
+                    if (lty == PureDecType::Num && rty == PureDecType::Num)
+                        || (lty == PureDecType::Bool && rty == PureDecType::Bool)
+                        || (lty == PureDecType::Text && rty == PureDecType::Text)
+                        || (lty == PureDecType::Window && rty == PureDecType::Window)
+                        || (lty.is_1d_scalar_seq()
+                            && rty.is_1d_scalar_seq()
+                            && lty.seq_kind() == rty.seq_kind()
+                            && unify_seq_elem_pair(&lty, &rty).is_some())
+                    {
+                        return Ok((format!("({} {} {})", l, op.as_str(), r), PureDecType::Bool));
+                    }
+                    if lty == PureDecType::Hinge0H && rty == PureDecType::Hinge0H {
+                        let cmp = if *op == BinaryOp::Eq {
+                            format!("(structural_eq({}, {}) == 1)", l, r)
+                        } else {
+                            format!("(structural_eq({}, {}) != 1)", l, r)
+                        };
+                        return Ok((cmp, PureDecType::Bool));
+                    }
+                    if (lty == PureDecType::Dwell0D && rty == PureDecType::Dwell0D)
+                        || (lty == PureDecType::Vertex0000 && rty == PureDecType::Vertex0000)
+                    {
+                        let cmp = if *op == BinaryOp::Eq {
+                            "(1 == 1)".to_string()
+                        } else {
+                            "(1 != 1)".to_string()
+                        };
+                        return Ok((cmp, PureDecType::Bool));
+                    }
+                    if lty.is_non_numeric_onto() || rty.is_non_numeric_onto() {
+                        return Err(
+                            "OntologicalCategoryMismatch: distinct ontological categories cannot be equated in dec-pure lowering"
+                                .to_string(),
+                        );
+                    }
+                    Err(
+                        "incompatible or >1D operand types for equality comparison in dec-pure lowering"
+                            .to_string(),
+                    )
                 }
                 BinaryOp::In => unreachable!(),
             }
-            Ok((format!("({} {} {})", l, op.as_str(), r), PureDecType::Num))
         }
     }
 }
@@ -1870,6 +2116,21 @@ pub fn apply_operand_overrides(
     scope: &mut ScopeDecl,
     operands: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    let mut inferred_given_types: BTreeMap<String, PureDecType> = BTreeMap::new();
+    let empty_adapters = BTreeSet::new();
+    let mut dummy_win = false;
+    for g in &scope.givens {
+        if is_bool_premise_noun(&g.noun_type) {
+            inferred_given_types.insert(g.name.clone(), PureDecType::Bool);
+        } else if let Some(def) = &g.default_expr {
+            if let Ok((_, ty)) =
+                lower_typed_pure_expr(def, &inferred_given_types, &empty_adapters, &mut dummy_win)
+            {
+                inferred_given_types.insert(g.name.clone(), ty);
+            }
+        }
+    }
+
     for (k, raw_val) in operands {
         let g = scope
             .givens
@@ -1891,8 +2152,9 @@ pub fn apply_operand_overrides(
                 | "finite_model"
         ) || (nt == "value" && matches!(&g.default_expr, Some(Expr::Str(_))));
 
-        let is_bool_type = matches!(nt, "bool" | "boolean" | "verdict")
-            || (nt == "value" && matches!(&g.default_expr, Some(Expr::Bool(_))));
+        let is_bool_type = is_bool_premise_noun(nt)
+            || inferred_given_types.get(&g.name) == Some(&PureDecType::Bool)
+            || matches!(&g.default_expr, Some(Expr::Bool(_)));
 
         let is_int_type = matches!(nt, "int" | "integer" | "count" | "lineage" | "event");
 

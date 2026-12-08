@@ -200,7 +200,7 @@ pub fn emit_dec_markov(
                             for b in &cl.yields {
                                 domain_env
                                     .vars
-                                    .insert(b.name.clone(), DomainPureVal::Num("1".to_string()));
+                                    .insert(b.name.clone(), DomainPureVal::Bool("1".to_string()));
                             }
                         } else {
                             return Err(format!(

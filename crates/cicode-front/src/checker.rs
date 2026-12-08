@@ -27,6 +27,7 @@ pub struct CheckResult {
 struct VarInfo {
     noun_type: String,
     is_foundation_null: bool,
+    onto_atom: Option<OntoAtom>,
     producer_step: Option<String>,
     tainted: bool,
     quarantine_zone: Option<String>,
@@ -520,12 +521,14 @@ fn check_scope(
         });
     }
 
+    let empty_locals: BTreeMap<String, Option<OntoAtom>> = BTreeMap::new();
+
     // Check upfront `given` premises.
     for g in &sc.givens {
         check_banned_word(file, &g.name, g.line, active, diags);
         check_adjectives_and_noun(file, &g.adjectives, &g.noun_type, g.line, active, diags);
         if let Some(dom) = &g.domain_expr {
-            check_expr_ontology(file, dom, g.line, &env, diags);
+            check_expr_ontology(file, dom, g.line, &env, &empty_locals, diags);
             check_expr_refs(
                 file,
                 dom,
@@ -534,13 +537,14 @@ fn check_scope(
                 active,
                 None,
                 None,
-                &BTreeSet::new(),
+                &empty_locals,
                 diags,
             );
         }
         let mut is_foundation_null = false;
+        let mut def_oa = None;
         if let Some(def) = &g.default_expr {
-            check_expr_ontology(file, def, g.line, &env, diags);
+            check_expr_ontology(file, def, g.line, &env, &empty_locals, diags);
             check_expr_refs(
                 file,
                 def,
@@ -549,9 +553,28 @@ fn check_scope(
                 active,
                 None,
                 None,
-                &BTreeSet::new(),
+                &empty_locals,
                 diags,
             );
+            def_oa = classify_onto_atom(def, &env, &empty_locals);
+            if matches!(g.noun_type.as_str(), "count" | "ratio")
+                && def_oa.is_some_and(OntoAtom::is_non_numeric_onto_token)
+            {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "OntologicalCategoryMismatch".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: file.to_string(),
+                    line: g.line,
+                    column: 5,
+                    message: format!(
+                        "Cannot bind non-numeric structural/address token to numeric '{}' premise '{}'.",
+                        g.noun_type, g.name
+                    ),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
             if def.contains_foundation_null() {
                 is_foundation_null = true;
                 if g.noun_type != "foundation_identity" {
@@ -607,11 +630,19 @@ fn check_scope(
             });
         }
         let tainted = g.adjectives.iter().any(|a| active.is_tainting_adjective(a));
+        let onto_atom = if is_foundation_null {
+            Some(OntoAtom::FoundationNull)
+        } else {
+            def_oa.or_else(|| {
+                matches!(g.noun_type.as_str(), "count" | "ratio").then_some(OntoAtom::Numeric)
+            })
+        };
         env.insert(
             g.name.clone(),
             VarInfo {
                 noun_type: g.noun_type.clone(),
                 is_foundation_null,
+                onto_atom,
                 producer_step: None,
                 tainted,
                 quarantine_zone: None,
@@ -734,7 +765,7 @@ fn check_scope(
             active,
             env: &mut env,
             all_future_bindings: &all_future_bindings,
-            local_loop_vars: BTreeSet::new(),
+            local_loop_vars: BTreeMap::new(),
             effects: BTreeSet::new(),
             actions: Vec::new(),
             data_deps: BTreeSet::new(),
@@ -793,7 +824,7 @@ fn check_scope(
                 }
             }
         }
-        check_expr_ontology(file, ex, *line, &env, diags);
+        check_expr_ontology(file, ex, *line, &env, &empty_locals, diags);
         check_expr_refs(
             file,
             ex,
@@ -802,7 +833,7 @@ fn check_scope(
             active,
             Some(&all_future_bindings),
             None,
-            &BTreeSet::new(),
+            &empty_locals,
             diags,
         );
         emit_strs.push(ex.to_canonical_string());
@@ -811,7 +842,7 @@ fn check_scope(
     // Check falsifiers.
     let mut falsifier_strs = Vec::new();
     for (ex, line) in &sc.falsifiers {
-        check_expr_ontology(file, ex, *line, &env, diags);
+        check_expr_ontology(file, ex, *line, &env, &empty_locals, diags);
         check_expr_refs(
             file,
             ex,
@@ -820,7 +851,7 @@ fn check_scope(
             active,
             Some(&all_future_bindings),
             None,
-            &BTreeSet::new(),
+            &empty_locals,
             diags,
         );
         falsifier_strs.push(ex.to_canonical_string());
@@ -888,7 +919,7 @@ struct StepCheckCtx<'a> {
     active: &'a ActiveLexicon,
     env: &'a mut BTreeMap<String, VarInfo>,
     all_future_bindings: &'a BTreeMap<String, String>,
-    local_loop_vars: BTreeSet<String>,
+    local_loop_vars: BTreeMap<String, Option<OntoAtom>>,
     effects: BTreeSet<EffectClass>,
     actions: Vec<ActionIr>,
     data_deps: BTreeSet<String>,
@@ -968,8 +999,27 @@ impl<'a> StepCheckCtx<'a> {
                             hoisted: false,
                         });
                     }
+                    let pre_onto: BTreeMap<String, Option<OntoAtom>> = self
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.onto_atom))
+                        .collect();
+                    let mut non_div_ontos: Vec<BTreeMap<String, Option<OntoAtom>>> = Vec::new();
+                    let restore_pre_onto = |env: &mut BTreeMap<String, VarInfo>| {
+                        for (k, v) in env.iter_mut() {
+                            v.onto_atom = pre_onto.get(k).copied().flatten();
+                        }
+                    };
                     for (cond, body, bline) in branches {
-                        check_expr_ontology(self.file, cond, *bline, self.env, self.diags);
+                        restore_pre_onto(self.env);
+                        check_expr_ontology(
+                            self.file,
+                            cond,
+                            *bline,
+                            self.env,
+                            &self.local_loop_vars,
+                            self.diags,
+                        );
                         check_expr_refs(
                             self.file,
                             cond,
@@ -982,9 +1032,39 @@ impl<'a> StepCheckCtx<'a> {
                             self.diags,
                         );
                         self.check_stmts(body, in_quarantine);
+                        if !checker_stmts_diverge_on_hold(body) {
+                            non_div_ontos.push(
+                                self.env
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.onto_atom))
+                                    .collect(),
+                            );
+                        }
                     }
-                    if let Some(ob) = otherwise {
-                        self.check_stmts(ob, in_quarantine);
+                    match otherwise {
+                        Some(ob) => {
+                            restore_pre_onto(self.env);
+                            self.check_stmts(ob, in_quarantine);
+                            if !checker_stmts_diverge_on_hold(ob) {
+                                non_div_ontos.push(
+                                    self.env
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), v.onto_atom))
+                                        .collect(),
+                                );
+                            }
+                        }
+                        None => {
+                            non_div_ontos.push(pre_onto.clone());
+                        }
+                    }
+                    if !non_div_ontos.is_empty() {
+                        for (k, v) in self.env.iter_mut() {
+                            let mut iter =
+                                non_div_ontos.iter().map(|m| m.get(k).copied().flatten());
+                            let first = iter.next().flatten();
+                            v.onto_atom = iter.fold(first, unify_onto_atoms);
+                        }
                     }
                 }
                 Stmt::ForEach {
@@ -1024,7 +1104,14 @@ impl<'a> StepCheckCtx<'a> {
                         );
                     }
                     check_banned_word(self.file, var, *line, self.active, self.diags);
-                    check_expr_ontology(self.file, iter, *line, self.env, self.diags);
+                    check_expr_ontology(
+                        self.file,
+                        iter,
+                        *line,
+                        self.env,
+                        &self.local_loop_vars,
+                        self.diags,
+                    );
                     if iter.contains_foundation_null() {
                         self.diags.push(Diagnostic {
                             severity: Severity::Error,
@@ -1050,12 +1137,41 @@ impl<'a> StepCheckCtx<'a> {
                         &self.local_loop_vars,
                         self.diags,
                     );
-                    self.local_loop_vars.insert(var.clone());
+                    let pre_onto: BTreeMap<String, Option<OntoAtom>> = self
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.onto_atom))
+                        .collect();
+                    let loop_var_oa = noun_type
+                        .as_deref()
+                        .filter(|nt| matches!(*nt, "count" | "ratio"))
+                        .map(|_| OntoAtom::Numeric);
+                    let prev_local = self.local_loop_vars.insert(var.clone(), loop_var_oa);
                     self.check_stmts(body, in_quarantine);
-                    self.local_loop_vars.remove(var);
+                    match prev_local {
+                        Some(prev) => {
+                            self.local_loop_vars.insert(var.clone(), prev);
+                        }
+                        None => {
+                            self.local_loop_vars.remove(var);
+                        }
+                    }
+                    for (k, pre_oa) in pre_onto {
+                        if let Some(v) = self.env.get_mut(&k) {
+                            v.onto_atom = unify_onto_atoms(pre_oa, v.onto_atom);
+                        }
+                    }
                     if let Some((code, carrying)) = otherwise_hold {
                         self.record_hold(code, *line);
                         if let Some(c) = carrying {
+                            check_expr_ontology(
+                                self.file,
+                                c,
+                                *line,
+                                self.env,
+                                &self.local_loop_vars,
+                                self.diags,
+                            );
                             check_expr_refs(
                                 self.file,
                                 c,
@@ -1094,6 +1210,14 @@ impl<'a> StepCheckCtx<'a> {
                     self.effects.insert(EffectClass::Gate);
                     self.record_hold(code, *line);
                     if let Some(c) = carrying {
+                        check_expr_ontology(
+                            self.file,
+                            c,
+                            *line,
+                            self.env,
+                            &self.local_loop_vars,
+                            self.diags,
+                        );
                         check_expr_refs(
                             self.file,
                             c,
@@ -1423,7 +1547,14 @@ impl<'a> StepCheckCtx<'a> {
 
         let mut referenced_inputs = BTreeSet::new();
         if let Some(dobj) = &cl.direct_object {
-            check_expr_ontology(self.file, dobj, cl.line, self.env, self.diags);
+            check_expr_ontology(
+                self.file,
+                dobj,
+                cl.line,
+                self.env,
+                &self.local_loop_vars,
+                self.diags,
+            );
             if dobj.contains_foundation_null() && cl.verb != "declare" && cl.verb != "define" {
                 self.diags.push(Diagnostic {
                     severity: Severity::Error,
@@ -1458,7 +1589,14 @@ impl<'a> StepCheckCtx<'a> {
             }
         }
         for (prep, arg) in &cl.prepositions {
-            check_expr_ontology(self.file, arg, cl.line, self.env, self.diags);
+            check_expr_ontology(
+                self.file,
+                arg,
+                cl.line,
+                self.env,
+                &self.local_loop_vars,
+                self.diags,
+            );
             if arg.contains_foundation_null() {
                 self.diags.push(Diagnostic {
                     severity: Severity::Error,
@@ -1556,7 +1694,14 @@ impl<'a> StepCheckCtx<'a> {
             self.record_hold(code, cl.line);
             hold_code_out = Some(code.clone());
             if let Some(c) = carrying {
-                check_expr_ontology(self.file, c, cl.line, self.env, self.diags);
+                check_expr_ontology(
+                    self.file,
+                    c,
+                    cl.line,
+                    self.env,
+                    &self.local_loop_vars,
+                    self.diags,
+                );
                 check_expr_refs(
                     self.file,
                     c,
@@ -1571,6 +1716,27 @@ impl<'a> StepCheckCtx<'a> {
             }
         }
 
+        // Compute ontological atom of single-source pure `derive` / `compute` expression BEFORE mutating `self.env`.
+        let pure_derive_oa = if matches!(cl.verb.as_str(), "derive" | "compute") {
+            let has_only_single_from =
+                cl.prepositions.len() <= 1 && cl.prepositions.iter().all(|(p, _)| p == "from");
+            let dobj_matches_from = match (&cl.direct_object, cl.prepositions.first()) {
+                (Some(d), Some((_, f))) => d.to_canonical_string() == f.to_canonical_string(),
+                _ => true,
+            };
+            if has_only_single_from && dobj_matches_from {
+                cl.prepositions
+                    .first()
+                    .map(|(_, e)| e)
+                    .or(cl.direct_object.as_ref())
+                    .and_then(|e| classify_onto_atom(e, self.env, &self.local_loop_vars))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // 7. Register yielded bindings with provenance & taint status.
         let mut yields_ir = Vec::new();
         for b in &cl.yields {
@@ -1583,6 +1749,24 @@ impl<'a> StepCheckCtx<'a> {
                 self.active,
                 self.diags,
             );
+            if matches!(b.noun_type.as_str(), "count" | "ratio")
+                && pure_derive_oa.is_some_and(OntoAtom::is_non_numeric_onto_token)
+            {
+                self.diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "OntologicalCategoryMismatch".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: self.file.to_string(),
+                    line: b.line,
+                    column: 9,
+                    message: format!(
+                        "Cannot bind non-numeric structural/address token to numeric '{}' yield '{}'.",
+                        b.noun_type, b.name
+                    ),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
             let explicit_taint = b
                 .adjectives
                 .iter()
@@ -1612,11 +1796,16 @@ impl<'a> StepCheckCtx<'a> {
                 }
             }
 
+            let onto_atom = pure_derive_oa.or_else(|| {
+                matches!(b.noun_type.as_str(), "count" | "ratio").then_some(OntoAtom::Numeric)
+            });
+
             self.env.insert(
                 b.name.clone(),
                 VarInfo {
                     noun_type: b.noun_type.clone(),
                     is_foundation_null: false,
+                    onto_atom,
                     producer_step: Some(self.step.name.clone()),
                     tainted,
                     quarantine_zone: in_quarantine.map(ToString::to_string),
@@ -1759,7 +1948,7 @@ fn check_expr_refs(
     active: &ActiveLexicon,
     future_bindings: Option<&BTreeMap<String, String>>,
     mut data_deps: Option<&mut BTreeSet<String>>,
-    local_vars: &BTreeSet<String>,
+    local_vars: &BTreeMap<String, Option<OntoAtom>>,
     diags: &mut Vec<Diagnostic>,
 ) {
     let mut idents = BTreeSet::new();
@@ -1787,7 +1976,7 @@ fn check_expr_refs(
             });
             continue;
         }
-        if local_vars.contains(&id) {
+        if local_vars.contains_key(&id) {
             continue;
         }
         if let Some(info) = env.get(&id) {
@@ -1875,11 +2064,35 @@ fn collect_yield_bindings(stmts: &[Stmt], out: &mut Vec<(String, String)>) {
     }
 }
 
+fn checker_stmt_diverges_on_hold(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Hold { .. } => true,
+        Stmt::Quarantine { body, .. } => checker_stmts_diverge_on_hold(body),
+        Stmt::When {
+            branches,
+            otherwise: Some(ob),
+            ..
+        } => {
+            !branches.is_empty()
+                && branches
+                    .iter()
+                    .all(|(_, b, _)| checker_stmts_diverge_on_hold(b))
+                && checker_stmts_diverge_on_hold(ob)
+        }
+        _ => false,
+    }
+}
+
+fn checker_stmts_diverge_on_hold(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(checker_stmt_diverges_on_hold)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OntoAtom {
     FoundationNull,
     RuntimeNull,
     NumZero,
+    Numeric,
     Fibre0H,
     Fibre0D,
     Vertex0000,
@@ -1887,23 +2100,69 @@ enum OntoAtom {
     ScopeB0,
 }
 
-fn classify_onto_atom(expr: &Expr, env: &BTreeMap<String, VarInfo>) -> Option<OntoAtom> {
+impl OntoAtom {
+    fn is_numeric_category(self) -> bool {
+        matches!(self, Self::NumZero | Self::Numeric)
+    }
+
+    fn is_non_numeric_onto_token(self) -> bool {
+        matches!(
+            self,
+            Self::Fibre0H | Self::Fibre0D | Self::Vertex0000 | Self::Anchor00_8 | Self::ScopeB0
+        )
+    }
+}
+
+fn unify_onto_atoms(a: Option<OntoAtom>, b: Option<OntoAtom>) -> Option<OntoAtom> {
+    match (a, b) {
+        (Some(x), Some(y)) if x == y => Some(x),
+        (Some(x), Some(y)) if x.is_numeric_category() && y.is_numeric_category() => {
+            Some(OntoAtom::Numeric)
+        }
+        _ => None,
+    }
+}
+
+fn classify_onto_atom(
+    expr: &Expr,
+    env: &BTreeMap<String, VarInfo>,
+    local_vars: &BTreeMap<String, Option<OntoAtom>>,
+) -> Option<OntoAtom> {
     match expr {
         Expr::FoundationNull => Some(OntoAtom::FoundationNull),
         Expr::Null => Some(OntoAtom::RuntimeNull),
         Expr::Int(0) => Some(OntoAtom::NumZero),
+        Expr::Int(_) => Some(OntoAtom::Numeric),
         Expr::Hinge0H => Some(OntoAtom::Fibre0H),
         Expr::Dwell0D => Some(OntoAtom::Fibre0D),
         Expr::Vertex0000 => Some(OntoAtom::Vertex0000),
         Expr::Anchor00_8 => Some(OntoAtom::Anchor00_8),
         Expr::ScopeB0 => Some(OntoAtom::ScopeB0),
         Expr::Ident(id) => {
-            if env.get(id).is_some_and(|v| v.is_foundation_null) {
-                Some(OntoAtom::FoundationNull)
+            if let Some(local_oa) = local_vars.get(id) {
+                return *local_oa;
+            }
+            if let Some(v) = env.get(id) {
+                if v.is_foundation_null {
+                    Some(OntoAtom::FoundationNull)
+                } else {
+                    v.onto_atom
+                }
             } else {
                 None
             }
         }
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => match classify_onto_atom(operand, env, local_vars) {
+            Some(oa) if oa.is_non_numeric_onto_token() || oa == OntoAtom::FoundationNull => None,
+            _ => Some(OntoAtom::Numeric),
+        },
+        Expr::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
+            ..
+        } => Some(OntoAtom::Numeric),
         _ => None,
     }
 }
@@ -1913,6 +2172,7 @@ fn check_expr_ontology(
     expr: &Expr,
     line: usize,
     env: &BTreeMap<String, VarInfo>,
+    local_vars: &BTreeMap<String, Option<OntoAtom>>,
     diags: &mut Vec<Diagnostic>,
 ) {
     match expr {
@@ -1928,26 +2188,28 @@ fn check_expr_ontology(
         | Expr::Str(_)
         | Expr::Ident(_) => {}
         Expr::Field { base, field } => {
-            check_expr_ontology(file, base, line, env, diags);
+            check_expr_ontology(file, base, line, env, local_vars, diags);
             if let Expr::Ident(bname) = base.as_ref() {
-                if let Some(info) = env.get(bname) {
-                    if info.noun_type == "distribution"
-                        && !matches!(field.as_str(), "total" | "states" | "shells" | "horizon")
-                    {
-                        diags.push(Diagnostic {
-                            severity: Severity::Error,
-                            code: "UnknownDistributionField".to_string(),
-                            rule: RuleAnchor::Ci7AnchorsPrecise,
-                            file: file.to_string(),
-                            line,
-                            column: 5,
-                            message: format!(
-                                "Unknown field '.{}' on distribution '{}'; supported fields: total, states, shells, horizon.",
-                                field, bname
-                            ),
-                            suggested_fix: None,
-                            hoisted: false,
-                        });
+                if !local_vars.contains_key(bname) {
+                    if let Some(info) = env.get(bname) {
+                        if info.noun_type == "distribution"
+                            && !matches!(field.as_str(), "total" | "states" | "shells" | "horizon")
+                        {
+                            diags.push(Diagnostic {
+                                severity: Severity::Error,
+                                code: "UnknownDistributionField".to_string(),
+                                rule: RuleAnchor::Ci7AnchorsPrecise,
+                                file: file.to_string(),
+                                line,
+                                column: 5,
+                                message: format!(
+                                    "Unknown field '.{}' on distribution '{}'; supported fields: total, states, shells, horizon.",
+                                    field, bname
+                                ),
+                                suggested_fix: None,
+                                hoisted: false,
+                            });
+                        }
                     }
                 }
             }
@@ -1967,7 +2229,7 @@ fn check_expr_ontology(
                 });
             }
             for a in args {
-                check_expr_ontology(file, a, line, env, diags);
+                check_expr_ontology(file, a, line, env, local_vars, diags);
                 if a.contains_foundation_null() {
                     diags.push(Diagnostic {
                         severity: Severity::Error,
@@ -1988,12 +2250,12 @@ fn check_expr_ontology(
         }
         Expr::Tuple(xs) | Expr::List(xs) | Expr::Set(xs) => {
             for x in xs {
-                check_expr_ontology(file, x, line, env, diags);
+                check_expr_ontology(file, x, line, env, local_vars, diags);
             }
         }
         Expr::Window { start, end } => {
-            check_expr_ontology(file, start, line, env, diags);
-            check_expr_ontology(file, end, line, env, diags);
+            check_expr_ontology(file, start, line, env, local_vars, diags);
+            check_expr_ontology(file, end, line, env, local_vars, diags);
             if start.contains_foundation_null()
                 || end.contains_foundation_null()
                 || matches!(start.as_ref(), Expr::Null)
@@ -2010,10 +2272,26 @@ fn check_expr_ontology(
                     suggested_fix: None,
                     hoisted: false,
                 });
+            } else if classify_onto_atom(start, env, local_vars)
+                .is_some_and(OntoAtom::is_non_numeric_onto_token)
+                || classify_onto_atom(end, env, local_vars)
+                    .is_some_and(OntoAtom::is_non_numeric_onto_token)
+            {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "OntologicalCategoryMismatch".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: file.to_string(),
+                    line,
+                    column: 5,
+                    message: "Half-open window endpoints cannot use non-numeric structural/address tokens.".to_string(),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
             }
         }
         Expr::Unary { op, operand } => {
-            check_expr_ontology(file, operand, line, env, diags);
+            check_expr_ontology(file, operand, line, env, local_vars, diags);
             if matches!(op, UnaryOp::Neg) {
                 if operand.contains_foundation_null() || matches!(operand.as_ref(), Expr::Null) {
                     diags.push(Diagnostic {
@@ -2028,14 +2306,9 @@ fn check_expr_ontology(
                         suggested_fix: None,
                         hoisted: false,
                     });
-                } else if matches!(
-                    operand.as_ref(),
-                    Expr::Hinge0H
-                        | Expr::Dwell0D
-                        | Expr::Vertex0000
-                        | Expr::Anchor00_8
-                        | Expr::ScopeB0
-                ) {
+                } else if classify_onto_atom(operand, env, local_vars)
+                    .is_some_and(OntoAtom::is_non_numeric_onto_token)
+                {
                     diags.push(Diagnostic {
                         severity: Severity::Error,
                         code: "OntologicalCategoryMismatch".to_string(),
@@ -2051,8 +2324,8 @@ fn check_expr_ontology(
             }
         }
         Expr::Binary { op, left, right } => {
-            check_expr_ontology(file, left, line, env, diags);
-            check_expr_ontology(file, right, line, env, diags);
+            check_expr_ontology(file, left, line, env, local_vars, diags);
+            check_expr_ontology(file, right, line, env, local_vars, diags);
             match op {
                 BinaryOp::Add
                 | BinaryOp::Sub
@@ -2081,21 +2354,11 @@ fn check_expr_ontology(
                             suggested_fix: None,
                             hoisted: false,
                         });
-                    } else if matches!(
-                        left.as_ref(),
-                        Expr::Hinge0H
-                            | Expr::Dwell0D
-                            | Expr::Vertex0000
-                            | Expr::Anchor00_8
-                            | Expr::ScopeB0
-                    ) || matches!(
-                        right.as_ref(),
-                        Expr::Hinge0H
-                            | Expr::Dwell0D
-                            | Expr::Vertex0000
-                            | Expr::Anchor00_8
-                            | Expr::ScopeB0
-                    ) {
+                    } else if classify_onto_atom(left, env, local_vars)
+                        .is_some_and(OntoAtom::is_non_numeric_onto_token)
+                        || classify_onto_atom(right, env, local_vars)
+                            .is_some_and(OntoAtom::is_non_numeric_onto_token)
+                    {
                         diags.push(Diagnostic {
                             severity: Severity::Error,
                             code: "OntologicalCategoryMismatch".to_string(),
@@ -2113,8 +2376,8 @@ fn check_expr_ontology(
                     }
                 }
                 BinaryOp::Eq | BinaryOp::NotEq => {
-                    let la = classify_onto_atom(left, env);
-                    let ra = classify_onto_atom(right, env);
+                    let la = classify_onto_atom(left, env, local_vars);
+                    let ra = classify_onto_atom(right, env, local_vars);
                     match (la, ra) {
                         (Some(OntoAtom::FoundationNull), Some(other))
                         | (Some(other), Some(OntoAtom::FoundationNull))
@@ -2147,9 +2410,10 @@ fn check_expr_ontology(
                             });
                         }
                         (Some(a), Some(b))
-                            if a != b
-                                && a != OntoAtom::RuntimeNull
-                                && b != OntoAtom::RuntimeNull =>
+                            if a != OntoAtom::RuntimeNull
+                                && b != OntoAtom::RuntimeNull
+                                && !(a == b
+                                    || (a.is_numeric_category() && b.is_numeric_category())) =>
                         {
                             diags.push(Diagnostic {
                                 severity: Severity::Error,

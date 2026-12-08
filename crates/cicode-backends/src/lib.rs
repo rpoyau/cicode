@@ -364,9 +364,21 @@ pub(crate) enum DomainSeqKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DomainPureVal {
     Num(String),
+    Bool(String),
+    Hinge0H(String),
+    Dwell0D,
+    Vertex0000,
     Text(String),
     Window { lo: String, hi: String },
+    EmptySeq(DomainSeqKind),
     NumSeq(DomainSeqKind, Vec<String>),
+    BoolSeq(DomainSeqKind, Vec<String>),
+}
+
+impl DomainPureVal {
+    fn is_non_numeric_onto(&self) -> bool {
+        matches!(self, Self::Hinge0H(_) | Self::Dwell0D | Self::Vertex0000)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -397,9 +409,45 @@ pub(crate) fn build_domain_pure_env(
                 g.line, g.name, backend_name
             ));
         }
+        let is_bool_noun = matches!(
+            g.noun_type.as_str(),
+            "bool" | "boolean" | "predicate" | "verdict"
+        );
+        let is_strict_num_noun = matches!(
+            g.noun_type.as_str(),
+            "int"
+                | "integer"
+                | "count"
+                | "lineage"
+                | "event"
+                | "num"
+                | "rational"
+                | "fraction"
+                | "ratio"
+                | "threshold"
+                | "score"
+        );
         if let Some(def) = &g.default_expr {
-            if let Ok(val) = lower_domain_expr(def, &env) {
-                env.vars.insert(g.name.clone(), val);
+            match lower_domain_expr(def, &env) {
+                Ok(val) => {
+                    if is_bool_noun && !matches!(val, DomainPureVal::Bool(_)) {
+                        return Err(format!(
+                            "line {}: boolean premise '{}' ('{}') requires a boolean default expression in {} lowering",
+                            g.line, g.name, g.noun_type, backend_name
+                        ));
+                    }
+                    if is_strict_num_noun && !matches!(val, DomainPureVal::Num(_)) {
+                        return Err(format!(
+                            "line {}: numeric premise '{}' ('{}') requires an exact numeric default expression in {} lowering",
+                            g.line, g.name, g.noun_type, backend_name
+                        ));
+                    }
+                    env.vars.insert(g.name.clone(), val);
+                }
+                Err(e) if is_bool_noun || is_strict_num_noun => {
+                    return Err(format!("line {}: {}", g.line, e));
+                }
+                Err(_) => {}
             }
         }
     }
@@ -415,10 +463,10 @@ pub(crate) fn lower_domain_expr(expr: &Expr, env: &DomainPureEnv) -> Result<Doma
         Expr::Anchor00_8 | Expr::ScopeB0 => {
             Err("OntologicalCategoryMismatch: anchor/scope token is not numeric".to_string())
         }
-        Expr::Hinge0H => Ok(DomainPureVal::Num("0_H".to_string())),
-        Expr::Dwell0D => Ok(DomainPureVal::Num("0_D".to_string())),
-        Expr::Vertex0000 => Ok(DomainPureVal::Num("0".to_string())),
-        Expr::Bool(b) => Ok(DomainPureVal::Num(if *b { "1" } else { "0" }.to_string())),
+        Expr::Hinge0H => Ok(DomainPureVal::Hinge0H("0_H".to_string())),
+        Expr::Dwell0D => Ok(DomainPureVal::Dwell0D),
+        Expr::Vertex0000 => Ok(DomainPureVal::Vertex0000),
+        Expr::Bool(b) => Ok(DomainPureVal::Bool(if *b { "1" } else { "0" }.to_string())),
         Expr::Int(n) => Ok(DomainPureVal::Num(n.to_string())),
         Expr::Str(s) => Ok(DomainPureVal::Text(format!(
             "\"{}\"",
@@ -458,12 +506,21 @@ pub(crate) fn lower_domain_expr(expr: &Expr, env: &DomainPureEnv) -> Result<Doma
         }
         Expr::Window { start, end } => {
             let DomainPureVal::Num(lo) = lower_domain_expr(start, env)? else {
-                return Err("window start must be numeric".to_string());
+                return Err("window start must be exact numeric".to_string());
             };
             let DomainPureVal::Num(hi) = lower_domain_expr(end, env)? else {
-                return Err("window end must be numeric".to_string());
+                return Err("window end must be exact numeric".to_string());
             };
-            Ok(DomainPureVal::Window { lo, hi })
+            let guard = format!(
+                "((den_part({}) == 1) and (den_part({}) == 1) and (({}) <= ({})))",
+                lo, hi, lo, hi
+            );
+            let checked_lo = format!("select({}, ({}), (1 / 0))", guard, lo);
+            let checked_hi = format!("select({}, ({}), (1 / 0))", guard, hi);
+            Ok(DomainPureVal::Window {
+                lo: checked_lo,
+                hi: checked_hi,
+            })
         }
         Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
             let kind = match expr {
@@ -472,38 +529,146 @@ pub(crate) fn lower_domain_expr(expr: &Expr, env: &DomainPureEnv) -> Result<Doma
                 Expr::Set(_) => DomainSeqKind::Set,
                 _ => unreachable!(),
             };
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let DomainPureVal::Num(v) = lower_domain_expr(item, env)? else {
-                    return Err(
-                        "non-numeric sequence element is unsupported in domain D.E.C. lowering"
-                            .to_string(),
-                    );
-                };
-                out.push(v);
+            if items.is_empty() {
+                return Ok(DomainPureVal::EmptySeq(kind));
             }
-            Ok(DomainPureVal::NumSeq(kind, out))
+            let mut out = Vec::with_capacity(items.len());
+            let mut is_bool_seq: Option<bool> = None;
+            for item in items {
+                match (lower_domain_expr(item, env)?, is_bool_seq) {
+                    (DomainPureVal::Num(v), None | Some(false)) => {
+                        is_bool_seq = Some(false);
+                        out.push(v);
+                    }
+                    (DomainPureVal::Bool(v), None | Some(true)) => {
+                        is_bool_seq = Some(true);
+                        out.push(v);
+                    }
+                    _ => {
+                        return Err(
+                            "non-numeric/non-boolean or heterogeneous sequence element is unsupported in domain D.E.C. lowering"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if is_bool_seq == Some(true) {
+                Ok(DomainPureVal::BoolSeq(kind, out))
+            } else {
+                Ok(DomainPureVal::NumSeq(kind, out))
+            }
         }
         Expr::Unary { op, operand } => {
-            let DomainPureVal::Num(inner) = lower_domain_expr(operand, env)? else {
-                return Err("unary operator requires numeric/boolean operand".to_string());
-            };
+            let inner_val = lower_domain_expr(operand, env)?;
             match op {
-                UnaryOp::Neg => Ok(DomainPureVal::Num(format!("(-({}))", inner))),
-                UnaryOp::Not => Ok(DomainPureVal::Num(format!("(not ({}))", inner))),
+                UnaryOp::Neg => match inner_val {
+                    DomainPureVal::Num(inner) => Ok(DomainPureVal::Num(format!("(-({}))", inner))),
+                    v if v.is_non_numeric_onto() => Err(
+                        "OntologicalCategoryMismatch: unary '-' cannot be applied to non-numeric structural/vertex token"
+                            .to_string(),
+                    ),
+                    _ => Err("unary '-' requires exact numeric operand".to_string()),
+                },
+                UnaryOp::Not => match inner_val {
+                    DomainPureVal::Bool(inner) => {
+                        Ok(DomainPureVal::Bool(format!("(not ({}))", inner)))
+                    }
+                    _ => Err("logical 'not' requires boolean operand".to_string()),
+                },
             }
         }
         Expr::Binary { op, left, right } => match op {
             BinaryOp::In => {
                 Err("'in' membership operator is unsupported in D.E.C. lowering".to_string())
             }
+            BinaryOp::And | BinaryOp::Or => {
+                let DomainPureVal::Bool(l) = lower_domain_expr(left, env)? else {
+                    return Err(format!(
+                        "logical operator '{}' requires boolean left operand",
+                        op.as_str()
+                    ));
+                };
+                let DomainPureVal::Bool(r) = lower_domain_expr(right, env)? else {
+                    return Err(format!(
+                        "logical operator '{}' requires boolean right operand",
+                        op.as_str()
+                    ));
+                };
+                Ok(DomainPureVal::Bool(format!(
+                    "({} {} {})",
+                    l,
+                    op.as_str(),
+                    r
+                )))
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                let lv = lower_domain_expr(left, env)?;
+                let rv = lower_domain_expr(right, env)?;
+                if lv.is_non_numeric_onto() || rv.is_non_numeric_onto() {
+                    return Err(
+                        "OntologicalCategoryMismatch: arithmetic operator cannot be applied to non-numeric structural/vertex token"
+                            .to_string(),
+                    );
+                }
+                let (DomainPureVal::Num(l), DomainPureVal::Num(r)) = (lv, rv) else {
+                    return Err(format!(
+                        "arithmetic operator '{}' requires exact numeric operands",
+                        op.as_str()
+                    ));
+                };
+                Ok(DomainPureVal::Num(format!("({} {} {})", l, op.as_str(), r)))
+            }
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                let lv = lower_domain_expr(left, env)?;
+                let rv = lower_domain_expr(right, env)?;
+                if lv.is_non_numeric_onto() || rv.is_non_numeric_onto() {
+                    return Err(
+                        "OntologicalCategoryMismatch: ordering comparison cannot be applied to non-numeric structural/vertex token"
+                            .to_string(),
+                    );
+                }
+                let (DomainPureVal::Num(l), DomainPureVal::Num(r)) = (lv, rv) else {
+                    return Err(format!(
+                        "ordering operator '{}' requires exact numeric operands",
+                        op.as_str()
+                    ));
+                };
+                Ok(DomainPureVal::Bool(format!(
+                    "({} {} {})",
+                    l,
+                    op.as_str(),
+                    r
+                )))
+            }
             BinaryOp::Eq | BinaryOp::NotEq => {
                 let lv = lower_domain_expr(left, env)?;
                 let rv = lower_domain_expr(right, env)?;
                 match (lv, rv) {
                     (DomainPureVal::Num(l), DomainPureVal::Num(r))
-                    | (DomainPureVal::Text(l), DomainPureVal::Text(r)) => {
-                        Ok(DomainPureVal::Num(format!("({} {} {})", l, op.as_str(), r)))
+                    | (DomainPureVal::Bool(l), DomainPureVal::Bool(r))
+                    | (DomainPureVal::Text(l), DomainPureVal::Text(r)) => Ok(DomainPureVal::Bool(
+                        format!("({} {} {})", l, op.as_str(), r),
+                    )),
+                    (DomainPureVal::Hinge0H(l), DomainPureVal::Hinge0H(r)) => {
+                        if *op == BinaryOp::Eq {
+                            Ok(DomainPureVal::Bool(format!(
+                                "(structural_eq({}, {}) == 1)",
+                                l, r
+                            )))
+                        } else {
+                            Ok(DomainPureVal::Bool(format!(
+                                "(structural_eq({}, {}) != 1)",
+                                l, r
+                            )))
+                        }
+                    }
+                    (DomainPureVal::Dwell0D, DomainPureVal::Dwell0D)
+                    | (DomainPureVal::Vertex0000, DomainPureVal::Vertex0000) => {
+                        if *op == BinaryOp::Eq {
+                            Ok(DomainPureVal::Bool("(1 == 1)".to_string()))
+                        } else {
+                            Ok(DomainPureVal::Bool("(1 != 1)".to_string()))
+                        }
                     }
                     (
                         DomainPureVal::Window { lo: l0, hi: h0 },
@@ -511,59 +676,52 @@ pub(crate) fn lower_domain_expr(expr: &Expr, env: &DomainPureEnv) -> Result<Doma
                     ) => {
                         let eq_s = format!("(({} == {}) and ({} == {}))", l0, l1, h0, h1);
                         if *op == BinaryOp::Eq {
-                            Ok(DomainPureVal::Num(eq_s))
+                            Ok(DomainPureVal::Bool(eq_s))
                         } else {
-                            Ok(DomainPureVal::Num(format!("(not {})", eq_s)))
+                            Ok(DomainPureVal::Bool(format!("(not {})", eq_s)))
                         }
                     }
-                    (DomainPureVal::NumSeq(k0, xs), DomainPureVal::NumSeq(k1, ys)) if k0 == k1 => {
-                        let eq_s = if xs.len() != ys.len() {
-                            "(0 == 1)".to_string()
-                        } else if xs.is_empty() {
-                            "(1 == 1)".to_string()
-                        } else {
-                            let parts: Vec<String> = xs
-                                .iter()
-                                .zip(ys.iter())
-                                .map(|(a, b)| format!("({} == {})", a, b))
-                                .collect();
-                            format!("({})", parts.join(" and "))
-                        };
+                    (DomainPureVal::EmptySeq(k0), DomainPureVal::EmptySeq(k1)) if k0 == k1 => {
                         if *op == BinaryOp::Eq {
-                            Ok(DomainPureVal::Num(eq_s))
+                            Ok(DomainPureVal::Bool("(1 == 1)".to_string()))
                         } else {
-                            Ok(DomainPureVal::Num(format!("(not {})", eq_s)))
+                            Ok(DomainPureVal::Bool("(1 != 1)".to_string()))
                         }
                     }
+                    (DomainPureVal::EmptySeq(k0), DomainPureVal::NumSeq(k1, ys))
+                    | (DomainPureVal::NumSeq(k0, ys), DomainPureVal::EmptySeq(k1))
+                    | (DomainPureVal::EmptySeq(k0), DomainPureVal::BoolSeq(k1, ys))
+                    | (DomainPureVal::BoolSeq(k0, ys), DomainPureVal::EmptySeq(k1))
+                        if k0 == k1 =>
+                    {
+                        let eq_s = format!("(len([{}]) < 0)", ys.join(", "));
+                        if *op == BinaryOp::Eq {
+                            Ok(DomainPureVal::Bool(eq_s))
+                        } else {
+                            Ok(DomainPureVal::Bool(format!("(not {})", eq_s)))
+                        }
+                    }
+                    (DomainPureVal::NumSeq(k0, xs), DomainPureVal::NumSeq(k1, ys))
+                    | (DomainPureVal::BoolSeq(k0, xs), DomainPureVal::BoolSeq(k1, ys))
+                        if k0 == k1 =>
+                    {
+                        let eq_s = format!(
+                            "([{}] {} [{}])",
+                            xs.join(", "),
+                            op.as_str(),
+                            ys.join(", ")
+                        );
+                        Ok(DomainPureVal::Bool(eq_s))
+                    }
+                    (a, b) if a.is_non_numeric_onto() || b.is_non_numeric_onto() => Err(
+                        "OntologicalCategoryMismatch: distinct ontological categories cannot be equated in D.E.C. lowering"
+                            .to_string(),
+                    ),
                     _ => Err(
                         "incompatible operand types for equality comparison in D.E.C. lowering"
                             .to_string(),
                     ),
                 }
-            }
-            BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq
-            | BinaryOp::And
-            | BinaryOp::Or => {
-                let DomainPureVal::Num(l) = lower_domain_expr(left, env)? else {
-                    return Err(format!(
-                        "operator '{}' requires numeric/boolean left operand",
-                        op.as_str()
-                    ));
-                };
-                let DomainPureVal::Num(r) = lower_domain_expr(right, env)? else {
-                    return Err(format!(
-                        "operator '{}' requires numeric/boolean right operand",
-                        op.as_str()
-                    ));
-                };
-                Ok(DomainPureVal::Num(format!("({} {} {})", l, op.as_str(), r)))
             }
         },
         Expr::Call { callee, .. } => Err(format!(
@@ -575,9 +733,9 @@ pub(crate) fn lower_domain_expr(expr: &Expr, env: &DomainPureEnv) -> Result<Doma
 
 pub(crate) fn lower_domain_bool_expr(expr: &Expr, env: &DomainPureEnv) -> Result<String, String> {
     match lower_domain_expr(expr, env)? {
-        DomainPureVal::Num(s) => Ok(s),
+        DomainPureVal::Bool(s) => Ok(s),
         _ => Err(format!(
-            "condition '{}' must evaluate to boolean/numeric in D.E.C. lowering",
+            "condition '{}' must evaluate to boolean in D.E.C. lowering",
             expr.to_canonical_string()
         )),
     }

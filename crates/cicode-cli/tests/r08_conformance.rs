@@ -9057,3 +9057,823 @@ fn w8_pass6_dec_jit_reserved_divzero_derive_over_when_asym_and_foreach_nonseq() 
         );
     }
 }
+
+#[test]
+fn w9_pass7_bool_type_ontology_vars_checked_windows_and_shortcircuit() {
+    let tmp = TempDirGuard::new("w9-pass7-closure");
+    let registry = LexiconRegistry::with_builtins().unwrap();
+
+    // =========================================================================
+    // 1. `[P0-L1.2]` Strict Boolean vs Numeric Type Separation (`c1a`..`c1d`)
+    // =========================================================================
+    let c1a_verify_int_zero = tmp.path().join("c1a_verify_int_zero.ci");
+    fs::write(
+        &c1a_verify_int_zero,
+        concat!(
+            "use lexicon core\n\n",
+            "scope c1a_verify_int_zero:\n",
+            "    given immutable count flag = 0\n",
+            "    step s1:\n",
+            "        verify flag strictly\n",
+            "        otherwise hold with HOLD_W9_C1A\n",
+            "    emit 10\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+
+    let c1b_when_int_one = tmp.path().join("c1b_when_int_one.ci");
+    fs::write(
+        &c1b_when_int_one,
+        concat!(
+            "use lexicon core\n\n",
+            "scope c1b_when_int_one:\n",
+            "    given immutable count flag = 1\n",
+            "    step guard:\n",
+            "        verify 1 == 1 strictly\n",
+            "        otherwise hold with HOLD_W9_GUARD\n",
+            "    step s1 after guard:\n",
+            "        when flag:\n",
+            "            derive from 11 yielding immutable count out\n",
+            "        otherwise:\n",
+            "            derive from 22 yielding immutable count out\n",
+            "    emit out\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+
+    let c1c_falsify_int_one = tmp.path().join("c1c_falsify_int_one.ci");
+    fs::write(
+        &c1c_falsify_int_one,
+        concat!(
+            "use lexicon core\n\n",
+            "scope c1c_falsify_int_one:\n",
+            "    given immutable count flag = 1\n",
+            "    step guard:\n",
+            "        verify 1 == 1 strictly\n",
+            "        otherwise hold with HOLD_W9_GUARD\n",
+            "    emit 10\n",
+            "    falsify when:\n",
+            "        flag\n"
+        ),
+    )
+    .unwrap();
+
+    let mut c1_nonbool_run_and_admit_cases: Vec<(String, PathBuf, &str)> = vec![
+        (
+            "c1a_verify_int_zero".to_string(),
+            c1a_verify_int_zero,
+            "verify/require predicate must evaluate to boolean",
+        ),
+        (
+            "c1b_when_int_one".to_string(),
+            c1b_when_int_one,
+            "when condition must evaluate to boolean",
+        ),
+        (
+            "c1c_falsify_int_one".to_string(),
+            c1c_falsify_int_one,
+            "falsify when condition must evaluate to boolean",
+        ),
+    ];
+
+    for (tag, expr_src, exp_msg) in [
+        ("c1d_not_zero", "not 0", "requires boolean operand"),
+        (
+            "c1d_int_and_bool",
+            "1 and true",
+            "logical operator requires boolean lhs",
+        ),
+        (
+            "c1d_bool_or_int",
+            "false or 0",
+            "logical operator requires boolean rhs",
+        ),
+    ] {
+        let p = tmp.path().join(format!("{}.ci", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope {}:\n",
+                    "    step s1:\n",
+                    "        verify ({}) strictly\n",
+                    "        otherwise hold with HOLD_W9_C1D\n",
+                    "    emit 1\n",
+                    "    falsify when:\n",
+                    "        1 == 0\n"
+                ),
+                tag, expr_src
+            ),
+        )
+        .unwrap();
+        c1_nonbool_run_and_admit_cases.push((tag.to_string(), p, exp_msg));
+    }
+
+    for (label, p, exp_msg) in &c1_nonbool_run_and_admit_cases {
+        let run_out = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            run_out.status.code(),
+            Some(2),
+            "[P0-L1.2] `cicode run` must fail closed (`exit 2`) on `{}`: stdout={} stderr={}",
+            label,
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run_out.stderr).contains(exp_msg),
+            "[P0-L1.2] expected `{}` in `cicode run` stderr for `{}`, got: {}",
+            exp_msg,
+            label,
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+
+    // Cross-type Bool vs Num equality (`true == 1`, `[true] == [1]`): rejected at admit in `jit` / `dec-aot`!
+    let mut c1_admit_only_cases: Vec<(String, PathBuf)> = Vec::new();
+    for (tag, expr_src) in [
+        ("c1d_bool_eq_int", "true == 1"),
+        ("c1d_seq_bool_eq_seq_int", "[true] == [1]"),
+    ] {
+        let p = tmp.path().join(format!("{}.ci", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope {}:\n",
+                    "    step s1:\n",
+                    "        verify ({}) strictly\n",
+                    "        otherwise hold with HOLD_W9_EQ\n",
+                    "    emit 1\n",
+                    "    falsify when:\n",
+                    "        1 == 0\n"
+                ),
+                tag, expr_src
+            ),
+        )
+        .unwrap();
+        c1_admit_only_cases.push((tag.to_string(), p));
+    }
+
+    // Domain backend compile checks (`dec-timeline` & `dec-markov`) reject non-boolean predicates & falsifiers
+    for (tag, verify_cond, falsify_cond) in [
+        ("tl_verify_zero", "0", "stride_bips < 1"),
+        ("tl_falsify_one", "stride_bips >= 1", "1"),
+        ("tl_not_one", "not 1", "stride_bips < 1"),
+    ] {
+        let p = tmp.path().join(format!("{}.ci", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\nuse lexicon bip_timeline\n\n",
+                    "scope {} frozen:\n",
+                    "    given immutable bip_reference reference_clock = \"clk_a\"\n",
+                    "    given exact count event_id = 1\n",
+                    "    given exact count initial_due = 0\n",
+                    "    given exact count stride_bips = 5\n",
+                    "    given immutable trace observations = [2, 12]\n",
+                    "    step verify_recurrence:\n",
+                    "        verify {} strictly\n",
+                    "        otherwise hold with HOLD_INVALID_BIP_RECURRENCE\n",
+                    "    step run_schedule after verify_recurrence:\n",
+                    "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+                    "        yielding immutable bip_schedule sched_out\n",
+                    "    emit sched_out\n",
+                    "    falsify when:\n",
+                    "        {}\n"
+                ),
+                tag, verify_cond, falsify_cond
+            ),
+        )
+        .unwrap();
+        let cmp_out = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-timeline"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            !cmp_out.status.success(),
+            "[P0-L1.2] `dec-timeline` must reject non-boolean condition in `{}`",
+            tag
+        );
+        c1_admit_only_cases.push((tag.to_string(), p));
+    }
+
+    for (tag, verify_cond, falsify_cond) in [
+        ("mk_verify_zero", "0", "1 == 0"),
+        ("mk_falsify_one", "1 == 1", "1"),
+    ] {
+        let p = tmp.path().join(format!("{}.ci", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\nuse lexicon markov\n\n",
+                    "scope {} frozen:\n",
+                    "    given immutable finite_model model\n",
+                    "    given immutable window cuts = (0, 4]\n",
+                    "    step guard:\n",
+                    "        verify {} strictly\n",
+                    "        otherwise hold with HOLD_W9_MK\n",
+                    "    step walk after guard:\n",
+                    "        propagate model over cuts\n",
+                    "        yielding immutable distribution dist_out\n",
+                    "    emit dist_out\n",
+                    "    falsify when:\n",
+                    "        {}\n"
+                ),
+                tag, verify_cond, falsify_cond
+            ),
+        )
+        .unwrap();
+        let cmp_out = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-markov"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            !cmp_out.status.success(),
+            "[P0-L1.2] `dec-markov` must reject non-boolean condition in `{}`",
+            tag
+        );
+        c1_admit_only_cases.push((tag.to_string(), p));
+    }
+
+    // =========================================================================
+    // 2. `[P0-L1.3]` Variable-Level Ontological Distinctness (`c1e` & `c1f`)
+    // =========================================================================
+    let mut onto_bad_files: Vec<(String, PathBuf)> = Vec::new();
+    for (tag, givens_and_step) in [
+        (
+            "c1e_vertex0000_eq_zero",
+            concat!(
+                "    given immutable value v = 0000\n",
+                "    given immutable count z = 0\n",
+                "    step s1:\n",
+                "        verify (v == z) strictly\n",
+                "        otherwise hold with HOLD_W9_C1E\n"
+            ),
+        ),
+        (
+            "c1e_propagated_vertex_eq_zero",
+            concat!(
+                "    given immutable value v = 0000\n",
+                "    given immutable count z = 0\n",
+                "    step s0:\n",
+                "        derive from v yielding immutable value v2\n",
+                "    step s1 after s0:\n",
+                "        verify (v2 == z) strictly\n",
+                "        otherwise hold with HOLD_W9_C1E_PROP\n"
+            ),
+        ),
+        (
+            "c1f_dwell0d_eq_zero",
+            concat!(
+                "    given immutable value d = 0_D\n",
+                "    given immutable count z = 0\n",
+                "    step s1:\n",
+                "        verify (d == z) strictly\n",
+                "        otherwise hold with HOLD_W9_C1F\n"
+            ),
+        ),
+        (
+            "c1f_hinge0h_eq_zero",
+            concat!(
+                "    given immutable value h = 0_H\n",
+                "    given immutable count z = 0\n",
+                "    step s1:\n",
+                "        verify (h == z) strictly\n",
+                "        otherwise hold with HOLD_W9_C1F_H\n"
+            ),
+        ),
+        (
+            "c1f_anchor008_eq_zero",
+            concat!(
+                "    given immutable value a = 00_8\n",
+                "    given immutable count z = 0\n",
+                "    step s1:\n",
+                "        verify (a == z) strictly\n",
+                "        otherwise hold with HOLD_W9_C1F_A\n"
+            ),
+        ),
+        (
+            "c1f_scopeb0_eq_zero",
+            concat!(
+                "    given immutable value b = B_0\n",
+                "    given immutable count z = 0\n",
+                "    step s1:\n",
+                "        verify (b == z) strictly\n",
+                "        otherwise hold with HOLD_W9_C1F_B\n"
+            ),
+        ),
+        (
+            "c1f_vertex_eq_dwell",
+            concat!(
+                "    given immutable value v = 0000\n",
+                "    given immutable value d = 0_D\n",
+                "    step s1:\n",
+                "        verify (v == d) strictly\n",
+                "        otherwise hold with HOLD_W9_C1F_VD\n"
+            ),
+        ),
+        (
+            "c1f_dwell_arith",
+            concat!(
+                "    given immutable value d = 0_D\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W9_GUARD\n",
+                "    step s1 after guard:\n",
+                "        derive from d + 1 yielding immutable count bad\n"
+            ),
+        ),
+        (
+            "c1f_count_bound_to_vertex",
+            concat!(
+                "    given immutable count bad_z = 0000\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W9_GUARD\n"
+            ),
+        ),
+    ] {
+        let src = format!(
+            "use lexicon core\n\nscope {}:\n{}    emit 0\n    falsify when:\n        1 == 0\n",
+            tag, givens_and_step
+        );
+        let rep = check_source(&format!("{}.ci", tag), &src, &registry, true);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code == "OntologicalCategoryMismatch"),
+            "[P0-L1.3] expected `OntologicalCategoryMismatch` on `{}`, got diags: {:?}",
+            tag,
+            rep.diagnostics
+        );
+        let p = tmp.path().join(format!("{}.ci", tag));
+        fs::write(&p, &src).unwrap();
+        let chk_out = Command::new(cicode_bin())
+            .args(["check", "--strict"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            !chk_out.status.success(),
+            "[P0-L1.3] `cicode check --strict` must reject `{}`",
+            tag
+        );
+        onto_bad_files.push((tag.to_string(), p));
+    }
+
+    // Valid homogeneous ontological comparisons (`v == 0000`, `d == 0_D`, `h == 0_H`, `z == 0`, `z != 5`)
+    let onto_valid = tmp.path().join("onto_valid.ci");
+    fs::write(
+        &onto_valid,
+        concat!(
+            "use lexicon core\n\n",
+            "scope onto_valid:\n",
+            "    given immutable value v = 0000\n",
+            "    given immutable value d = 0_D\n",
+            "    given immutable value h = 0_H\n",
+            "    given immutable count z = 0\n",
+            "    step s1:\n",
+            "        verify (v == 0000 and d == 0_D and h == 0_H and z == 0 and z != 5) strictly\n",
+            "        otherwise hold with HOLD_W9_ONTO_OK\n",
+            "    emit 42\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+    let onto_ok_run = Command::new(cicode_bin())
+        .args(["run", "--json"])
+        .arg(&onto_valid)
+        .output()
+        .unwrap();
+    assert!(
+        onto_ok_run.status.success(),
+        "valid homogeneous ontological equality must succeed in `cicode run`: stderr={}",
+        String::from_utf8_lossy(&onto_ok_run.stderr)
+    );
+    let onto_ok_json = parse_json(&String::from_utf8_lossy(&onto_ok_run.stdout)).unwrap();
+    assert_eq!(
+        onto_ok_json.get("status").and_then(JsonValue::as_str),
+        Some("COMPLETED")
+    );
+
+    // =========================================================================
+    // 3. `[P1-L1.6]` Runtime Window Validation (`start <= end` & Integer Bounds)
+    //    AND Short-Circuiting `and` / `or` Parity
+    // =========================================================================
+    let c3a_invalid_window_5_2 = tmp.path().join("c3a_invalid_window_5_2.ci");
+    fs::write(
+        &c3a_invalid_window_5_2,
+        concat!(
+            "use lexicon core\n\n",
+            "scope c3a_invalid_window_5_2:\n",
+            "    step s1:\n",
+            "        verify (5, 2] == (5, 2] strictly\n",
+            "        otherwise hold with HOLD_W9_C3A\n",
+            "    emit 1\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+
+    let c3b_fractional_window = tmp.path().join("c3b_fractional_window.ci");
+    fs::write(
+        &c3b_fractional_window,
+        concat!(
+            "use lexicon core\n\n",
+            "scope c3b_fractional_window:\n",
+            "    step s1:\n",
+            "        verify (1 / 2, 3] == (1 / 2, 3] strictly\n",
+            "        otherwise hold with HOLD_W9_C3B\n",
+            "    emit 1\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+
+    for (label, p) in [
+        ("c3a_invalid_window_5_2", &c3a_invalid_window_5_2),
+        ("c3b_fractional_window", &c3b_fractional_window),
+    ] {
+        let run_out = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            run_out.status.code(),
+            Some(2),
+            "[P1-L1.6] `cicode run` must reject `{}` with exit 2",
+            label
+        );
+    }
+
+    let valid_window = tmp.path().join("c3_valid_window.ci");
+    fs::write(
+        &valid_window,
+        concat!(
+            "use lexicon core\n\n",
+            "scope c3_valid_window:\n",
+            "    given immutable count a = 4\n",
+            "    step s1:\n",
+            "        verify (a / 2, 5] == (2, 5] strictly\n",
+            "        otherwise hold with HOLD_W9_WIN_OK\n",
+            "    emit 99\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+
+    let true_or_divzero = tmp.path().join("true_or_divzero.ci");
+    fs::write(
+        &true_or_divzero,
+        concat!(
+            "use lexicon core\n\n",
+            "scope true_or_divzero:\n",
+            "    step s1:\n",
+            "        verify (true or ((1 / 0) == 1)) strictly\n",
+            "        otherwise hold with HOLD_W9_OR_SC\n",
+            "    emit 77\n",
+            "    falsify when:\n",
+            "        false and ((1 / 0) == 1)\n"
+        ),
+    )
+    .unwrap();
+
+    let false_and_divzero = tmp.path().join("false_and_divzero.ci");
+    fs::write(
+        &false_and_divzero,
+        concat!(
+            "use lexicon core\n\n",
+            "scope false_and_divzero:\n",
+            "    step s1:\n",
+            "        verify (not (false and ((1 / 0) == 1))) strictly\n",
+            "        otherwise hold with HOLD_W9_AND_SC\n",
+            "    emit 88\n",
+            "    falsify when:\n",
+            "        not (true or ((1 / 0) == 1))\n"
+        ),
+    )
+    .unwrap();
+
+    let non_shortcircuit_divzero = tmp.path().join("non_shortcircuit_divzero.ci");
+    fs::write(
+        &non_shortcircuit_divzero,
+        concat!(
+            "use lexicon core\n\n",
+            "scope non_shortcircuit_divzero:\n",
+            "    step s1:\n",
+            "        verify (false or ((1 / 0) == 1)) strictly\n",
+            "        otherwise hold with HOLD_W9_NOSC\n",
+            "    emit 55\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+
+    for (label, p, exp_emit) in [
+        ("c3_valid_window", &valid_window, 99i128),
+        ("true_or_divzero", &true_or_divzero, 77i128),
+        ("false_and_divzero", &false_and_divzero, 88i128),
+    ] {
+        let run_out = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(p)
+            .output()
+            .unwrap();
+        assert!(
+            run_out.status.success(),
+            "`{}` must succeed in `cicode run`: stderr={}",
+            label,
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let j = parse_json(&String::from_utf8_lossy(&run_out.stdout)).unwrap();
+        assert_eq!(
+            j.get("status").and_then(JsonValue::as_str),
+            Some("COMPLETED")
+        );
+        assert_eq!(
+            j.get("emits")
+                .and_then(JsonValue::as_object)
+                .and_then(|m| m.values().next())
+                .and_then(JsonValue::as_int),
+            Some(exp_emit)
+        );
+    }
+
+    let nosc_run = Command::new(cicode_bin())
+        .args(["run", "--json"])
+        .arg(&non_shortcircuit_divzero)
+        .output()
+        .unwrap();
+    assert_eq!(
+        nosc_run.status.code(),
+        Some(2),
+        "non-short-circuiting `false or ((1 / 0) == 1)` must trap in `cicode run`"
+    );
+
+    // =========================================================================
+    // 4. Live `cicode jit` + `cicode run --backend dec-aot` Conformance Parity
+    // =========================================================================
+    let Some((dec_bin, aod_root)) = live_jit_env() else {
+        return;
+    };
+
+    // (a) All `[P0-L1.2]` non-boolean cases fail closed at `admit` (`exit 66` in `jit`, `exit 2` in `dec-aot`)
+    for (label, p) in c1_nonbool_run_and_admit_cases
+        .iter()
+        .map(|(l, p, _)| (l.as_str(), p))
+        .chain(c1_admit_only_cases.iter().map(|(l, p)| (l.as_str(), p)))
+    {
+        let jit_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            jit_out.status.code(),
+            Some(66),
+            "[P0-L1.2] expected `exit 66` (`[admit / unsupported_feature]`) in `cicode jit` for `{}`: stderr={}",
+            label,
+            String::from_utf8_lossy(&jit_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&jit_out.stderr).contains("[admit / unsupported_feature]"),
+            "[P0-L1.2] expected `[admit / unsupported_feature]` in `cicode jit` stderr for `{}`, got: {}",
+            label,
+            String::from_utf8_lossy(&jit_out.stderr)
+        );
+
+        if !label.starts_with("tl_") && !label.starts_with("mk_") {
+            let aot_out = Command::new(cicode_bin())
+                .args(["run", "--backend", "dec-aot", "--dec-bin"])
+                .arg(&dec_bin)
+                .arg("-I")
+                .arg(&aod_root)
+                .arg(p)
+                .output()
+                .unwrap();
+            assert_eq!(
+                aot_out.status.code(),
+                Some(2),
+                "[P0-L1.2] expected `exit 2` in `dec-aot` for `{}`: stderr={}",
+                label,
+                String::from_utf8_lossy(&aot_out.stderr)
+            );
+        }
+    }
+
+    // (b) Boolean `predicate` premise `--operand` & positional CLI parsing (`"true"`/`"false"` only, rejecting `"1"`/`"0"`)
+    let bool_premise = tmp.path().join("bool_premise.ci");
+    fs::write(
+        &bool_premise,
+        concat!(
+            "use lexicon core\n",
+            "define noun predicate\n\n",
+            "scope bool_premise:\n",
+            "    given immutable predicate p = true\n",
+            "    step guard:\n",
+            "        verify 1 == 1 strictly\n",
+            "        otherwise hold with HOLD_W9_BP\n",
+            "    emit p\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+    let bp_ok_op = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .args(["--operand", "p=false"])
+        .arg(&bool_premise)
+        .output()
+        .unwrap();
+    assert!(
+        bp_ok_op.status.success(),
+        "`--operand p=false` must succeed on boolean premise: {}",
+        String::from_utf8_lossy(&bp_ok_op.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&bp_ok_op.stdout).trim(), "0");
+
+    let bp_bad_op = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .args(["--operand", "p=1"])
+        .arg(&bool_premise)
+        .output()
+        .unwrap();
+    assert_eq!(
+        bp_bad_op.status.code(),
+        Some(66),
+        "`--operand p=1` must fail closed (`exit 66` `[admit / invalid_operand]`) on boolean premise: stderr={}",
+        String::from_utf8_lossy(&bp_bad_op.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bp_bad_op.stderr).contains("[admit / invalid_operand]"),
+        "expected `[admit / invalid_operand]` in stderr, got: {}",
+        String::from_utf8_lossy(&bp_bad_op.stderr)
+    );
+
+    let bp_bad_cli = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&bool_premise)
+        .args(["--", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bp_bad_cli.status.code(),
+        Some(74),
+        "positional `-- 1` must trap (`exit 74`) on boolean premise: stderr={}",
+        String::from_utf8_lossy(&bp_bad_cli.stderr)
+    );
+
+    // (c) `[P0-L1.3]` Ontological variable mismatches fail closed (`exit 65`) in `cicode jit`,
+    //     while valid homogeneous `onto_valid` succeeds (`exit 0`, `"42"`) in `jit` and `dec-aot`!
+    for (label, p) in [&onto_bad_files[0], &onto_bad_files[1], &onto_bad_files[2]] {
+        let jit_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            jit_out.status.code(),
+            Some(65),
+            "[P0-L1.3] expected `exit 65` compile rejection in `cicode jit` for `{}`: stderr={}",
+            label,
+            String::from_utf8_lossy(&jit_out.stderr)
+        );
+    }
+
+    // (d) Valid homogeneous ontological comparisons, valid windows, and short-circuiting `or`/`and`
+    //     all succeed with identical outputs across `cicode jit` and `cicode run --backend dec-aot`!
+    for (label, p, exp_out) in [
+        ("onto_valid", &onto_valid, "42"),
+        ("c3_valid_window", &valid_window, "99"),
+        ("true_or_divzero", &true_or_divzero, "77"),
+        ("false_and_divzero", &false_and_divzero, "88"),
+    ] {
+        for args in [
+            vec!["jit", "--dec-bin"],
+            vec!["run", "--backend", "dec-aot", "--dec-bin"],
+        ] {
+            let out = Command::new(cicode_bin())
+                .args(&args)
+                .arg(&dec_bin)
+                .arg("-I")
+                .arg(&aod_root)
+                .arg(p)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "`{}` must succeed under {:?}: stderr={}",
+                label,
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                exp_out,
+                "unexpected stdout for `{}` under {:?}",
+                label,
+                args
+            );
+        }
+    }
+
+    // (e) `[P1-L1.6]` Invalid windows (`(5, 2]`, `(1 / 2, 3]`) and non-short-circuiting div-zero
+    //     trap at runtime (`exit 74` in `cicode jit`, non-zero in `dec-aot`), including in `dec-timeline`!
+    let tl_bad_window = tmp.path().join("tl_bad_window_5_2.ci");
+    fs::write(
+        &tl_bad_window,
+        concat!(
+            "use lexicon core\nuse lexicon bip_timeline\n\n",
+            "scope tl_bad_window_5_2 frozen:\n",
+            "    given immutable bip_reference reference_clock = \"clk_a\"\n",
+            "    given exact count event_id = 1\n",
+            "    given exact count initial_due = 0\n",
+            "    given exact count stride_bips = 5\n",
+            "    given immutable trace observations = [2, 12]\n",
+            "    step verify_recurrence:\n",
+            "        verify stride_bips >= 1 and initial_due >= 0 strictly\n",
+            "        otherwise hold with HOLD_INVALID_BIP_RECURRENCE\n",
+            "    step run_schedule after verify_recurrence:\n",
+            "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+            "        yielding immutable bip_schedule sched_out\n",
+            "    emit sched_out\n",
+            "    falsify when:\n",
+            "        (5, 2] != (5, 2]\n"
+        ),
+    )
+    .unwrap();
+
+    for (label, p, test_aot) in [
+        ("c3a_invalid_window_5_2", &c3a_invalid_window_5_2, true),
+        ("c3b_fractional_window", &c3b_fractional_window, true),
+        ("non_shortcircuit_divzero", &non_shortcircuit_divzero, true),
+        ("tl_bad_window_5_2", &tl_bad_window, false),
+    ] {
+        let jit_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            jit_out.status.code(),
+            Some(74),
+            "[P1-L1.6] expected `exit 74` runtime trap in `cicode jit` for `{}`: stderr={}",
+            label,
+            String::from_utf8_lossy(&jit_out.stderr)
+        );
+
+        if test_aot {
+            let aot_out = Command::new(cicode_bin())
+                .args(["run", "--backend", "dec-aot", "--dec-bin"])
+                .arg(&dec_bin)
+                .arg("-I")
+                .arg(&aod_root)
+                .arg(p)
+                .output()
+                .unwrap();
+            assert!(
+                !aot_out.status.success(),
+                "[P1-L1.6] expected non-zero runtime trap in `dec-aot` for `{}`",
+                label
+            );
+        }
+    }
+}
