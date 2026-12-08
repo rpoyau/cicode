@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
-use cicode_core::dag::{
-    ActionIr, BindingIr, CiDag, NodeIr, PremiseIr, QuarantineZoneIr, StepMode,
-};
+use cicode_core::dag::{ActionIr, BindingIr, CiDag, NodeIr, PremiseIr, QuarantineZoneIr, StepMode};
 use cicode_core::diagnostics::{Diagnostic, RuleAnchor, Severity};
+use cicode_core::json::JsonValue;
 use cicode_core::lexicon::{ActiveLexicon, BannedKind, EffectClass, LexiconRegistry};
 use cicode_core::rubric::CiRubric;
 use cicode_core::sha256::sha256_hex;
 
-use crate::ast::{ActionClause, Expr, Program, ScopeDecl, StepDecl, Stmt};
+use crate::ast::{ActionClause, BinaryOp, Expr, Program, ScopeDecl, StepDecl, Stmt, UnaryOp};
+use crate::compact_manual::{CompactCatalog, expand_compact_bytes, is_compact_source};
 use crate::parser::parse_source;
 
 #[derive(Clone, Debug)]
@@ -17,24 +19,102 @@ pub struct CheckResult {
     pub dags: Vec<CiDag>,
     pub diagnostics: Vec<Diagnostic>,
     pub rubric: CiRubric,
+    pub exported_declarations: BTreeMap<String, JsonValue>,
+    pub imported_declarations: BTreeMap<String, JsonValue>,
 }
 
 #[derive(Clone, Debug)]
 struct VarInfo {
+    noun_type: String,
+    is_foundation_null: bool,
+    onto_atom: Option<OntoAtom>,
     producer_step: Option<String>,
     tainted: bool,
     quarantine_zone: Option<String>,
 }
 
-/// Parse, run all 6 compile-time firewalls, compute the 8-bit `CiRubric`, and build canonical `CiDag`s.
+/// Parse, run all compile-time firewalls, compute the 8-bit `CiRubric`, and build canonical `CiDag`s.
 pub fn check_source(
     file: &str,
     source: &str,
     registry: &LexiconRegistry,
     strict: bool,
 ) -> CheckResult {
-    let (program, mut diagnostics) = parse_source(file, source, registry);
-    let source_sha256 = sha256_hex(source.as_bytes());
+    let inferred_base = Path::new(file)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.exists());
+    check_source_with_base(file, source, inferred_base, registry, strict)
+}
+
+pub fn check_source_with_base(
+    file: &str,
+    source: &str,
+    base_dir: Option<&Path>,
+    registry: &LexiconRegistry,
+    strict: bool,
+) -> CheckResult {
+    // Transparently expand compact structured-English (`use manual ...` / `use timeline ...`) when passed directly.
+    let mut pre_diagnostics = Vec::new();
+    let effective_source_owned: Option<String> = if is_compact_source(source) {
+        let cat = CompactCatalog::builtin_manuals();
+        match expand_compact_bytes(source.as_bytes(), &cat) {
+            Ok(exp) => Some(exp.expanded_source),
+            Err(err) => {
+                pre_diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: err.code.clone(),
+                    rule: RuleAnchor::Ci7AnchorsPrecise,
+                    file: file.to_string(),
+                    line: err.line,
+                    column: err.column,
+                    message: err.message,
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if !pre_diagnostics.is_empty() {
+        let mut rubric = CiRubric::new();
+        rubric.apply_diagnostics(&pre_diagnostics);
+        return CheckResult {
+            program: Program::default(),
+            dags: Vec::new(),
+            diagnostics: pre_diagnostics,
+            rubric,
+            exported_declarations: BTreeMap::new(),
+            imported_declarations: BTreeMap::new(),
+        };
+    }
+
+    let effective_source = effective_source_owned.as_deref().unwrap_or(source);
+    let (program, diagnostics) = parse_source(file, effective_source, registry);
+    let source_sha256 = sha256_hex(effective_source.as_bytes());
+    check_program_with_base(
+        file,
+        program,
+        &source_sha256,
+        diagnostics,
+        base_dir,
+        registry,
+        strict,
+    )
+}
+
+pub fn check_program_with_base(
+    file: &str,
+    program: Program,
+    source_sha256: &str,
+    mut diagnostics: Vec<Diagnostic>,
+    base_dir: Option<&Path>,
+    registry: &LexiconRegistry,
+    strict: bool,
+) -> CheckResult {
+    let source_sha256 = source_sha256.to_string();
 
     let mut requested_lex = Vec::new();
     for (name, line) in &program.use_lexicons {
@@ -47,7 +127,7 @@ pub fn check_source(
                 line: *line,
                 column: 1,
                 message: format!("Unknown lexicon '{}'.", name),
-                suggested_fix: Some("Use 'core', 'ci_agent', 'ci_causal', 'aod', or load a pack via --lexicon-dir.".to_string()),
+                suggested_fix: Some("Use 'core', 'ci_agent', 'ci_causal', 'aod', 'markov', or load a pack via --lexicon-dir.".to_string()),
                 hoisted: false,
             });
         } else {
@@ -65,7 +145,7 @@ pub fn check_source(
         user_nouns.push(nd.name.clone());
     }
 
-    if program.scopes.is_empty() && diagnostics.is_empty() {
+    if program.scopes.is_empty() && program.declarations.is_empty() && diagnostics.is_empty() {
         diagnostics.push(Diagnostic {
             severity: Severity::Error,
             code: "EmptyProgram".to_string(),
@@ -74,12 +154,189 @@ pub fn check_source(
             line: 1,
             column: 1,
             message: "Program declares zero scopes.".to_string(),
-            suggested_fix: Some("Declare at least one 'scope <name>:' block.".to_string()),
+            suggested_fix: Some(
+                "Declare at least one 'scope <name>:' or 'declaration <id> version <n>:' block."
+                    .to_string(),
+            ),
             hoisted: false,
         });
     }
 
     let mut dags = Vec::new();
+    let mut exported_declarations = BTreeMap::new();
+    let mut imported_declarations = BTreeMap::new();
+
+    // Check exported declarations (`MAIN_DECLARATION`).
+    for decl in &program.declarations {
+        if decl.owner.repository.trim().is_empty()
+            || decl.owner.commit.trim().is_empty()
+            || decl.owner.tree.trim().is_empty()
+            || decl.source.driver.trim().is_empty()
+            || decl.source.unit.trim().is_empty()
+            || decl.source.blob.trim().is_empty()
+            || decl.source.sha256.trim().is_empty()
+            || decl.premises.is_empty()
+        {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "IncompleteDeclarationBinding".to_string(),
+                rule: RuleAnchor::Ci1PremisesFixed,
+                file: file.to_string(),
+                line: decl.line,
+                column: 1,
+                message: format!(
+                    "Declaration '{}' must specify non-empty owner, source (driver/unit/blob/sha256), and premises labels.",
+                    decl.semantic_id
+                ),
+                suggested_fix: None,
+                hoisted: false,
+            });
+        }
+        let mut decl_diags = Vec::new();
+        let mut dag = check_scope(
+            file,
+            &source_sha256,
+            &decl.scope,
+            &active,
+            &user_nouns,
+            strict,
+            &mut decl_diags,
+        );
+        // Include foundation and declaration fingerprint into the declaration's graph identity.
+        let desc = decl.to_descriptor_json(&active.pins);
+        if exported_declarations.contains_key(&decl.semantic_id) {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "DuplicateDeclarationId".to_string(),
+                rule: RuleAnchor::Ci7AnchorsPrecise,
+                file: file.to_string(),
+                line: decl.line,
+                column: 1,
+                message: format!("Duplicate declaration semantic ID '{}'.", decl.semantic_id),
+                suggested_fix: None,
+                hoisted: false,
+            });
+        } else {
+            exported_declarations.insert(decl.semantic_id.clone(), desc);
+        }
+        diagnostics.extend(decl_diags);
+        if !program.foundations.is_empty() {
+            dag.lexicon_pins.insert(
+                "foundation".to_string(),
+                program.foundations[0].semantic_id.clone(),
+            );
+            dag.graph_sha256 = dag.compute_graph_sha256();
+        }
+        dags.push(dag);
+    }
+
+    // Resolve and verify imported declarations (`use declaration <id> from "<path>" sha256 "<hex>"`).
+    let mut required_open_roles: Vec<(String, String, String)> = Vec::new();
+    for ud in &program.use_declarations {
+        let resolved_path = match base_dir {
+            Some(b) => b.join(&ud.from_path),
+            None => Path::new(&ud.from_path).to_path_buf(),
+        };
+        let Ok(up_text) = fs::read_to_string(&resolved_path) else {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "DeclarationNotFound".to_string(),
+                rule: RuleAnchor::Ci1PremisesFixed,
+                file: file.to_string(),
+                line: ud.line,
+                column: ud.column,
+                message: format!(
+                    "Cannot read imported declaration '{}' at '{}'.",
+                    ud.semantic_id,
+                    resolved_path.display()
+                ),
+                suggested_fix: None,
+                hoisted: false,
+            });
+            continue;
+        };
+        let up_res = check_source_with_base(
+            &resolved_path.to_string_lossy(),
+            &up_text,
+            resolved_path.parent(),
+            registry,
+            true,
+        );
+        if !up_res.rubric.is_converged() {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "InvalidImportedDeclaration".to_string(),
+                rule: RuleAnchor::Ci8DagClosed,
+                file: file.to_string(),
+                line: ud.line,
+                column: ud.column,
+                message: format!(
+                    "Upstream declaration file '{}' failed strict check.",
+                    resolved_path.display()
+                ),
+                suggested_fix: None,
+                hoisted: false,
+            });
+            continue;
+        }
+        let Some(desc) = up_res.exported_declarations.get(&ud.semantic_id) else {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "UnknownDeclarationId".to_string(),
+                rule: RuleAnchor::Ci7AnchorsPrecise,
+                file: file.to_string(),
+                line: ud.line,
+                column: ud.column,
+                message: format!(
+                    "Upstream file '{}' does not export declaration '{}'.",
+                    resolved_path.display(),
+                    ud.semantic_id
+                ),
+                suggested_fix: None,
+                hoisted: false,
+            });
+            continue;
+        };
+        let actual_sha = desc
+            .get("declaration_sha256")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
+        if actual_sha != ud.expected_sha256 {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "DeclarationDigestMismatch".to_string(),
+                rule: RuleAnchor::Ci8DagClosed,
+                file: file.to_string(),
+                line: ud.line,
+                column: ud.column,
+                message: format!(
+                    "Stale or mutated declaration import '{}': expected sha256 '{}', observed '{}'.",
+                    ud.semantic_id, ud.expected_sha256, actual_sha
+                ),
+                suggested_fix: Some(format!("Refresh pinned declaration digest to '{}'.", actual_sha)),
+                hoisted: false,
+            });
+            continue;
+        }
+        if let Some(roles_arr) = desc.get("roles").and_then(JsonValue::as_array) {
+            for r in roles_arr {
+                if r.get("open").and_then(JsonValue::as_bool) == Some(true) {
+                    if let (Some(rname), Some(rnoun)) = (
+                        r.get("name").and_then(JsonValue::as_str),
+                        r.get("noun_type").and_then(JsonValue::as_str),
+                    ) {
+                        required_open_roles.push((
+                            ud.semantic_id.clone(),
+                            rname.to_string(),
+                            rnoun.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        imported_declarations.insert(ud.semantic_id.clone(), desc.clone());
+    }
+
     let mut seen_scopes = BTreeSet::new();
     for sc in &program.scopes {
         if !seen_scopes.insert(sc.name.clone()) {
@@ -96,7 +353,7 @@ pub fn check_source(
             });
         }
         let mut sc_diags = Vec::new();
-        let dag = check_scope(
+        let mut dag = check_scope(
             file,
             &source_sha256,
             sc,
@@ -105,6 +362,26 @@ pub fn check_source(
             strict,
             &mut sc_diags,
         );
+
+        // Enforce that consumer scopes importing a declaration instantiate all open roles with concrete witnesses.
+        if !required_open_roles.is_empty() {
+            verify_consumer_declaration_roles(file, sc, &required_open_roles, &mut sc_diags);
+            for (decl_id, desc) in &imported_declarations {
+                if let Some(fp) = desc.get("declaration_sha256").and_then(JsonValue::as_str) {
+                    dag.lexicon_pins
+                        .insert(format!("decl:{}", decl_id), fp.to_string());
+                }
+            }
+            dag.graph_sha256 = dag.compute_graph_sha256();
+        }
+        if !program.foundations.is_empty() {
+            dag.lexicon_pins.insert(
+                "foundation".to_string(),
+                program.foundations[0].semantic_id.clone(),
+            );
+            dag.graph_sha256 = dag.compute_graph_sha256();
+        }
+
         diagnostics.extend(sc_diags);
         dags.push(dag);
     }
@@ -120,6 +397,90 @@ pub fn check_source(
         dags,
         diagnostics,
         rubric,
+        exported_declarations,
+        imported_declarations,
+    }
+}
+
+fn verify_consumer_declaration_roles(
+    file: &str,
+    sc: &ScopeDecl,
+    required_open_roles: &[(String, String, String)],
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut provided: BTreeMap<String, (String, bool, bool)> = BTreeMap::new();
+    for g in &sc.givens {
+        let is_open = g.adjectives.iter().any(|a| a == "open") && g.default_expr.is_none();
+        let has_witness = g.default_expr.is_some()
+            && !g
+                .default_expr
+                .as_ref()
+                .is_some_and(|e| matches!(e, Expr::Null | Expr::FoundationNull));
+        provided.insert(g.name.clone(), (g.noun_type.clone(), is_open, has_witness));
+    }
+    for st in &sc.steps {
+        let mut yielded = Vec::new();
+        collect_yield_bindings(&st.body, &mut yielded);
+        for (bname, bnoun) in yielded {
+            provided.insert(bname, (bnoun, false, true));
+        }
+    }
+
+    for (decl_id, role_name, expected_noun) in required_open_roles {
+        match provided.get(role_name) {
+            None => {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "MissingDeclarationRole".to_string(),
+                    rule: RuleAnchor::Ci1PremisesFixed,
+                    file: file.to_string(),
+                    line: sc.line,
+                    column: 5,
+                    message: format!(
+                        "Scope '{}' imports '{}', which requires open role '{}' (noun '{}') to be bound to a concrete witness.",
+                        sc.name, decl_id, role_name, expected_noun
+                    ),
+                    suggested_fix: Some(format!(
+                        "Supply 'given immutable {} {} = <witness>' or yield '{}' in a step.",
+                        expected_noun, role_name, role_name
+                    )),
+                    hoisted: false,
+                });
+            }
+            Some((actual_noun, is_open, has_witness)) => {
+                if actual_noun != expected_noun {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "AlteredDeclarationRole".to_string(),
+                        rule: RuleAnchor::Ci1PremisesFixed,
+                        file: file.to_string(),
+                        line: sc.line,
+                        column: 5,
+                        message: format!(
+                            "Role '{}' for declaration '{}' requires noun type '{}', found '{}'.",
+                            role_name, decl_id, expected_noun, actual_noun
+                        ),
+                        suggested_fix: None,
+                        hoisted: false,
+                    });
+                } else if *is_open || !*has_witness {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "UnwitnessedDeclarationRole".to_string(),
+                        rule: RuleAnchor::Ci1PremisesFixed,
+                        file: file.to_string(),
+                        line: sc.line,
+                        column: 5,
+                        message: format!(
+                            "Role '{}' for declaration '{}' remains open/unwitnessed at application scope '{}'.",
+                            role_name, decl_id, sc.name
+                        ),
+                        suggested_fix: None,
+                        hoisted: false,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -138,7 +499,11 @@ fn check_scope(
     // Firewall 2 (CI1 / AF4): Midstream premise smuggling is forbidden.
     for mg in &sc.midstream_givens {
         diags.push(Diagnostic {
-            severity: if strict { Severity::Error } else { Severity::Warning },
+            severity: if strict {
+                Severity::Error
+            } else {
+                Severity::Warning
+            },
             code: "MidstreamPremiseForbidden".to_string(),
             rule: RuleAnchor::Af4NoMidstreamImports,
             file: file.to_string(),
@@ -148,20 +513,108 @@ fn check_scope(
                 "Midstream premise 'given {} {}' declared after steps have begun.",
                 mg.noun_type, mg.name
             ),
-            suggested_fix: Some("Hoist all 'given' premises to the top of the scope before the first 'step'.".to_string()),
+            suggested_fix: Some(
+                "Hoist all 'given' premises to the top of the scope before the first 'step'."
+                    .to_string(),
+            ),
             hoisted: !strict,
         });
     }
+
+    let empty_locals: BTreeMap<String, Option<OntoAtom>> = BTreeMap::new();
 
     // Check upfront `given` premises.
     for g in &sc.givens {
         check_banned_word(file, &g.name, g.line, active, diags);
         check_adjectives_and_noun(file, &g.adjectives, &g.noun_type, g.line, active, diags);
         if let Some(dom) = &g.domain_expr {
-            check_expr_refs(file, dom, g.line, &env, active, None, None, &BTreeSet::new(), diags);
+            check_expr_ontology(file, dom, g.line, &env, &empty_locals, diags);
+            check_expr_refs(
+                file,
+                dom,
+                g.line,
+                &env,
+                active,
+                None,
+                None,
+                &empty_locals,
+                diags,
+            );
         }
+        let mut is_foundation_null = false;
+        let mut def_oa = None;
         if let Some(def) = &g.default_expr {
-            check_expr_refs(file, def, g.line, &env, active, None, None, &BTreeSet::new(), diags);
+            check_expr_ontology(file, def, g.line, &env, &empty_locals, diags);
+            check_expr_refs(
+                file,
+                def,
+                g.line,
+                &env,
+                active,
+                None,
+                None,
+                &empty_locals,
+                diags,
+            );
+            def_oa = classify_onto_atom(def, &env, &empty_locals);
+            if matches!(g.noun_type.as_str(), "count" | "ratio")
+                && def_oa.is_some_and(OntoAtom::is_non_numeric_onto_token)
+            {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "OntologicalCategoryMismatch".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: file.to_string(),
+                    line: g.line,
+                    column: 5,
+                    message: format!(
+                        "Cannot bind non-numeric structural/address token to numeric '{}' premise '{}'.",
+                        g.noun_type, g.name
+                    ),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
+            if def.contains_foundation_null() {
+                is_foundation_null = true;
+                if g.noun_type != "foundation_identity" {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "IllicitNullInfinityCoercion".to_string(),
+                        rule: RuleAnchor::Rf1DistinctionPrecedes,
+                        file: file.to_string(),
+                        line: g.line,
+                        column: 5,
+                        message: format!(
+                            "Cannot coerce foundational Null/∞ to premise '{}' of finite type '{}'.",
+                            g.name, g.noun_type
+                        ),
+                        suggested_fix: Some("Bind foundational Null ≡ ∞ via top-level 'foundation Null ≡ ∞' or a dedicated 'foundation_identity' noun.".to_string()),
+                        hoisted: false,
+                    });
+                }
+            }
+            if matches!(def, Expr::Null)
+                && matches!(
+                    g.noun_type.as_str(),
+                    "count" | "ratio" | "score" | "distribution" | "window" | "state"
+                )
+            {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "IllicitNullInfinityCoercion".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: file.to_string(),
+                    line: g.line,
+                    column: 5,
+                    message: format!(
+                        "Cannot assign null to finite numeric/state/distribution premise '{}' ('{}').",
+                        g.name, g.noun_type
+                    ),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
         }
         if env.contains_key(&g.name) {
             diags.push(Diagnostic {
@@ -177,9 +630,19 @@ fn check_scope(
             });
         }
         let tainted = g.adjectives.iter().any(|a| active.is_tainting_adjective(a));
+        let onto_atom = if is_foundation_null {
+            Some(OntoAtom::FoundationNull)
+        } else {
+            def_oa.or_else(|| {
+                matches!(g.noun_type.as_str(), "count" | "ratio").then_some(OntoAtom::Numeric)
+            })
+        };
         env.insert(
             g.name.clone(),
             VarInfo {
+                noun_type: g.noun_type.clone(),
+                is_foundation_null,
+                onto_atom,
                 producer_step: None,
                 tainted,
                 quarantine_zone: None,
@@ -209,7 +672,9 @@ fn check_scope(
                 line: st.line,
                 column: 5,
                 message: format!("Duplicate step identifier '{}'.", st.name),
-                suggested_fix: Some("Rename one of the steps so every DAG node ID is unique.".to_string()),
+                suggested_fix: Some(
+                    "Rename one of the steps so every DAG node ID is unique.".to_string(),
+                ),
                 hoisted: false,
             });
         } else {
@@ -217,13 +682,52 @@ fn check_scope(
         }
     }
 
+    // Order step checking by explicit `after` causal edges (breaking ties by lexical index so
+    // forward references without an explicit `after` edge still trigger ForwardReferenceForbidden).
+    let step_count = sc.steps.len();
+    let mut after_in_deg = vec![0usize; step_count];
+    let mut after_dependents: Vec<Vec<usize>> = vec![Vec::new(); step_count];
+    for (idx, st) in sc.steps.iter().enumerate() {
+        let mut unique_deps = BTreeSet::new();
+        for dep in &st.after {
+            if let Some(&dep_idx) = step_order_map.get(dep) {
+                if dep_idx != idx && unique_deps.insert(dep_idx) {
+                    after_in_deg[idx] += 1;
+                    after_dependents[dep_idx].push(idx);
+                }
+            }
+        }
+    }
+    let mut ready_steps: BTreeSet<usize> =
+        (0..step_count).filter(|&i| after_in_deg[i] == 0).collect();
+    let mut step_check_order = Vec::with_capacity(step_count);
+    let mut visited_step = vec![false; step_count];
+    while let Some(idx) = ready_steps.pop_first() {
+        visited_step[idx] = true;
+        step_check_order.push(idx);
+        for &child in &after_dependents[idx] {
+            after_in_deg[child] = after_in_deg[child].saturating_sub(1);
+            if after_in_deg[child] == 0 && !visited_step[child] {
+                ready_steps.insert(child);
+            }
+        }
+    }
+    for (idx, &seen) in visited_step.iter().enumerate() {
+        if !seen {
+            step_check_order.push(idx);
+        }
+    }
+
     // Pre-collect future bindings so forward references get a clear ForwardReferenceForbidden diagnostic.
     let mut all_future_bindings: BTreeMap<String, String> = BTreeMap::new();
-    for st in &sc.steps {
+    for &step_idx in &step_check_order {
+        let st = &sc.steps[step_idx];
         let mut names = Vec::new();
         collect_yield_names(&st.body, &mut names);
         for n in names {
-            all_future_bindings.entry(n).or_insert_with(|| st.name.clone());
+            all_future_bindings
+                .entry(n)
+                .or_insert_with(|| st.name.clone());
         }
     }
 
@@ -232,7 +736,8 @@ fn check_scope(
     let mut has_verification_hook = !sc.falsifiers.is_empty();
     let mut has_hold_gate = false;
 
-    for st in &sc.steps {
+    for &step_idx in &step_check_order {
+        let st = &sc.steps[step_idx];
         for dep in &st.after {
             if !step_names.contains(dep) {
                 diags.push(Diagnostic {
@@ -242,8 +747,13 @@ fn check_scope(
                     file: file.to_string(),
                     line: st.line,
                     column: 5,
-                    message: format!("Step '{}' declares 'after {}', but step '{}' does not exist.", st.name, dep, dep),
-                    suggested_fix: Some("Reference an existing declared step ID in 'after'.".to_string()),
+                    message: format!(
+                        "Step '{}' declares 'after {}', but step '{}' does not exist.",
+                        st.name, dep, dep
+                    ),
+                    suggested_fix: Some(
+                        "Reference an existing declared step ID in 'after'.".to_string(),
+                    ),
                     hoisted: false,
                 });
             }
@@ -255,7 +765,7 @@ fn check_scope(
             active,
             env: &mut env,
             all_future_bindings: &all_future_bindings,
-            local_loop_vars: BTreeSet::new(),
+            local_loop_vars: BTreeMap::new(),
             effects: BTreeSet::new(),
             actions: Vec::new(),
             data_deps: BTreeSet::new(),
@@ -314,22 +824,57 @@ fn check_scope(
                 }
             }
         }
-        check_expr_refs(file, ex, *line, &env, active, Some(&all_future_bindings), None, &BTreeSet::new(), diags);
+        check_expr_ontology(file, ex, *line, &env, &empty_locals, diags);
+        check_expr_refs(
+            file,
+            ex,
+            *line,
+            &env,
+            active,
+            Some(&all_future_bindings),
+            None,
+            &empty_locals,
+            diags,
+        );
         emit_strs.push(ex.to_canonical_string());
     }
 
     // Check falsifiers.
     let mut falsifier_strs = Vec::new();
     for (ex, line) in &sc.falsifiers {
-        check_expr_refs(file, ex, *line, &env, active, Some(&all_future_bindings), None, &BTreeSet::new(), diags);
+        check_expr_ontology(file, ex, *line, &env, &empty_locals, diags);
+        check_expr_refs(
+            file,
+            ex,
+            *line,
+            &env,
+            active,
+            Some(&all_future_bindings),
+            None,
+            &empty_locals,
+            diags,
+        );
         falsifier_strs.push(ex.to_canonical_string());
+    }
+
+    // Pure exact analytical `markov` scopes using `propagate` with an explicit `falsify when:`
+    // check bind `HOLD_FALSIFIER_TRIGGERED` without requiring imperative step-level HOLD branches.
+    let uses_pure_propagate = raw_nodes
+        .iter()
+        .any(|n| n.actions.iter().any(|a| a.verb == "propagate"));
+    if uses_pure_propagate && !sc.falsifiers.is_empty() {
+        has_hold_gate = true;
     }
 
     // Firewall 6 (CI6): Concrete verification/falsification hook & typed HOLD gate required in strict mode.
     if strict && (!has_verification_hook || !has_hold_gate) {
         let missing = match (has_verification_hook, has_hold_gate) {
-            (false, false) => "both a verification/falsification hook ('verify'/'require'/'falsify when') and a typed 'HOLD_*' gate",
-            (false, true) => "a concrete verification/falsification hook ('verify'/'require'/'falsify when')",
+            (false, false) => {
+                "both a verification/falsification hook ('verify'/'require'/'falsify when') and a typed 'HOLD_*' gate"
+            }
+            (false, true) => {
+                "a concrete verification/falsification hook ('verify'/'require'/'falsify when')"
+            }
             (true, false) => "at least one typed 'HOLD_*' failure path",
             (true, true) => unreachable!(),
         };
@@ -374,7 +919,7 @@ struct StepCheckCtx<'a> {
     active: &'a ActiveLexicon,
     env: &'a mut BTreeMap<String, VarInfo>,
     all_future_bindings: &'a BTreeMap<String, String>,
-    local_loop_vars: BTreeSet<String>,
+    local_loop_vars: BTreeMap<String, Option<OntoAtom>>,
     effects: BTreeSet<EffectClass>,
     actions: Vec<ActionIr>,
     data_deps: BTreeSet<String>,
@@ -454,7 +999,27 @@ impl<'a> StepCheckCtx<'a> {
                             hoisted: false,
                         });
                     }
+                    let pre_onto: BTreeMap<String, Option<OntoAtom>> = self
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.onto_atom))
+                        .collect();
+                    let mut non_div_ontos: Vec<BTreeMap<String, Option<OntoAtom>>> = Vec::new();
+                    let restore_pre_onto = |env: &mut BTreeMap<String, VarInfo>| {
+                        for (k, v) in env.iter_mut() {
+                            v.onto_atom = pre_onto.get(k).copied().flatten();
+                        }
+                    };
                     for (cond, body, bline) in branches {
+                        restore_pre_onto(self.env);
+                        check_expr_ontology(
+                            self.file,
+                            cond,
+                            *bline,
+                            self.env,
+                            &self.local_loop_vars,
+                            self.diags,
+                        );
                         check_expr_refs(
                             self.file,
                             cond,
@@ -467,9 +1032,39 @@ impl<'a> StepCheckCtx<'a> {
                             self.diags,
                         );
                         self.check_stmts(body, in_quarantine);
+                        if !checker_stmts_diverge_on_hold(body) {
+                            non_div_ontos.push(
+                                self.env
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.onto_atom))
+                                    .collect(),
+                            );
+                        }
                     }
-                    if let Some(ob) = otherwise {
-                        self.check_stmts(ob, in_quarantine);
+                    match otherwise {
+                        Some(ob) => {
+                            restore_pre_onto(self.env);
+                            self.check_stmts(ob, in_quarantine);
+                            if !checker_stmts_diverge_on_hold(ob) {
+                                non_div_ontos.push(
+                                    self.env
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), v.onto_atom))
+                                        .collect(),
+                                );
+                            }
+                        }
+                        None => {
+                            non_div_ontos.push(pre_onto.clone());
+                        }
+                    }
+                    if !non_div_ontos.is_empty() {
+                        for (k, v) in self.env.iter_mut() {
+                            let mut iter =
+                                non_div_ontos.iter().map(|m| m.get(k).copied().flatten());
+                            let first = iter.next().flatten();
+                            v.onto_atom = iter.fold(first, unify_onto_atoms);
+                        }
                     }
                 }
                 Stmt::ForEach {
@@ -499,9 +1094,38 @@ impl<'a> StepCheckCtx<'a> {
                         });
                     }
                     if let Some(nt) = noun_type {
-                        check_adjectives_and_noun(self.file, &[], nt, *line, self.active, self.diags);
+                        check_adjectives_and_noun(
+                            self.file,
+                            &[],
+                            nt,
+                            *line,
+                            self.active,
+                            self.diags,
+                        );
                     }
                     check_banned_word(self.file, var, *line, self.active, self.diags);
+                    check_expr_ontology(
+                        self.file,
+                        iter,
+                        *line,
+                        self.env,
+                        &self.local_loop_vars,
+                        self.diags,
+                    );
+                    if iter.contains_foundation_null() {
+                        self.diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "IllicitNullInfinityCoercion".to_string(),
+                            rule: RuleAnchor::Rf1DistinctionPrecedes,
+                            file: self.file.to_string(),
+                            line: *line,
+                            column: 9,
+                            message: "Cannot iterate over foundational Null/∞ or infinite stream."
+                                .to_string(),
+                            suggested_fix: None,
+                            hoisted: false,
+                        });
+                    }
                     check_expr_refs(
                         self.file,
                         iter,
@@ -513,12 +1137,41 @@ impl<'a> StepCheckCtx<'a> {
                         &self.local_loop_vars,
                         self.diags,
                     );
-                    self.local_loop_vars.insert(var.clone());
+                    let pre_onto: BTreeMap<String, Option<OntoAtom>> = self
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.onto_atom))
+                        .collect();
+                    let loop_var_oa = noun_type
+                        .as_deref()
+                        .filter(|nt| matches!(*nt, "count" | "ratio"))
+                        .map(|_| OntoAtom::Numeric);
+                    let prev_local = self.local_loop_vars.insert(var.clone(), loop_var_oa);
                     self.check_stmts(body, in_quarantine);
-                    self.local_loop_vars.remove(var);
+                    match prev_local {
+                        Some(prev) => {
+                            self.local_loop_vars.insert(var.clone(), prev);
+                        }
+                        None => {
+                            self.local_loop_vars.remove(var);
+                        }
+                    }
+                    for (k, pre_oa) in pre_onto {
+                        if let Some(v) = self.env.get_mut(&k) {
+                            v.onto_atom = unify_onto_atoms(pre_oa, v.onto_atom);
+                        }
+                    }
                     if let Some((code, carrying)) = otherwise_hold {
                         self.record_hold(code, *line);
                         if let Some(c) = carrying {
+                            check_expr_ontology(
+                                self.file,
+                                c,
+                                *line,
+                                self.env,
+                                &self.local_loop_vars,
+                                self.diags,
+                            );
                             check_expr_refs(
                                 self.file,
                                 c,
@@ -557,6 +1210,14 @@ impl<'a> StepCheckCtx<'a> {
                     self.effects.insert(EffectClass::Gate);
                     self.record_hold(code, *line);
                     if let Some(c) = carrying {
+                        check_expr_ontology(
+                            self.file,
+                            c,
+                            *line,
+                            self.env,
+                            &self.local_loop_vars,
+                            self.diags,
+                        );
                         check_expr_refs(
                             self.file,
                             c,
@@ -623,7 +1284,10 @@ impl<'a> StepCheckCtx<'a> {
                 file: self.file.to_string(),
                 line: cl.line,
                 column: 9,
-                message: format!("Wishy-washy verb '{}' is forbidden in strict cicode.", cl.verb),
+                message: format!(
+                    "Wishy-washy verb '{}' is forbidden in strict cicode.",
+                    cl.verb
+                ),
                 suggested_fix: Some(banned.hint.clone()),
                 hoisted: false,
             });
@@ -642,20 +1306,29 @@ impl<'a> StepCheckCtx<'a> {
                     "Unknown verb '{}' in step '{}'. Import its domain lexicon or use a core verb.",
                     cl.verb, self.step.name
                 ),
-                suggested_fix: Some("Import the appropriate 'use lexicon <pack>' or replace with a declared verb.".to_string()),
+                suggested_fix: Some(
+                    "Import the appropriate 'use lexicon <pack>' or replace with a declared verb."
+                        .to_string(),
+                ),
                 hoisted: false,
             });
             return;
         };
 
         self.effects.insert(vspec.effect);
-        if matches!(cl.verb.as_str(), "verify" | "require" | "falsify" | "fence_check") {
+        if matches!(
+            cl.verb.as_str(),
+            "verify" | "require" | "falsify" | "fence_check"
+        ) {
             *self.has_verification_hook = true;
         }
 
         // 2. Effect firewalls: Passive zero-back-reaction & Quarantine containment.
         if self.step.mode == StepMode::Passive
-            && matches!(vspec.effect, EffectClass::Transition | EffectClass::Quarantined)
+            && matches!(
+                vspec.effect,
+                EffectClass::Transition | EffectClass::Quarantined
+            )
         {
             self.diags.push(Diagnostic {
                 severity: Severity::Error,
@@ -702,7 +1375,10 @@ impl<'a> StepCheckCtx<'a> {
                     file: self.file.to_string(),
                     line: cl.line,
                     column: 9,
-                    message: format!("Wishy-washy adverb '{}' is forbidden in strict cicode.", adv),
+                    message: format!(
+                        "Wishy-washy adverb '{}' is forbidden in strict cicode.",
+                        adv
+                    ),
                     suggested_fix: Some(b.hint.clone()),
                     hoisted: false,
                 });
@@ -724,7 +1400,10 @@ impl<'a> StepCheckCtx<'a> {
                                 cl.verb,
                                 vspec.effect.as_str()
                             ),
-                            suggested_fix: Some("Use an adverb compatible with the verb's effect class.".to_string()),
+                            suggested_fix: Some(
+                                "Use an adverb compatible with the verb's effect class."
+                                    .to_string(),
+                            ),
                             hoisted: false,
                         });
                     }
@@ -758,7 +1437,10 @@ impl<'a> StepCheckCtx<'a> {
                     line: cl.line,
                     column: 9,
                     message: format!("Duplicate preposition '{}' on verb '{}'.", prep, cl.verb),
-                    suggested_fix: Some("Combine multiple values into a tuple or remove the duplicate role slot.".to_string()),
+                    suggested_fix: Some(
+                        "Combine multiple values into a tuple or remove the duplicate role slot."
+                            .to_string(),
+                    ),
                     hoisted: false,
                 });
             }
@@ -799,9 +1481,96 @@ impl<'a> StepCheckCtx<'a> {
             }
         }
 
-        // 5. Check referenced inputs & quarantine taint propagation!
+        // 5. Check referenced inputs, `markov::propagate` typing, & quarantine taint propagation!
+        if cl.verb == "propagate" {
+            match &cl.direct_object {
+                Some(Expr::Ident(mname)) => {
+                    if let Some(minfo) = self.env.get(mname) {
+                        if minfo.noun_type != "finite_model" {
+                            self.diags.push(Diagnostic {
+                                severity: Severity::Error,
+                                code: "InvalidPropagateOperand".to_string(),
+                                rule: RuleAnchor::Ci7AnchorsPrecise,
+                                file: self.file.to_string(),
+                                line: cl.line,
+                                column: 9,
+                                message: format!(
+                                    "'propagate' requires direct object of noun type 'finite_model', found '{}' ('{}').",
+                                    mname, minfo.noun_type
+                                ),
+                                suggested_fix: None,
+                                hoisted: false,
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    self.diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "InvalidPropagateOperand".to_string(),
+                        rule: RuleAnchor::Ci7AnchorsPrecise,
+                        file: self.file.to_string(),
+                        line: cl.line,
+                        column: 9,
+                        message: "'propagate' requires exactly one direct 'finite_model' operand."
+                            .to_string(),
+                        suggested_fix: Some("Use 'propagate <model> over <window>'.".to_string()),
+                        hoisted: false,
+                    });
+                }
+            }
+            if let Some((_, over_arg)) = cl.prepositions.iter().find(|(p, _)| p == "over") {
+                let valid_over = match over_arg {
+                    Expr::Window { .. } => true,
+                    Expr::Ident(wname) => self
+                        .env
+                        .get(wname)
+                        .is_none_or(|wi| wi.noun_type == "window"),
+                    _ => false,
+                };
+                if !valid_over {
+                    self.diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "InvalidPropagateOperand".to_string(),
+                        rule: RuleAnchor::Ci7AnchorsPrecise,
+                        file: self.file.to_string(),
+                        line: cl.line,
+                        column: 9,
+                        message: "'propagate ... over <slot>' requires a 'window' operand."
+                            .to_string(),
+                        suggested_fix: None,
+                        hoisted: false,
+                    });
+                }
+            }
+        }
+
         let mut referenced_inputs = BTreeSet::new();
         if let Some(dobj) = &cl.direct_object {
+            check_expr_ontology(
+                self.file,
+                dobj,
+                cl.line,
+                self.env,
+                &self.local_loop_vars,
+                self.diags,
+            );
+            if dobj.contains_foundation_null() && cl.verb != "declare" && cl.verb != "define" {
+                self.diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "IllicitNullInfinityCoercion".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: self.file.to_string(),
+                    line: cl.line,
+                    column: 9,
+                    message: format!(
+                        "Foundational Null/∞ cannot be passed as an operational operand to verb '{}'.",
+                        cl.verb
+                    ),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
             // Allow bare lexicon nouns as categorical direct objects (e.g. `read files`, `propose patch`, `measure outcome`).
             let is_lexicon_noun_obj = matches!(dobj, Expr::Ident(name) if self.active.nouns.contains(name) && !self.env.contains_key(name));
             if !is_lexicon_noun_obj {
@@ -820,8 +1589,33 @@ impl<'a> StepCheckCtx<'a> {
             }
         }
         for (prep, arg) in &cl.prepositions {
+            check_expr_ontology(
+                self.file,
+                arg,
+                cl.line,
+                self.env,
+                &self.local_loop_vars,
+                self.diags,
+            );
+            if arg.contains_foundation_null() {
+                self.diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "IllicitNullInfinityCoercion".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: self.file.to_string(),
+                    line: cl.line,
+                    column: 9,
+                    message: format!(
+                        "Foundational Null/∞ cannot be bound to prepositional role '{}' of verb '{}'.",
+                        prep, cl.verb
+                    ),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
             // Allow symbolic exclusion tags after `without` (e.g., `without motif_labels`, `without inserting_zero`).
-            let is_exclusion_tag = prep == "without" && matches!(arg, Expr::Ident(w) if !self.active.banned.contains_key(w));
+            let is_exclusion_tag = prep == "without"
+                && matches!(arg, Expr::Ident(w) if !self.active.banned.contains_key(w));
             if !is_exclusion_tag {
                 arg.collect_root_idents(&mut referenced_inputs);
                 check_expr_refs(
@@ -842,6 +1636,22 @@ impl<'a> StepCheckCtx<'a> {
         let mut consumed_tainted_zones = Vec::new();
         for ident in &referenced_inputs {
             if let Some(info) = self.env.get(ident) {
+                if info.is_foundation_null && cl.verb != "verify" {
+                    self.diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "IllicitNullInfinityCoercion".to_string(),
+                        rule: RuleAnchor::Rf1DistinctionPrecedes,
+                        file: self.file.to_string(),
+                        line: cl.line,
+                        column: 9,
+                        message: format!(
+                            "Foundational identity '{}' cannot be coerced into operational verb '{}'.",
+                            ident, cl.verb
+                        ),
+                        suggested_fix: None,
+                        hoisted: false,
+                    });
+                }
                 if info.tainted {
                     if vspec.effect == EffectClass::Gate {
                         if let Some(z) = &info.quarantine_zone {
@@ -884,6 +1694,14 @@ impl<'a> StepCheckCtx<'a> {
             self.record_hold(code, cl.line);
             hold_code_out = Some(code.clone());
             if let Some(c) = carrying {
+                check_expr_ontology(
+                    self.file,
+                    c,
+                    cl.line,
+                    self.env,
+                    &self.local_loop_vars,
+                    self.diags,
+                );
                 check_expr_refs(
                     self.file,
                     c,
@@ -898,6 +1716,27 @@ impl<'a> StepCheckCtx<'a> {
             }
         }
 
+        // Compute ontological atom of single-source pure `derive` / `compute` expression BEFORE mutating `self.env`.
+        let pure_derive_oa = if matches!(cl.verb.as_str(), "derive" | "compute") {
+            let has_only_single_from =
+                cl.prepositions.len() <= 1 && cl.prepositions.iter().all(|(p, _)| p == "from");
+            let dobj_matches_from = match (&cl.direct_object, cl.prepositions.first()) {
+                (Some(d), Some((_, f))) => d.to_canonical_string() == f.to_canonical_string(),
+                _ => true,
+            };
+            if has_only_single_from && dobj_matches_from {
+                cl.prepositions
+                    .first()
+                    .map(|(_, e)| e)
+                    .or(cl.direct_object.as_ref())
+                    .and_then(|e| classify_onto_atom(e, self.env, &self.local_loop_vars))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // 7. Register yielded bindings with provenance & taint status.
         let mut yields_ir = Vec::new();
         for b in &cl.yields {
@@ -910,8 +1749,32 @@ impl<'a> StepCheckCtx<'a> {
                 self.active,
                 self.diags,
             );
-            let explicit_taint = b.adjectives.iter().any(|a| self.active.is_tainting_adjective(a));
-            let explicit_admit = b.adjectives.iter().any(|a| self.active.is_admitting_adjective(a));
+            if matches!(b.noun_type.as_str(), "count" | "ratio")
+                && pure_derive_oa.is_some_and(OntoAtom::is_non_numeric_onto_token)
+            {
+                self.diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "OntologicalCategoryMismatch".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: self.file.to_string(),
+                    line: b.line,
+                    column: 9,
+                    message: format!(
+                        "Cannot bind non-numeric structural/address token to numeric '{}' yield '{}'.",
+                        b.noun_type, b.name
+                    ),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
+            let explicit_taint = b
+                .adjectives
+                .iter()
+                .any(|a| self.active.is_tainting_adjective(a));
+            let explicit_admit = b
+                .adjectives
+                .iter()
+                .any(|a| self.active.is_admitting_adjective(a));
             let tainted = if vspec.effect == EffectClass::Gate && !explicit_taint {
                 false
             } else if explicit_taint {
@@ -933,9 +1796,16 @@ impl<'a> StepCheckCtx<'a> {
                 }
             }
 
+            let onto_atom = pure_derive_oa.or_else(|| {
+                matches!(b.noun_type.as_str(), "count" | "ratio").then_some(OntoAtom::Numeric)
+            });
+
             self.env.insert(
                 b.name.clone(),
                 VarInfo {
+                    noun_type: b.noun_type.clone(),
+                    is_foundation_null: false,
+                    onto_atom,
                     producer_step: Some(self.step.name.clone()),
                     tainted,
                     quarantine_zone: in_quarantine.map(ToString::to_string),
@@ -985,7 +1855,11 @@ fn check_banned_word(
             file: file.to_string(),
             line,
             column: 1,
-            message: format!("Banned {} '{}' is forbidden in strict cicode.", b.kind.as_str(), word),
+            message: format!(
+                "Banned {} '{}' is forbidden in strict cicode.",
+                b.kind.as_str(),
+                word
+            ),
             suggested_fix: Some(b.hint.clone()),
             hoisted: false,
         });
@@ -1009,7 +1883,10 @@ fn check_adjectives_and_noun(
                 file: file.to_string(),
                 line,
                 column: 1,
-                message: format!("Wishy-washy adjective '{}' is forbidden in strict cicode.", adj),
+                message: format!(
+                    "Wishy-washy adjective '{}' is forbidden in strict cicode.",
+                    adj
+                ),
                 suggested_fix: Some(b.hint.clone()),
                 hoisted: false,
             });
@@ -1022,7 +1899,9 @@ fn check_adjectives_and_noun(
                 line,
                 column: 1,
                 message: format!("Unknown adjective '{}' (not in imported lexicons).", adj),
-                suggested_fix: Some("Use a declared adjective from 'core' or an imported lexicon pack.".to_string()),
+                suggested_fix: Some(
+                    "Use a declared adjective from 'core' or an imported lexicon pack.".to_string(),
+                ),
                 hoisted: false,
             });
         }
@@ -1047,8 +1926,14 @@ fn check_adjectives_and_noun(
             file: file.to_string(),
             line,
             column: 1,
-            message: format!("Unknown noun type '{}'. Declare it via 'define noun' or import its lexicon pack.", noun_type),
-            suggested_fix: Some(format!("Add 'define noun {}:' or import the domain lexicon defining '{}'.", noun_type, noun_type)),
+            message: format!(
+                "Unknown noun type '{}'. Declare it via 'define noun' or import its lexicon pack.",
+                noun_type
+            ),
+            suggested_fix: Some(format!(
+                "Add 'define noun {}:' or import the domain lexicon defining '{}'.",
+                noun_type, noun_type
+            )),
             hoisted: false,
         });
     }
@@ -1063,7 +1948,7 @@ fn check_expr_refs(
     active: &ActiveLexicon,
     future_bindings: Option<&BTreeMap<String, String>>,
     mut data_deps: Option<&mut BTreeSet<String>>,
-    local_vars: &BTreeSet<String>,
+    local_vars: &BTreeMap<String, Option<OntoAtom>>,
     diags: &mut Vec<Diagnostic>,
 ) {
     let mut idents = BTreeSet::new();
@@ -1081,13 +1966,17 @@ fn check_expr_refs(
                 file: file.to_string(),
                 line,
                 column: 1,
-                message: format!("Banned {} '{}' referenced in expression.", b.kind.as_str(), id),
+                message: format!(
+                    "Banned {} '{}' referenced in expression.",
+                    b.kind.as_str(),
+                    id
+                ),
                 suggested_fix: Some(b.hint.clone()),
                 hoisted: false,
             });
             continue;
         }
-        if local_vars.contains(&id) {
+        if local_vars.contains_key(&id) {
             continue;
         }
         if let Some(info) = env.get(&id) {
@@ -1122,18 +2011,34 @@ fn check_expr_refs(
             file: file.to_string(),
             line,
             column: 1,
-            message: format!("Unbound identifier '{}' (RF2 closure: no undeclared free variables).", id),
-            suggested_fix: Some(format!("Declare '{}' in a 'given' premise or yield it from an upstream step.", id)),
+            message: format!(
+                "Unbound identifier '{}' (RF2 closure: no undeclared free variables).",
+                id
+            ),
+            suggested_fix: Some(format!(
+                "Declare '{}' in a 'given' premise or yield it from an upstream step.",
+                id
+            )),
             hoisted: false,
         });
     }
 }
 
 fn collect_yield_names(stmts: &[Stmt], out: &mut Vec<String>) {
+    let mut pairs = Vec::new();
+    collect_yield_bindings(stmts, &mut pairs);
+    for (n, _) in pairs {
+        out.push(n);
+    }
+}
+
+fn collect_yield_bindings(stmts: &[Stmt], out: &mut Vec<(String, String)>) {
     for st in stmts {
         match st {
-            Stmt::Quarantine { body, .. } | Stmt::WhileLoop { body, .. } | Stmt::ForEach { body, .. } => {
-                collect_yield_names(body, out);
+            Stmt::Quarantine { body, .. }
+            | Stmt::WhileLoop { body, .. }
+            | Stmt::ForEach { body, .. } => {
+                collect_yield_bindings(body, out);
             }
             Stmt::When {
                 branches,
@@ -1141,17 +2046,17 @@ fn collect_yield_names(stmts: &[Stmt], out: &mut Vec<String>) {
                 ..
             } => {
                 for (_, b, _) in branches {
-                    collect_yield_names(b, out);
+                    collect_yield_bindings(b, out);
                 }
                 if let Some(ob) = otherwise {
-                    collect_yield_names(ob, out);
+                    collect_yield_bindings(ob, out);
                 }
             }
             Stmt::Hold { .. } => {}
             Stmt::ActionChain { clauses, .. } => {
                 for (_, cl) in clauses {
                     for b in &cl.yields {
-                        out.push(b.name.clone());
+                        out.push((b.name.clone(), b.noun_type.clone()));
                     }
                 }
             }
@@ -1159,11 +2064,396 @@ fn collect_yield_names(stmts: &[Stmt], out: &mut Vec<String>) {
     }
 }
 
-fn topo_sort_nodes(
+fn checker_stmt_diverges_on_hold(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Hold { .. } => true,
+        Stmt::Quarantine { body, .. } => checker_stmts_diverge_on_hold(body),
+        Stmt::When {
+            branches,
+            otherwise: Some(ob),
+            ..
+        } => {
+            !branches.is_empty()
+                && branches
+                    .iter()
+                    .all(|(_, b, _)| checker_stmts_diverge_on_hold(b))
+                && checker_stmts_diverge_on_hold(ob)
+        }
+        _ => false,
+    }
+}
+
+fn checker_stmts_diverge_on_hold(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(checker_stmt_diverges_on_hold)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OntoAtom {
+    FoundationNull,
+    RuntimeNull,
+    NumZero,
+    Numeric,
+    Fibre0H,
+    Fibre0D,
+    Vertex0000,
+    Anchor00_8,
+    ScopeB0,
+}
+
+impl OntoAtom {
+    fn is_numeric_category(self) -> bool {
+        matches!(self, Self::NumZero | Self::Numeric)
+    }
+
+    fn is_non_numeric_onto_token(self) -> bool {
+        matches!(
+            self,
+            Self::Fibre0H | Self::Fibre0D | Self::Vertex0000 | Self::Anchor00_8 | Self::ScopeB0
+        )
+    }
+}
+
+fn unify_onto_atoms(a: Option<OntoAtom>, b: Option<OntoAtom>) -> Option<OntoAtom> {
+    match (a, b) {
+        (Some(x), Some(y)) if x == y => Some(x),
+        (Some(x), Some(y)) if x.is_numeric_category() && y.is_numeric_category() => {
+            Some(OntoAtom::Numeric)
+        }
+        _ => None,
+    }
+}
+
+fn classify_onto_atom(
+    expr: &Expr,
+    env: &BTreeMap<String, VarInfo>,
+    local_vars: &BTreeMap<String, Option<OntoAtom>>,
+) -> Option<OntoAtom> {
+    match expr {
+        Expr::FoundationNull => Some(OntoAtom::FoundationNull),
+        Expr::Null => Some(OntoAtom::RuntimeNull),
+        Expr::Int(0) => Some(OntoAtom::NumZero),
+        Expr::Int(_) => Some(OntoAtom::Numeric),
+        Expr::Hinge0H => Some(OntoAtom::Fibre0H),
+        Expr::Dwell0D => Some(OntoAtom::Fibre0D),
+        Expr::Vertex0000 => Some(OntoAtom::Vertex0000),
+        Expr::Anchor00_8 => Some(OntoAtom::Anchor00_8),
+        Expr::ScopeB0 => Some(OntoAtom::ScopeB0),
+        Expr::Ident(id) => {
+            if let Some(local_oa) = local_vars.get(id) {
+                return *local_oa;
+            }
+            if let Some(v) = env.get(id) {
+                if v.is_foundation_null {
+                    Some(OntoAtom::FoundationNull)
+                } else {
+                    v.onto_atom
+                }
+            } else {
+                None
+            }
+        }
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => match classify_onto_atom(operand, env, local_vars) {
+            Some(oa) if oa.is_non_numeric_onto_token() || oa == OntoAtom::FoundationNull => None,
+            _ => Some(OntoAtom::Numeric),
+        },
+        Expr::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
+            ..
+        } => Some(OntoAtom::Numeric),
+        _ => None,
+    }
+}
+
+fn check_expr_ontology(
     file: &str,
-    nodes: Vec<NodeIr>,
+    expr: &Expr,
+    line: usize,
+    env: &BTreeMap<String, VarInfo>,
+    local_vars: &BTreeMap<String, Option<OntoAtom>>,
     diags: &mut Vec<Diagnostic>,
-) -> Vec<NodeIr> {
+) {
+    match expr {
+        Expr::FoundationNull
+        | Expr::Null
+        | Expr::Hinge0H
+        | Expr::Dwell0D
+        | Expr::Vertex0000
+        | Expr::Anchor00_8
+        | Expr::ScopeB0
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Str(_)
+        | Expr::Ident(_) => {}
+        Expr::Field { base, field } => {
+            check_expr_ontology(file, base, line, env, local_vars, diags);
+            if let Expr::Ident(bname) = base.as_ref() {
+                if !local_vars.contains_key(bname) {
+                    if let Some(info) = env.get(bname) {
+                        if info.noun_type == "distribution"
+                            && !matches!(field.as_str(), "total" | "states" | "shells" | "horizon")
+                        {
+                            diags.push(Diagnostic {
+                                severity: Severity::Error,
+                                code: "UnknownDistributionField".to_string(),
+                                rule: RuleAnchor::Ci7AnchorsPrecise,
+                                file: file.to_string(),
+                                line,
+                                column: 5,
+                                message: format!(
+                                    "Unknown field '.{}' on distribution '{}'; supported fields: total, states, shells, horizon.",
+                                    field, bname
+                                ),
+                                suggested_fix: None,
+                                hoisted: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Call { callee, args } => {
+            if matches!(callee.as_str(), "inf" | "infinity" | "float_inf") {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "IllicitNullInfinityCoercion".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: file.to_string(),
+                    line,
+                    column: 5,
+                    message: format!("Machine infinity call '{}()' is forbidden.", callee),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
+            for a in args {
+                check_expr_ontology(file, a, line, env, local_vars, diags);
+                if a.contains_foundation_null() {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "IllicitNullInfinityCoercion".to_string(),
+                        rule: RuleAnchor::Rf1DistinctionPrecedes,
+                        file: file.to_string(),
+                        line,
+                        column: 5,
+                        message: format!(
+                            "Foundational Null/∞ cannot be passed as argument to '{}()'.",
+                            callee
+                        ),
+                        suggested_fix: None,
+                        hoisted: false,
+                    });
+                }
+            }
+        }
+        Expr::Tuple(xs) | Expr::List(xs) | Expr::Set(xs) => {
+            for x in xs {
+                check_expr_ontology(file, x, line, env, local_vars, diags);
+            }
+        }
+        Expr::Window { start, end } => {
+            check_expr_ontology(file, start, line, env, local_vars, diags);
+            check_expr_ontology(file, end, line, env, local_vars, diags);
+            if start.contains_foundation_null()
+                || end.contains_foundation_null()
+                || matches!(start.as_ref(), Expr::Null)
+                || matches!(end.as_ref(), Expr::Null)
+            {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "IllicitNullInfinityCoercion".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: file.to_string(),
+                    line,
+                    column: 5,
+                    message: "Half-open window endpoints must be finite exact integers; Null/∞ is forbidden.".to_string(),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            } else if classify_onto_atom(start, env, local_vars)
+                .is_some_and(OntoAtom::is_non_numeric_onto_token)
+                || classify_onto_atom(end, env, local_vars)
+                    .is_some_and(OntoAtom::is_non_numeric_onto_token)
+            {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "OntologicalCategoryMismatch".to_string(),
+                    rule: RuleAnchor::Rf1DistinctionPrecedes,
+                    file: file.to_string(),
+                    line,
+                    column: 5,
+                    message: "Half-open window endpoints cannot use non-numeric structural/address tokens.".to_string(),
+                    suggested_fix: None,
+                    hoisted: false,
+                });
+            }
+        }
+        Expr::Unary { op, operand } => {
+            check_expr_ontology(file, operand, line, env, local_vars, diags);
+            if matches!(op, UnaryOp::Neg) {
+                if operand.contains_foundation_null() || matches!(operand.as_ref(), Expr::Null) {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "IllicitNullInfinityCoercion".to_string(),
+                        rule: RuleAnchor::Rf1DistinctionPrecedes,
+                        file: file.to_string(),
+                        line,
+                        column: 5,
+                        message: "Cannot negate foundational Null/∞ or absent null as a number."
+                            .to_string(),
+                        suggested_fix: None,
+                        hoisted: false,
+                    });
+                } else if classify_onto_atom(operand, env, local_vars)
+                    .is_some_and(OntoAtom::is_non_numeric_onto_token)
+                {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "OntologicalCategoryMismatch".to_string(),
+                        rule: RuleAnchor::Rf1DistinctionPrecedes,
+                        file: file.to_string(),
+                        line,
+                        column: 5,
+                        message: "Cannot apply unary numeric '-' to non-numeric structural/address token.".to_string(),
+                        suggested_fix: None,
+                        hoisted: false,
+                    });
+                }
+            }
+        }
+        Expr::Binary { op, left, right } => {
+            check_expr_ontology(file, left, line, env, local_vars, diags);
+            check_expr_ontology(file, right, line, env, local_vars, diags);
+            match op {
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq => {
+                    if left.contains_foundation_null()
+                        || right.contains_foundation_null()
+                        || matches!(left.as_ref(), Expr::Null)
+                        || matches!(right.as_ref(), Expr::Null)
+                    {
+                        diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "IllicitNullInfinityCoercion".to_string(),
+                            rule: RuleAnchor::Rf1DistinctionPrecedes,
+                            file: file.to_string(),
+                            line,
+                            column: 5,
+                            message: format!(
+                                "Cannot apply numeric operator '{}' to foundational Null/∞ or absent null.",
+                                op.as_str()
+                            ),
+                            suggested_fix: None,
+                            hoisted: false,
+                        });
+                    } else if classify_onto_atom(left, env, local_vars)
+                        .is_some_and(OntoAtom::is_non_numeric_onto_token)
+                        || classify_onto_atom(right, env, local_vars)
+                            .is_some_and(OntoAtom::is_non_numeric_onto_token)
+                    {
+                        diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "OntologicalCategoryMismatch".to_string(),
+                            rule: RuleAnchor::Rf1DistinctionPrecedes,
+                            file: file.to_string(),
+                            line,
+                            column: 5,
+                            message: format!(
+                                "Cannot apply numeric operator '{}' directly to structural trit, Q4 vertex 0000, anchor 00_8, or scope B_0.",
+                                op.as_str()
+                            ),
+                            suggested_fix: None,
+                            hoisted: false,
+                        });
+                    }
+                }
+                BinaryOp::Eq | BinaryOp::NotEq => {
+                    let la = classify_onto_atom(left, env, local_vars);
+                    let ra = classify_onto_atom(right, env, local_vars);
+                    match (la, ra) {
+                        (Some(OntoAtom::FoundationNull), Some(other))
+                        | (Some(other), Some(OntoAtom::FoundationNull))
+                            if other != OntoAtom::FoundationNull =>
+                        {
+                            diags.push(Diagnostic {
+                                severity: Severity::Error,
+                                code: "IllicitNullInfinityCoercion".to_string(),
+                                rule: RuleAnchor::Rf1DistinctionPrecedes,
+                                file: file.to_string(),
+                                line,
+                                column: 5,
+                                message: "Foundational Null/∞ is distinct from numeric 0, runtime null, 0_D, 0_H, 0000, 00_8, and B_0.".to_string(),
+                                suggested_fix: None,
+                                hoisted: false,
+                            });
+                        }
+                        (Some(OntoAtom::FoundationNull), None)
+                        | (None, Some(OntoAtom::FoundationNull)) => {
+                            diags.push(Diagnostic {
+                                severity: Severity::Error,
+                                code: "IllicitNullInfinityCoercion".to_string(),
+                                rule: RuleAnchor::Rf1DistinctionPrecedes,
+                                file: file.to_string(),
+                                line,
+                                column: 5,
+                                message: "Foundational Null/∞ cannot be compared against finite runtime expressions.".to_string(),
+                                suggested_fix: None,
+                                hoisted: false,
+                            });
+                        }
+                        (Some(a), Some(b))
+                            if a != OntoAtom::RuntimeNull
+                                && b != OntoAtom::RuntimeNull
+                                && !(a == b
+                                    || (a.is_numeric_category() && b.is_numeric_category())) =>
+                        {
+                            diags.push(Diagnostic {
+                                severity: Severity::Error,
+                                code: "OntologicalCategoryMismatch".to_string(),
+                                rule: RuleAnchor::Rf1DistinctionPrecedes,
+                                file: file.to_string(),
+                                line,
+                                column: 5,
+                                message: "Numeric 0, fibre 0_D, fibre 0_H, vertex 0000, anchor 00_8, and scope B_0 have distinct ontological categories and cannot be equated.".to_string(),
+                                suggested_fix: None,
+                                hoisted: false,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                BinaryOp::In | BinaryOp::And | BinaryOp::Or => {
+                    if left.contains_foundation_null() || right.contains_foundation_null() {
+                        diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "IllicitNullInfinityCoercion".to_string(),
+                            rule: RuleAnchor::Rf1DistinctionPrecedes,
+                            file: file.to_string(),
+                            line,
+                            column: 5,
+                            message: format!(
+                                "Foundational Null/∞ cannot participate in '{}' predicate.",
+                                op.as_str()
+                            ),
+                            suggested_fix: None,
+                            hoisted: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn topo_sort_nodes(file: &str, nodes: Vec<NodeIr>, diags: &mut Vec<Diagnostic>) -> Vec<NodeIr> {
     let mut by_id: BTreeMap<String, NodeIr> = BTreeMap::new();
     for n in nodes {
         by_id.insert(n.id.clone(), n);
@@ -1245,7 +2535,9 @@ fn topo_sort_nodes(
                 "Dependency cycle detected among steps: [{}]. Instructions must form a strict DAG.",
                 cycle_members.join(", ")
             ),
-            suggested_fix: Some("Break the cycle so every step depends strictly on earlier steps.".to_string()),
+            suggested_fix: Some(
+                "Break the cycle so every step depends strictly on earlier steps.".to_string(),
+            ),
             hoisted: false,
         });
         for (_, n) in by_id {

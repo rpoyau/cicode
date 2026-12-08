@@ -1,0 +1,21 @@
+use lexicon core
+
+scope manual_two frozen:
+    given immutable value setup = "aod.manual2.coupled-neutral-HDT.round1"
+
+    step admit_setup:
+        verify setup == "aod.manual2.coupled-neutral-HDT.round1" strictly
+        otherwise hold with HOLD_MANUAL_SETUP
+
+    step observation_1 passively after admit_setup:
+        observe setup on "signed_contact_current" passively without-back-reaction
+        yielding immutable report result_1
+
+    step observation_2 passively after observation_1:
+        observe setup on "absolute_contact_burden" passively without-back-reaction
+        yielding immutable report result_2
+
+    emit result_1, result_2
+
+    falsify when:
+        setup != "aod.manual2.coupled-neutral-HDT.round1"

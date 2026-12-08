@@ -73,10 +73,15 @@ cargo run --bin cicode -- compile --target prompt examples/app_schedule_timeline
 cargo run --bin cicode -- compile --target uow examples/app_schedule_timeline/timeline_app.ci
 cargo run --bin cicode -- compile --target aod-dec examples/02_q4_hinge_walk_audit.ci
 
+# Emit a living pure-num .dec entry for the two-square Manual I example.
+cargo run --bin cicode -- compile --target dec-native-manual crates/cicode-cli/tests/native_manual/manual_one.ci -o /tmp/manual_one.dec
+
 # Run directory test suites (positive 0xFF + sibling .expect_error negative controls)
 cargo run --bin cicode -- test examples
 cargo run --bin cicode -- test tests/negative_controls
 ```
+
+`dec-native-manual` accepts the two frozen reader scopes in `crates/cicode-cli/tests/native_manual/`. It validates the setup guard, ordered passive observations and terminal reports, then emits calls to the corresponding volume-owned view. Stage that module and its pinned dependencies beside the generated entry before compiling with D.E.C. The two-scope profile currently supports four observables.
 
 ## Specifications & Backport RFC
 

@@ -1,0 +1,21 @@
+use lexicon core
+
+scope manual_one frozen:
+    given immutable value setup = "aod.manual1.RC-035.two-square-fold"
+
+    step admit_setup:
+        verify setup == "aod.manual1.RC-035.two-square-fold" strictly
+        otherwise hold with HOLD_MANUAL_SETUP
+
+    step observation_1 passively after admit_setup:
+        observe setup on "exposed_perimeter" passively without-back-reaction
+        yielding immutable report result_1
+
+    step observation_2 passively after observation_1:
+        observe setup on "occupied_area" passively without-back-reaction
+        yielding immutable report result_2
+
+    emit result_1, result_2
+
+    falsify when:
+        setup != "aod.manual1.RC-035.two-square-fold"

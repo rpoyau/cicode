@@ -39,7 +39,13 @@ impl PremiseIr {
         JsonValue::from_entries(vec![
             (
                 "adjectives",
-                JsonValue::Array(self.adjectives.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.adjectives
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             (
                 "default_expr",
@@ -75,7 +81,13 @@ impl BindingIr {
         JsonValue::from_entries(vec![
             (
                 "adjectives",
-                JsonValue::Array(self.adjectives.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.adjectives
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             ("name", JsonValue::Str(self.name.clone())),
             ("noun_type", JsonValue::Str(self.noun_type.clone())),
@@ -193,7 +205,13 @@ impl NodeIr {
             ),
             (
                 "hold_codes",
-                JsonValue::Array(self.hold_codes.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.hold_codes
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             ("id", JsonValue::Str(self.id.clone())),
             ("line", JsonValue::Int(self.line as i128)),
@@ -351,7 +369,9 @@ impl CiDag {
                 JsonValue::from_entries(vec![
                     (
                         "adjectives",
-                        JsonValue::Array(p.adjectives.iter().cloned().map(JsonValue::Str).collect()),
+                        JsonValue::Array(
+                            p.adjectives.iter().cloned().map(JsonValue::Str).collect(),
+                        ),
                     ),
                     (
                         "default_expr",
@@ -373,10 +393,19 @@ impl CiDag {
             })
             .collect();
         let canonical = JsonValue::from_entries(vec![
-            ("emits", JsonValue::Array(self.emits.iter().cloned().map(JsonValue::Str).collect())),
+            (
+                "emits",
+                JsonValue::Array(self.emits.iter().cloned().map(JsonValue::Str).collect()),
+            ),
             (
                 "falsifiers",
-                JsonValue::Array(self.falsifiers.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.falsifiers
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             ("frozen", JsonValue::Bool(self.frozen)),
             ("lexicon_pins", JsonValue::Object(pins)),
@@ -395,7 +424,13 @@ impl CiDag {
             ("scope", JsonValue::Str(self.scope.clone())),
             (
                 "user_nouns",
-                JsonValue::Array(self.user_nouns.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.user_nouns
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
         ]);
         sha256_hex(canonical.to_canonical_string().as_bytes())
@@ -407,10 +442,19 @@ impl CiDag {
             pins.insert(k.clone(), JsonValue::Str(v.clone()));
         }
         JsonValue::from_entries(vec![
-            ("emits", JsonValue::Array(self.emits.iter().cloned().map(JsonValue::Str).collect())),
+            (
+                "emits",
+                JsonValue::Array(self.emits.iter().cloned().map(JsonValue::Str).collect()),
+            ),
             (
                 "falsifiers",
-                JsonValue::Array(self.falsifiers.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.falsifiers
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             ("frozen", JsonValue::Bool(self.frozen)),
             ("graph_sha256", JsonValue::Str(self.graph_sha256.clone())),
@@ -439,7 +483,13 @@ impl CiDag {
             ("source_sha256", JsonValue::Str(self.source_sha256.clone())),
             (
                 "user_nouns",
-                JsonValue::Array(self.user_nouns.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.user_nouns
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
         ])
     }

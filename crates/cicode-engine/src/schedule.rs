@@ -115,7 +115,10 @@ fn exec_project_timeline(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue
         let s = ev_int(&ev, "start_tick");
         let e = ev_int(&ev, "end_tick");
         if e > w_start && s <= w_end {
-            ev.insert("temporal_status".into(), RuntimeValue::Str("committed_past".into()));
+            ev.insert(
+                "temporal_status".into(),
+                RuntimeValue::Str("committed_past".into()),
+            );
             combined.push(ev);
             past_count += 1;
         }
@@ -124,22 +127,36 @@ fn exec_project_timeline(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue
         let s = ev_int(&ev, "start_tick");
         let e = ev_int(&ev, "end_tick");
         if e > w_start && s <= w_end {
-            ev.insert("temporal_status".into(), RuntimeValue::Str("planned_future".into()));
+            ev.insert(
+                "temporal_status".into(),
+                RuntimeValue::Str("planned_future".into()),
+            );
             combined.push(ev);
             future_count += 1;
         }
     }
 
     combined.sort_by(|a, b| {
-        (ev_int(a, "start_tick"), ev_int(a, "end_tick"), ev_str(a, "id"))
-            .cmp(&(ev_int(b, "start_tick"), ev_int(b, "end_tick"), ev_str(b, "id")))
+        (
+            ev_int(a, "start_tick"),
+            ev_int(a, "end_tick"),
+            ev_str(a, "id"),
+        )
+            .cmp(&(
+                ev_int(b, "start_tick"),
+                ev_int(b, "end_tick"),
+                ev_str(b, "id"),
+            ))
     });
 
     let mut rec = BTreeMap::new();
     rec.insert("horizon".into(), RuntimeValue::Window(w_start, w_end));
     rec.insert("past_count".into(), RuntimeValue::Int(past_count));
     rec.insert("future_count".into(), RuntimeValue::Int(future_count));
-    rec.insert("total_events".into(), RuntimeValue::Int(past_count + future_count));
+    rec.insert(
+        "total_events".into(),
+        RuntimeValue::Int(past_count + future_count),
+    );
     rec.insert("past_digest".into(), RuntimeValue::Str(past_digest));
     rec.insert(
         "events".into(),
@@ -173,8 +190,16 @@ fn exec_project_map(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue {
         }
     }
     all_events.sort_by(|(_, a), (_, b)| {
-        (ev_int(a, "start_tick"), ev_int(a, "end_tick"), ev_str(a, "id"))
-            .cmp(&(ev_int(b, "start_tick"), ev_int(b, "end_tick"), ev_str(b, "id")))
+        (
+            ev_int(a, "start_tick"),
+            ev_int(a, "end_tick"),
+            ev_str(a, "id"),
+        )
+            .cmp(&(
+                ev_int(b, "start_tick"),
+                ev_int(b, "end_tick"),
+                ev_str(b, "id"),
+            ))
     });
 
     // Count occupancy per place and build per-actor chronological spatial route legs.
@@ -220,14 +245,18 @@ fn exec_project_map(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue {
         for pair in stops.windows(2) {
             let (p1, _, e1, id1) = &pair[0];
             let (p2, s2, _, id2) = &pair[1];
-            let (x1, y1, _, _) = places_map
-                .get(p1)
-                .map(extract_place_info)
-                .unwrap_or((0, 0, String::new(), String::new()));
-            let (x2, y2, _, _) = places_map
-                .get(p2)
-                .map(extract_place_info)
-                .unwrap_or((0, 0, String::new(), String::new()));
+            let (x1, y1, _, _) = places_map.get(p1).map(extract_place_info).unwrap_or((
+                0,
+                0,
+                String::new(),
+                String::new(),
+            ));
+            let (x2, y2, _, _) = places_map.get(p2).map(extract_place_info).unwrap_or((
+                0,
+                0,
+                String::new(),
+                String::new(),
+            ));
             let dx = x2 - x1;
             let dy = y2 - y1;
             let manhattan = dx.abs() + dy.abs();
@@ -247,8 +276,14 @@ fn exec_project_map(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue {
     }
 
     let mut rec = BTreeMap::new();
-    rec.insert("place_count".into(), RuntimeValue::Int(markers.len() as i128));
-    rec.insert("route_leg_count".into(), RuntimeValue::Int(routes.len() as i128));
+    rec.insert(
+        "place_count".into(),
+        RuntimeValue::Int(markers.len() as i128),
+    );
+    rec.insert(
+        "route_leg_count".into(),
+        RuntimeValue::Int(routes.len() as i128),
+    );
     rec.insert("markers".into(), RuntimeValue::List(markers));
     rec.insert("routes".into(), RuntimeValue::List(routes));
     RuntimeValue::Record(rec)
@@ -303,7 +338,10 @@ fn exec_expand_recurrence(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValu
                 ev.insert("occurrence_index".into(), RuntimeValue::Int(k + 1));
                 ev.insert("start_tick".into(), RuntimeValue::Int(inst_start));
                 ev.insert("end_tick".into(), RuntimeValue::Int(inst_end));
-                ev.insert("temporal_status".into(), RuntimeValue::Str("planned_future".into()));
+                ev.insert(
+                    "temporal_status".into(),
+                    RuntimeValue::Str("planned_future".into()),
+                );
                 expanded.push(RuntimeValue::Record(ev));
             }
         }
@@ -345,7 +383,9 @@ fn exec_check_conflicts(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue 
                     _ => None,
                 });
             let ok = match allowed {
-                Some(rs) => rs.iter().any(|r| matches!(r, RuntimeValue::Str(s) if s == &role)),
+                Some(rs) => rs
+                    .iter()
+                    .any(|r| matches!(r, RuntimeValue::Str(s) if s == &role)),
                 None => false,
             };
             if !ok {
@@ -387,9 +427,18 @@ fn exec_check_conflicts(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue 
     }
 
     let mut rec = BTreeMap::new();
-    rec.insert("invalid_role_count".into(), RuntimeValue::Int(invalid_roles.len() as i128));
-    rec.insert("unknown_place_count".into(), RuntimeValue::Int(unknown_places));
-    rec.insert("overlap_count".into(), RuntimeValue::Int(overlaps.len() as i128));
+    rec.insert(
+        "invalid_role_count".into(),
+        RuntimeValue::Int(invalid_roles.len() as i128),
+    );
+    rec.insert(
+        "unknown_place_count".into(),
+        RuntimeValue::Int(unknown_places),
+    );
+    rec.insert(
+        "overlap_count".into(),
+        RuntimeValue::Int(overlaps.len() as i128),
+    );
     rec.insert("invalid_roles".into(), RuntimeValue::List(invalid_roles));
     rec.insert("overlaps".into(), RuntimeValue::List(overlaps));
     RuntimeValue::Record(rec)
@@ -406,8 +455,16 @@ fn exec_check_travel(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue {
     let mut all: Vec<BTreeMap<String, RuntimeValue>> = existing;
     all.extend(candidates);
     all.sort_by(|a, b| {
-        (ev_int(a, "start_tick"), ev_int(a, "end_tick"), ev_str(a, "id"))
-            .cmp(&(ev_int(b, "start_tick"), ev_int(b, "end_tick"), ev_str(b, "id")))
+        (
+            ev_int(a, "start_tick"),
+            ev_int(a, "end_tick"),
+            ev_str(a, "id"),
+        )
+            .cmp(&(
+                ev_int(b, "start_tick"),
+                ev_int(b, "end_tick"),
+                ev_str(b, "id"),
+            ))
     });
 
     let mut by_actor: BTreeMap<String, Vec<&BTreeMap<String, RuntimeValue>>> = BTreeMap::new();
@@ -444,8 +501,14 @@ fn exec_check_travel(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue {
             if manhattan > gap {
                 let mut leg = BTreeMap::new();
                 leg.insert("actor".into(), RuntimeValue::Str(actor.clone()));
-                leg.insert("from_event".into(), RuntimeValue::Str(ev_str(e1, "id").into()));
-                leg.insert("to_event".into(), RuntimeValue::Str(ev_str(e2, "id").into()));
+                leg.insert(
+                    "from_event".into(),
+                    RuntimeValue::Str(ev_str(e1, "id").into()),
+                );
+                leg.insert(
+                    "to_event".into(),
+                    RuntimeValue::Str(ev_str(e2, "id").into()),
+                );
                 leg.insert("from_place".into(), RuntimeValue::Str(p1.into()));
                 leg.insert("to_place".into(), RuntimeValue::Str(p2.into()));
                 leg.insert("required_ticks".into(), RuntimeValue::Int(manhattan));
@@ -457,7 +520,10 @@ fn exec_check_travel(preps: &BTreeMap<String, RuntimeValue>) -> RuntimeValue {
 
     let mut rec = BTreeMap::new();
     rec.insert("checked_leg_count".into(), RuntimeValue::Int(checked_legs));
-    rec.insert("infeasible_leg_count".into(), RuntimeValue::Int(infeasible.len() as i128));
+    rec.insert(
+        "infeasible_leg_count".into(),
+        RuntimeValue::Int(infeasible.len() as i128),
+    );
     rec.insert("infeasible_legs".into(), RuntimeValue::List(infeasible));
     RuntimeValue::Record(rec)
 }
@@ -471,13 +537,24 @@ fn exec_schedule(
     let past = extract_events(preps.get("with"));
     future.extend(added);
     future.sort_by(|a, b| {
-        (ev_int(a, "start_tick"), ev_int(a, "end_tick"), ev_str(a, "id"))
-            .cmp(&(ev_int(b, "start_tick"), ev_int(b, "end_tick"), ev_str(b, "id")))
+        (
+            ev_int(a, "start_tick"),
+            ev_int(a, "end_tick"),
+            ev_str(a, "id"),
+        )
+            .cmp(&(
+                ev_int(b, "start_tick"),
+                ev_int(b, "end_tick"),
+                ev_str(b, "id"),
+            ))
     });
 
     let mut rec = BTreeMap::new();
     rec.insert("past_digest".into(), RuntimeValue::Str(hash_events(&past)));
-    rec.insert("future_count".into(), RuntimeValue::Int(future.len() as i128));
+    rec.insert(
+        "future_count".into(),
+        RuntimeValue::Int(future.len() as i128),
+    );
     rec.insert(
         "future_events".into(),
         RuntimeValue::List(future.into_iter().map(RuntimeValue::Record).collect()),

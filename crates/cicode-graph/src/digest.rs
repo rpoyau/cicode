@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cicode_core::diagnostics::Diagnostic;
-use cicode_core::json::{parse_json, JsonValue};
+use cicode_core::json::{JsonValue, parse_json};
 use cicode_core::lexicon::LexiconRegistry;
 use cicode_core::sha256::sha256_hex;
 use cicode_front::checker::check_source;
@@ -30,7 +30,13 @@ impl FileEntry {
             ("frozen", JsonValue::Bool(self.frozen)),
             (
                 "graph_hashes",
-                JsonValue::Array(self.graph_hashes.iter().cloned().map(JsonValue::Str).collect()),
+                JsonValue::Array(
+                    self.graph_hashes
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
             ),
             ("kind", JsonValue::Str(self.kind.clone())),
             (
@@ -110,7 +116,10 @@ impl CicodeManifest {
                 ),
             ),
             ("root", JsonValue::Str(self.root.clone())),
-            ("schema", JsonValue::Str(MANIFEST_SCHEMA_VERSION.to_string())),
+            (
+                "schema",
+                JsonValue::Str(MANIFEST_SCHEMA_VERSION.to_string()),
+            ),
         ])
     }
 
@@ -127,10 +136,25 @@ impl CicodeManifest {
             .ok_or("manifest missing files array")?;
         let mut files = Vec::new();
         for f in files_arr {
-            let path = f.get("path").and_then(JsonValue::as_str).ok_or("file missing path")?.to_string();
-            let kind = f.get("kind").and_then(JsonValue::as_str).unwrap_or("ci").to_string();
-            let frozen = f.get("frozen").and_then(JsonValue::as_bool).unwrap_or(false);
-            let sha256 = f.get("sha256").and_then(JsonValue::as_str).ok_or("file missing sha256")?.to_string();
+            let path = f
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .ok_or("file missing path")?
+                .to_string();
+            let kind = f
+                .get("kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("ci")
+                .to_string();
+            let frozen = f
+                .get("frozen")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let sha256 = f
+                .get("sha256")
+                .and_then(JsonValue::as_str)
+                .ok_or("file missing sha256")?
+                .to_string();
             let line_count = f.get("line_count").and_then(JsonValue::as_int).unwrap_or(0) as usize;
             let rubric_bits = f
                 .get("rubric_bits")
@@ -206,7 +230,8 @@ pub fn build_manifest(
     for path in &paths {
         if path.extension().and_then(|s| s.to_str()) == Some("lex") {
             let rel = rel_path(root, path);
-            let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+            let bytes =
+                fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
             let text = String::from_utf8_lossy(&bytes);
             let sha = sha256_hex(&bytes);
             let line_count = text.lines().count();
@@ -237,7 +262,8 @@ pub fn build_manifest(
             continue;
         }
         let rel = rel_path(root, path);
-        let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        let bytes =
+            fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
         let text = String::from_utf8(bytes.clone())
             .map_err(|e| format!("non-UTF8 file {}: {}", path.display(), e))?;
         let sha = sha256_hex(&bytes);

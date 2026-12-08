@@ -4,18 +4,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cicode_backends::{compile_scope, Target};
-use cicode_core::json::{parse_json, JsonValue};
+use cicode_backends::{Target, compile_scope};
+use cicode_core::json::{JsonValue, parse_json};
 use cicode_core::lexicon::LexiconRegistry;
-use cicode_engine::eval::{run_checked, RunOptions};
+use cicode_engine::eval::{RunOptions, run_checked};
 use cicode_engine::explain::explain_trace;
 use cicode_engine::value::RuntimeValue;
 use cicode_front::checker::check_source;
-use cicode_front::compactor::{compact_remarks, CompactOptions};
+use cicode_front::compactor::{CompactOptions, compact_remarks};
 use cicode_front::decompiler::decompile_prompt;
 use cicode_front::fmt::format_program;
 use cicode_front::parser::parse_source;
-use cicode_graph::digest::{build_manifest, verify_frozen_baseline, CicodeManifest};
+use cicode_graph::digest::{CicodeManifest, build_manifest, verify_frozen_baseline};
 use cicode_graph::slice::slice_from_files;
 
 fn repo_root() -> PathBuf {
@@ -75,7 +75,12 @@ fn all_five_examples_converge_format_idempotently_and_compile_to_all_targets() {
         // Formatting is idempotent AND preserves exact graph_sha256!
         let fmt1 = format_program(&res.program);
         let (prog2, diags2) = parse_source(rel, &fmt1, &reg);
-        assert!(diags2.is_empty(), "{} fmt re-parse errors: {:?}", rel, diags2);
+        assert!(
+            diags2.is_empty(),
+            "{} fmt re-parse errors: {:?}",
+            rel,
+            diags2
+        );
         let fmt2 = format_program(&prog2);
         assert_eq!(fmt1, fmt2, "{} formatter not idempotent", rel);
 
@@ -104,9 +109,23 @@ fn all_five_examples_converge_format_idempotently_and_compile_to_all_targets() {
             if target == Target::AodDec {
                 for line in out1.lines() {
                     let code = line.split('#').next().unwrap_or("");
-                    assert!(!code.contains('{') && !code.contains('}'), "braces forbidden in Pure-Wave .dec: {}", line);
-                    assert!(!code.contains(" if ") && !code.contains(" for ") && !code.contains(" while "), "imperative control flow forbidden in Pure-Wave .dec: {}", line);
-                    assert!(!code.contains("mut "), "mut forbidden in Pure-Wave .dec: {}", line);
+                    assert!(
+                        !code.contains('{') && !code.contains('}'),
+                        "braces forbidden in Pure-Wave .dec: {}",
+                        line
+                    );
+                    assert!(
+                        !code.contains(" if ")
+                            && !code.contains(" for ")
+                            && !code.contains(" while "),
+                        "imperative control flow forbidden in Pure-Wave .dec: {}",
+                        line
+                    );
+                    assert!(
+                        !code.contains("mut "),
+                        "mut forbidden in Pure-Wave .dec: {}",
+                        line
+                    );
                 }
             }
 
@@ -128,7 +147,12 @@ fn all_five_examples_converge_format_idempotently_and_compile_to_all_targets() {
                     "commands = [",
                     "[cicode]",
                 ] {
-                    assert!(out1.contains(required), "uow output missing '{}' for {}", required, rel);
+                    assert!(
+                        out1.contains(required),
+                        "uow output missing '{}' for {}",
+                        required,
+                        rel
+                    );
                 }
             }
         }
@@ -143,7 +167,11 @@ fn all_five_examples_converge_format_idempotently_and_compile_to_all_targets() {
             },
         )
         .unwrap();
-        assert_eq!(trace.status, "COMPLETED", "{} trace held: {:?}", rel, trace.hold_code);
+        assert_eq!(
+            trace.status, "COMPLETED",
+            "{} trace held: {:?}",
+            rel, trace.hold_code
+        );
         assert!(trace.passive_invariance_verified);
 
         let trace2 = run_checked(
@@ -169,7 +197,12 @@ fn schedule_timeline_map_app_executes_valid_and_rejects_travel_and_past_tamper()
     let app_dir = root.join("examples/app_schedule_timeline");
     let reg = LexiconRegistry::with_builtins().unwrap();
     let src = fs::read_to_string(app_dir.join("timeline_app.ci")).unwrap();
-    let checked = check_source("examples/app_schedule_timeline/timeline_app.ci", &src, &reg, true);
+    let checked = check_source(
+        "examples/app_schedule_timeline/timeline_app.ci",
+        &src,
+        &reg,
+        true,
+    );
     assert!(checked.rubric.is_converged());
 
     let inputs = load_runtime_map(&app_dir.join("inputs.json"));
@@ -216,7 +249,10 @@ fn schedule_timeline_map_app_executes_valid_and_rejects_travel_and_past_tamper()
     )
     .unwrap();
     assert_eq!(t_conflict.status, "HELD");
-    assert_eq!(t_conflict.hold_code.as_deref(), Some("HOLD_TRAVEL_INFEASIBLE"));
+    assert_eq!(
+        t_conflict.hold_code.as_deref(),
+        Some("HOLD_TRAVEL_INFEASIBLE")
+    );
     assert!(t_conflict.passive_invariance_verified);
 
     // 3. Past event tamper (EV-001) -> HOLD_PAST_EVENT_IMMUTABLE.
@@ -232,7 +268,10 @@ fn schedule_timeline_map_app_executes_valid_and_rejects_travel_and_past_tamper()
     )
     .unwrap();
     assert_eq!(t_tamper.status, "HELD");
-    assert_eq!(t_tamper.hold_code.as_deref(), Some("HOLD_PAST_EVENT_IMMUTABLE"));
+    assert_eq!(
+        t_tamper.hold_code.as_deref(),
+        Some("HOLD_PAST_EVENT_IMMUTABLE")
+    );
     assert!(t_tamper.passive_invariance_verified);
 }
 
@@ -244,13 +283,19 @@ fn m5_compactor_folds_messy_schedule_request_into_0xff_cicode() {
     let messy = fs::read_to_string(app_dir.join("messy_request.txt")).unwrap();
 
     // Without answers -> fail-closed HOLD_INQUIRY_REQUIRED.
-    let held = compact_remarks("messy_request.txt", &messy, &CompactOptions::default(), &reg);
+    let held = compact_remarks(
+        "messy_request.txt",
+        &messy,
+        &CompactOptions::default(),
+        &reg,
+    );
     assert_eq!(held.status, "HOLD_INQUIRY_REQUIRED");
     assert_eq!(held.domain, "schedule_map");
     assert!(held.remaining_inquiries.len() >= 5);
 
     // Load structured answers -> CONVERGED [0xFF] and executes end-to-end!
-    let ans_json = parse_json(&fs::read_to_string(app_dir.join("compact_answers.json")).unwrap()).unwrap();
+    let ans_json =
+        parse_json(&fs::read_to_string(app_dir.join("compact_answers.json")).unwrap()).unwrap();
     let mut answers = BTreeMap::new();
     for (k, v) in ans_json.as_object().unwrap() {
         let s = match v {
@@ -272,7 +317,11 @@ fn m5_compactor_folds_messy_schedule_request_into_0xff_cicode() {
         },
         &reg,
     );
-    assert!(ok.is_converged(), "compactor failed: {:?}", ok.remaining_inquiries);
+    assert!(
+        ok.is_converged(),
+        "compactor failed: {:?}",
+        ok.remaining_inquiries
+    );
     let generated_src = ok.cicode_source.as_ref().unwrap();
     let rechecked = check_source("compacted.ci", generated_src, &reg, true);
     assert!(rechecked.rubric.is_converged());
@@ -304,14 +353,23 @@ fn quarantine_fails_closed_without_recorded_receipt_and_succeeds_with_receipt() 
 
     let held = run_checked(&res, &reg, &RunOptions::default()).unwrap();
     assert_eq!(held.status, "HELD");
-    assert_eq!(held.hold_code.as_deref(), Some("HOLD_MISSING_QUARANTINE_RECEIPT"));
+    assert_eq!(
+        held.hold_code.as_deref(),
+        Some("HOLD_MISSING_QUARANTINE_RECEIPT")
+    );
 
     let mut receipts = BTreeMap::new();
     let mut rec = BTreeMap::new();
     let mut patch_obj = BTreeMap::new();
     patch_obj.insert("outside_fence_count".to_string(), RuntimeValue::Int(0));
-    rec.insert("candidate_patch".to_string(), RuntimeValue::Record(patch_obj));
-    receipts.insert("draft_change::propose".to_string(), RuntimeValue::Record(rec));
+    rec.insert(
+        "candidate_patch".to_string(),
+        RuntimeValue::Record(patch_obj),
+    );
+    receipts.insert(
+        "draft_change::propose".to_string(),
+        RuntimeValue::Record(rec),
+    );
     let ok = run_checked(
         &res,
         &reg,
@@ -336,7 +394,11 @@ fn all_fifteen_negative_controls_fail_closed_with_expected_code() {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ci"))
         .collect();
     entries.sort();
-    assert_eq!(entries.len(), 15, "expected all 15 negative controls nc01..nc15");
+    assert_eq!(
+        entries.len(),
+        15,
+        "expected all 15 negative controls nc01..nc15"
+    );
 
     for path in entries {
         let src = fs::read_to_string(&path).unwrap();
@@ -373,12 +435,19 @@ fn decompiler_and_stratified_inquiry_gate_on_wishy_washy_fixture() {
     assert!(rep.hoisted_weasel_terms.contains(&"carefully".to_string()));
     assert!(rep.hoisted_weasel_terms.contains(&"cleanly".to_string()));
     assert!(rep.hoisted_weasel_terms.contains(&"good".to_string()));
-    assert!(rep.hoisted_unbounded_phrases.contains(&"keep trying".to_string()));
+    assert!(
+        rep.hoisted_unbounded_phrases
+            .contains(&"keep trying".to_string())
+    );
     assert!(rep.hoisted_floats.contains(&"0.95".to_string()));
     assert!(rep.inquiries.len() >= 5);
 
     let skel = check_source("skeleton.ci", &rep.suggested_cicode_skeleton, &reg, true);
-    assert!(skel.rubric.is_converged(), "skeleton failed: {:?}", skel.diagnostics);
+    assert!(
+        skel.rubric.is_converged(),
+        "skeleton failed: {:?}",
+        skel.diagnostics
+    );
 }
 
 #[test]
@@ -448,7 +517,9 @@ fn repository_policy_guard_zero_unsafe_zero_floats_zero_external_crates() {
         for line in text.lines() {
             let t = line.trim();
             if t.starts_with('[') {
-                in_deps = t == "[dependencies]" || t == "[dev-dependencies]" || t == "[build-dependencies]";
+                in_deps = t == "[dependencies]"
+                    || t == "[dev-dependencies]"
+                    || t == "[build-dependencies]";
                 continue;
             }
             if in_deps && !t.is_empty() && !t.starts_with('#') {
