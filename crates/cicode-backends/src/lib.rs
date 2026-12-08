@@ -391,9 +391,9 @@ pub(crate) fn build_domain_pure_env(
 ) -> Result<DomainPureEnv, String> {
     let mut env = DomainPureEnv::default();
     for g in scope.givens.iter().chain(scope.midstream_givens.iter()) {
-        if !is_valid_dec_ident(&g.name) {
+        if !is_valid_dec_ident(&g.name) || crate::jit::is_reserved_cicode_ident(&g.name) {
             return Err(format!(
-                "line {}: identifier '{}' is not a valid D.E.C. identifier in {} lowering",
+                "line {}: identifier '{}' is not a valid non-reserved D.E.C. identifier in {} lowering",
                 g.line, g.name, backend_name
             ));
         }
@@ -425,9 +425,9 @@ pub(crate) fn lower_domain_expr(expr: &Expr, env: &DomainPureEnv) -> Result<Doma
             escape_domain_dec_str(s)
         ))),
         Expr::Ident(id) => {
-            if !is_valid_dec_ident(id) {
+            if !is_valid_dec_ident(id) || crate::jit::is_reserved_cicode_ident(id) {
                 return Err(format!(
-                    "identifier '{}' is not a valid D.E.C. identifier",
+                    "identifier '{}' is not a valid non-reserved D.E.C. identifier",
                     id
                 ));
             }
@@ -584,10 +584,11 @@ pub(crate) fn lower_domain_bool_expr(expr: &Expr, env: &DomainPureEnv) -> Result
 }
 
 /// Returns `true` if `sym` collides with `dec.dec` top-level entry/type names (`main`, `num`),
-/// `_cicode_*` / `__cicode_*` / `__Cicode*` generated helpers, backend-imported stdlib symbols,
-/// or any `dec.dec` builtin call intrinsic (`dec.dec:6515-6909`).
+/// `_cicode_*` / `__cicode_*` / `__Cicode*` / `__dec_jit_*` generated or internal symbols,
+/// backend-imported stdlib symbols, or any `dec.dec` builtin call intrinsic (`dec.dec:6515-6909`).
 pub fn is_reserved_adapter_symbol(sym: &str) -> bool {
-    crate::jit::is_reserved_cicode_ident(sym)
+    sym.starts_with("__dec_jit_")
+        || crate::jit::is_reserved_cicode_ident(sym)
         || matches!(
             sym,
             "main"

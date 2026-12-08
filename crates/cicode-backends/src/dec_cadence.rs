@@ -105,18 +105,27 @@ fn lower_pure_derive_clause_in_domain(
     domain_env: &mut DomainPureEnv,
     backend_name: &str,
 ) -> Result<(), String> {
-    let src_expr = cl
-        .prepositions
-        .iter()
-        .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using" | "on" | "over"))
-        .map(|(_, e)| e)
-        .or(cl.direct_object.as_ref())
-        .ok_or_else(|| {
-            format!(
-                "line {}: verb '{}' lacks value expression in {} lowering",
+    if cl.prepositions.len() > 1 || cl.prepositions.iter().any(|(p, _)| p != "from") {
+        return Err(format!(
+            "line {}: verb '{}' with secondary modifier prepositions is unsupported in {} lowering",
+            cl.line, cl.verb, backend_name
+        ));
+    }
+    let from_expr = cl.prepositions.first().map(|(_, e)| e);
+    if let (Some(dobj), Some(fe)) = (cl.direct_object.as_ref(), from_expr) {
+        if dobj.to_canonical_string() != fe.to_canonical_string() {
+            return Err(format!(
+                "line {}: verb '{}' with distinct direct object and 'from' expression is unsupported in {} lowering",
                 cl.line, cl.verb, backend_name
-            )
-        })?;
+            ));
+        }
+    }
+    let src_expr = from_expr.or(cl.direct_object.as_ref()).ok_or_else(|| {
+        format!(
+            "line {}: verb '{}' lacks value expression in {} lowering",
+            cl.line, cl.verb, backend_name
+        )
+    })?;
     let val =
         lower_domain_expr(src_expr, domain_env).map_err(|e| format!("line {}: {}", cl.line, e))?;
     for b in &cl.yields {
@@ -830,6 +839,8 @@ mod tests {
             "local::dec::fn_b",
             "local::mod_a::__cicode_helper",
             "local::mod_a::__CicodeWhenOut_1",
+            "local::mod_a::__dec_jit_getpid",
+            "local::mod_a::__dec_jit_entry",
         ] {
             assert!(
                 parse_local_adapter_entry(bad).is_err(),

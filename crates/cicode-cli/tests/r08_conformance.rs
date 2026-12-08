@@ -8064,3 +8064,996 @@ fn w7_pass5_cadence_byte_identity_ident_collisions_foreach_parity_and_bigrationa
         );
     }
 }
+
+#[test]
+fn w8_pass6_dec_jit_reserved_divzero_derive_over_when_asym_and_foreach_nonseq() {
+    let tmp = TempDirGuard::new("w8-pass6-remediation");
+    fs::write(
+        tmp.path().join("m.dec"),
+        concat!(
+            "dec __dec_jit_getpid() -> num:\n    1\n\n",
+            "dec __dec_jit_custom(x: num) -> num:\n    x + 1\n\n",
+            "dec ok_fn(x: num) -> num:\n    x + 7\n"
+        ),
+    )
+    .unwrap();
+
+    // =========================================================================
+    // 1. `[P0-1]` `__dec_jit_*` reservation across `cicode-backends` (`exit 66` at `admit`)
+    // =========================================================================
+    let mut p0_1_cases: Vec<(String, PathBuf)> = Vec::new();
+    for bad_sym in ["__dec_jit_getpid", "__dec_jit_custom"] {
+        let p = tmp.path().join(format!("p0_1_adapter_{}.ci", bad_sym));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope bad_dec_jit_adapter frozen:\n",
+                    "    given immutable value adapter_entry = \"local::m::{}\"\n",
+                    "    step guard:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_W8_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        derive from 1\n",
+                    "        yielding immutable count y\n",
+                    "    emit y\n",
+                    "    falsify when:\n",
+                    "        y < 0\n"
+                ),
+                bad_sym
+            ),
+        )
+        .unwrap();
+        p0_1_cases.push((format!("adapter:{}", bad_sym), p));
+    }
+
+    for (tag, src) in [
+        (
+            "given_var",
+            concat!(
+                "use lexicon core\n\n",
+                "scope ok_scope frozen:\n",
+                "    given immutable count __dec_jit_x = 5\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        derive from __dec_jit_x + 1\n",
+                "        yielding immutable count y\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        y < 0\n"
+            ),
+        ),
+        (
+            "yield_var",
+            concat!(
+                "use lexicon core\n\n",
+                "scope ok_scope frozen:\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        derive from 5\n",
+                "        yielding immutable count __dec_jit_y\n",
+                "    emit __dec_jit_y\n",
+                "    falsify when:\n",
+                "        __dec_jit_y < 0\n"
+            ),
+        ),
+        (
+            "loop_var",
+            concat!(
+                "use lexicon core\n\n",
+                "scope ok_scope frozen:\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        for each count __dec_jit_i over bounded [1, 2] at most 4:\n",
+                "            derive from __dec_jit_i\n",
+                "            yielding immutable count y\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        y < 0\n"
+            ),
+        ),
+        (
+            "scope_name",
+            concat!(
+                "use lexicon core\n\n",
+                "scope __dec_jit_scope frozen:\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        derive from 5\n",
+                "        yielding immutable count y\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        y < 0\n"
+            ),
+        ),
+        (
+            "call_ident",
+            concat!(
+                "use lexicon core\n\n",
+                "scope ok_scope frozen:\n",
+                "    given immutable value adapter_entry = \"local::m::ok_fn\"\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        derive from __dec_jit_getpid()\n",
+                "        yielding immutable count y\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        y < 0\n"
+            ),
+        ),
+    ] {
+        let p = tmp.path().join(format!("p0_1_ident_{}.ci", tag));
+        fs::write(&p, src).unwrap();
+        p0_1_cases.push((format!("ident:{}", tag), p));
+    }
+
+    for (label, p) in &p0_1_cases {
+        let comp = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-pure"])
+            .arg(p)
+            .output()
+            .unwrap();
+        assert!(
+            !comp.status.success(),
+            "[P0-1] expected `{}` to fail closed in dec-pure compile",
+            label
+        );
+    }
+
+    // =========================================================================
+    // 2. `[P0-2]` Never swallow `1 / 0`, invalid windows, `q4(99)`, or concrete type traps in `eval.rs`
+    // =========================================================================
+    let mut p0_2_pure_trap_cases: Vec<(String, PathBuf)> = Vec::new();
+    for (tag, src) in [
+        (
+            "verify_divzero",
+            concat!(
+                "use lexicon core\n\n",
+                "scope dz_verify frozen:\n",
+                "    step s1:\n",
+                "        verify (1 / 0) == 1 strictly\n",
+                "        otherwise hold with HOLD_DZ\n",
+                "    emit 1\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+        ),
+        (
+            "falsify_divzero",
+            concat!(
+                "use lexicon core\n\n",
+                "scope dz_falsify frozen:\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    emit 1\n",
+                "    falsify when:\n",
+                "        (1 / 0) == 1\n"
+            ),
+        ),
+        (
+            "emit_divzero",
+            concat!(
+                "use lexicon core\n\n",
+                "scope dz_emit frozen:\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    emit 1 / 0\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+        ),
+        (
+            "when_cond_divzero",
+            concat!(
+                "use lexicon core\n\n",
+                "scope dz_when frozen:\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        when (1 / 0) == 1:\n",
+                "            derive from 10 yielding immutable count y\n",
+                "        otherwise:\n",
+                "            derive from 20 yielding immutable count y\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        y < 0\n"
+            ),
+        ),
+    ] {
+        let p = tmp.path().join(format!("p0_2_{}.ci", tag));
+        fs::write(&p, src).unwrap();
+        let run_out = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            run_out.status.code(),
+            Some(2),
+            "[P0-2] cicode run must fail closed (exit 2, never COMPLETED or HOLD_DZ) on `{}`: stdout={} stderr={}",
+            tag,
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run_out.stderr).contains("division by zero"),
+            "[P0-2] expected division-by-zero diagnostic on `{}`, got: {}",
+            tag,
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        p0_2_pure_trap_cases.push((tag.to_string(), p));
+    }
+
+    // Engine-only & symbolic-mixed trap cases (`remove`, `derive over (1 / 0)`, `sym_rec`, `q4(99)`, `(5, 2]`, `"abc" > 0`)
+    for (tag, src, expected_substr) in [
+        (
+            "derive_over_divzero",
+            concat!(
+                "use lexicon core\n\n",
+                "scope dz_derive_over frozen:\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        derive over (1 / 0) from 100\n",
+                "        yielding immutable count y\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        y < 0\n"
+            ),
+            "division by zero",
+        ),
+        (
+            "remove_from_divzero",
+            concat!(
+                "use lexicon core\n\n",
+                "scope dz_remove:\n",
+                "    given immutable state x\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        remove x from (1 / 0) structurally\n",
+                "        yielding counterfactual state y\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+            "division by zero",
+        ),
+        (
+            "symbolic_and_divzero",
+            concat!(
+                "use lexicon core\n\n",
+                "scope dz_sym_and:\n",
+                "    given immutable state sym_rec\n",
+                "    step s1:\n",
+                "        verify (sym_rec == sym_rec) and ((1 / 0) == 1) strictly\n",
+                "        otherwise hold with HOLD_DZ\n",
+                "    emit 1\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+            "division by zero",
+        ),
+        (
+            "symbolic_cmp_and_divzero",
+            concat!(
+                "use lexicon core\n\n",
+                "scope dz_sym_cmp_and:\n",
+                "    given immutable state sym_rec\n",
+                "    step s1:\n",
+                "        verify (sym_rec > 0) and ((1 / 0) == 1) strictly\n",
+                "        otherwise hold with HOLD_DZ\n",
+                "    emit 1\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+            "division by zero",
+        ),
+        (
+            "symbolic_lhs_divzero",
+            concat!(
+                "use lexicon core\n\n",
+                "scope dz_sym_lhs:\n",
+                "    given immutable state sym_rec\n",
+                "    step s1:\n",
+                "        verify (sym_rec / 0) == 1 strictly\n",
+                "        otherwise hold with HOLD_DZ\n",
+                "    emit 1\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+            "division by zero",
+        ),
+        (
+            "invalid_window_verify",
+            concat!(
+                "use lexicon core\n\n",
+                "scope bad_win frozen:\n",
+                "    step s1:\n",
+                "        verify (5, 2] == (5, 2] strictly\n",
+                "        otherwise hold with HOLD_WIN\n",
+                "    emit 1\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+            "invalid window",
+        ),
+        (
+            "q4_out_of_range",
+            concat!(
+                "use lexicon core\n\n",
+                "scope bad_q4 frozen:\n",
+                "    step s1:\n",
+                "        verify q4(99) == q4(0) strictly\n",
+                "        otherwise hold with HOLD_Q4\n",
+                "    emit 1\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+            "out of range",
+        ),
+        (
+            "concrete_str_cmp",
+            concat!(
+                "use lexicon core\n\n",
+                "scope bad_cmp frozen:\n",
+                "    step s1:\n",
+                "        verify \"abc\" > 0 strictly\n",
+                "        otherwise hold with HOLD_CMP\n",
+                "    emit 1\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+            "comparison requires exact numeric",
+        ),
+    ] {
+        let p = tmp.path().join(format!("p0_2_extra_{}.ci", tag));
+        fs::write(&p, src).unwrap();
+        let run_out = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            run_out.status.code(),
+            Some(2),
+            "[P0-2] expected exit 2 on `{}`: stdout={} stderr={}",
+            tag,
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run_out.stderr).contains(expected_substr),
+            "[P0-2] expected `{}` in stderr for `{}`, got: {}",
+            expected_substr,
+            tag,
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+
+    // =========================================================================
+    // 3. `[P0-3]` Fail-closed on `derive` / `compute` with secondary prepositions (`over` / `with` / `by` / `under`) or distinct `direct_object != from`
+    // =========================================================================
+    let mut p0_3_bad_cases: Vec<(String, PathBuf)> = Vec::new();
+    for (tag, clause_line) in [
+        ("derive_over_before_from", "derive over 5 from 100"),
+        ("derive_from_before_over", "derive from 100 over 5"),
+        ("compute_with_before_from", "compute with 5 from 100"),
+        ("derive_under_before_from", "derive under 5 from 100"),
+        ("compute_by_before_from", "compute by 5 from 100"),
+        ("compute_mismatched_dobj", "compute 5 from 100"),
+    ] {
+        let p = tmp.path().join(format!("p0_3_{}.ci", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope bad_derive_mod frozen:\n",
+                    "    step guard:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_W8_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        {}\n",
+                    "        yielding immutable count y\n",
+                    "    emit y\n",
+                    "    falsify when:\n",
+                    "        y < 0\n"
+                ),
+                clause_line
+            ),
+        )
+        .unwrap();
+
+        let run_out = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            run_out.status.code(),
+            Some(2),
+            "[P0-3] cicode run must fail closed on `{}` (stdout={}, stderr={})",
+            tag,
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+
+        let comp_out = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-pure"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            !comp_out.status.success(),
+            "[P0-3] dec-pure compile must fail closed on `{}`",
+            tag
+        );
+        p0_3_bad_cases.push((tag.to_string(), p));
+    }
+
+    // Valid matching `compute x * 2 from x * 2` continues to succeed with identical output `14`!
+    let p0_3_ok = tmp.path().join("p0_3_matching_dobj_ok.ci");
+    fs::write(
+        &p0_3_ok,
+        concat!(
+            "use lexicon core\n\n",
+            "scope ok_matching_dobj frozen:\n",
+            "    given immutable count x = 7\n",
+            "    step guard:\n",
+            "        verify x > 0 strictly\n",
+            "        otherwise hold with HOLD_W8_GUARD\n",
+            "    step s1 after guard:\n",
+            "        compute x * 2 from x * 2\n",
+            "        yielding immutable count y\n",
+            "    emit y\n",
+            "    falsify when:\n",
+            "        y != 14\n"
+        ),
+    )
+    .unwrap();
+    let ok_run = Command::new(cicode_bin())
+        .args(["run", "--json"])
+        .arg(&p0_3_ok)
+        .output()
+        .unwrap();
+    assert!(ok_run.status.success());
+    let ok_doc = parse_json(&String::from_utf8(ok_run.stdout).unwrap()).unwrap();
+    assert_eq!(
+        ok_doc
+            .get("emits")
+            .and_then(|e| e.get("y"))
+            .and_then(JsonValue::as_int),
+        Some(14)
+    );
+
+    // =========================================================================
+    // 4. `[P1-1]` Reject asymmetric un-pre-bound `Stmt::When` yields & eliminate unbound scope-variable string leaks
+    // =========================================================================
+    let mut p1_1_cases: Vec<(String, PathBuf)> = Vec::new();
+    for (tag, src) in [
+        (
+            "asym_when_taken",
+            concat!(
+                "use lexicon core\n\n",
+                "scope asym_taken frozen:\n",
+                "    given immutable count x = 5\n",
+                "    step s1:\n",
+                "        when x > 0:\n",
+                "            derive from 10 yielding immutable count y\n",
+                "        otherwise:\n",
+                "            verify x <= 0 strictly\n",
+                "            otherwise hold with HOLD_W8_GUARD\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+        ),
+        (
+            "asym_when_untaken",
+            concat!(
+                "use lexicon core\n\n",
+                "scope asym_untaken frozen:\n",
+                "    given immutable count x = -1\n",
+                "    step s1:\n",
+                "        when x > 0:\n",
+                "            derive from 10 yielding immutable count y\n",
+                "        otherwise:\n",
+                "            verify x <= 0 strictly\n",
+                "            otherwise hold with HOLD_W8_GUARD\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+        ),
+        (
+            "asym_when_disjoint_vars",
+            concat!(
+                "use lexicon core\n\n",
+                "scope asym_disjoint frozen:\n",
+                "    given immutable count x = 5\n",
+                "    step guard:\n",
+                "        verify 1 == 1 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        when x > 0:\n",
+                "            derive from 10 yielding immutable count y\n",
+                "        otherwise:\n",
+                "            derive from 20 yielding immutable count z\n",
+                "    emit y\n",
+                "    falsify when:\n",
+                "        1 == 0\n"
+            ),
+        ),
+        (
+            "asym_when_inside_empty_foreach",
+            concat!(
+                "use lexicon core\n\n",
+                "scope asym_in_fe frozen:\n",
+                "    given count acc = 0\n",
+                "    step guard:\n",
+                "        verify acc == 0 strictly\n",
+                "        otherwise hold with HOLD_W8_GUARD\n",
+                "    step s1 after guard:\n",
+                "        for each count k over bounded [] at most 4:\n",
+                "            when k > 0:\n",
+                "                derive from 10 yielding immutable count only_pos\n",
+                "            otherwise:\n",
+                "                verify k <= 0 strictly\n",
+                "                otherwise hold with HOLD_W8_K\n",
+                "            derive from acc + k yielding count acc\n",
+                "    emit acc\n",
+                "    falsify when:\n",
+                "        acc < 0\n"
+            ),
+        ),
+    ] {
+        let p = tmp.path().join(format!("p1_1_{}.ci", tag));
+        fs::write(&p, src).unwrap();
+        let chk_out = Command::new(cicode_bin())
+            .args(["check", "--strict"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            chk_out.status.success(),
+            "[P1-1] fixture `{}` must converge to 0xFF first: {}",
+            tag,
+            String::from_utf8_lossy(&chk_out.stdout)
+        );
+        let run_out = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            run_out.status.code(),
+            Some(2),
+            "[P1-1] cicode run must fail closed on `{}` (stdout={}, stderr={})",
+            tag,
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run_out.stderr)
+                .contains("not bound across all non-holding 'when' branches"),
+            "[P1-1] expected branch completeness diagnostic on `{}`, got: {}",
+            tag,
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+
+        let comp_out = Command::new(cicode_bin())
+            .args(["compile", "--target", "dec-pure"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            !comp_out.status.success(),
+            "[P1-1] dec-pure compile must fail closed on `{}`",
+            tag
+        );
+        p1_1_cases.push((tag.to_string(), p));
+    }
+
+    // Defense-in-depth: variable yielded ONLY inside a holding branch cannot leak as string `"y"` in a later step!
+    let p1_1_leak_ci = tmp.path().join("p1_1_hold_branch_unbound_leak.ci");
+    fs::write(
+        &p1_1_leak_ci,
+        concat!(
+            "use lexicon core\n\n",
+            "scope hold_branch_leak frozen:\n",
+            "    given immutable count x = -1\n",
+            "    step s1:\n",
+            "        when x > 0:\n",
+            "            derive from 10 yielding immutable count y\n",
+            "            hold with HOLD_POS\n",
+            "        otherwise:\n",
+            "            verify x <= 0 strictly\n",
+            "            otherwise hold with HOLD_NEG\n",
+            "    emit y\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+    let leak_run = Command::new(cicode_bin())
+        .args(["run", "--json"])
+        .arg(&p1_1_leak_ci)
+        .output()
+        .unwrap();
+    assert_eq!(
+        leak_run.status.code(),
+        Some(2),
+        "[P1-1] unbound scope variable `y` must never leak as string \"y\": stdout={} stderr={}",
+        String::from_utf8_lossy(&leak_run.stdout),
+        String::from_utf8_lossy(&leak_run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&leak_run.stderr).contains("unbound scope variable 'y'"),
+        "expected unbound scope variable diagnostic, got: {}",
+        String::from_utf8_lossy(&leak_run.stderr)
+    );
+    p1_1_cases.push(("hold_branch_unbound_leak".to_string(), p1_1_leak_ci));
+
+    // =========================================================================
+    // 5. `[P1-2]` Reject non-sequence `Stmt::ForEach` iterables & run loop-body validation unconditionally
+    // =========================================================================
+    let mut p1_2_nonseq_cases: Vec<(String, PathBuf)> = Vec::new();
+    for (tag, given_decl, iter_expr) in [
+        ("window_iter", "    given exact window w = (0, 10]\n", "w"),
+        ("int_iter", "    given immutable count n = 42\n", "n"),
+        ("ratio_iter", "", "(1 / 2)"),
+        ("bool_iter", "    given immutable value b = true\n", "b"),
+        ("str_iter", "    given immutable value s = \"abc\"\n", "s"),
+        ("q4_iter", "", "q4(0)"),
+    ] {
+        let p = tmp.path().join(format!("p1_2_{}.ci", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope fe_nonseq frozen:\n",
+                    "{}",
+                    "    given count acc = 0\n",
+                    "    step guard:\n",
+                    "        verify acc == 0 strictly\n",
+                    "        otherwise hold with HOLD_W8_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        for each count item over bounded {} at most 16:\n",
+                    "            derive from acc + 1 yielding count acc\n",
+                    "    emit acc\n",
+                    "    falsify when:\n",
+                    "        acc < 0\n"
+                ),
+                given_decl, iter_expr
+            ),
+        )
+        .unwrap();
+
+        let run_out = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            run_out.status.code(),
+            Some(2),
+            "[P1-2] cicode run must fail closed on non-sequence `for each` `{}`: stdout={} stderr={}",
+            tag,
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run_out.stderr)
+                .contains("'for each' iterable must be a finite sequence"),
+            "[P1-2] expected finite-sequence diagnostic on `{}`, got: {}",
+            tag,
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        p1_2_nonseq_cases.push((tag.to_string(), p));
+    }
+
+    // Unconditional loop-body validation even when `iter` is an open symbolic `given`!
+    for (tag, loop_body, expected_err) in [
+        (
+            "var_collision",
+            "            derive from item * 2 yielding immutable count item\n",
+            "collides with yielded accumulator",
+        ),
+        (
+            "uninit_self_ref",
+            "            derive from item * 2 yielding immutable count s\n            then\n            derive from s + 1 yielding immutable count s\n",
+            "must be initialized before",
+        ),
+        (
+            "asym_when_in_sym_loop",
+            "            when item > 0:\n                derive from 10 yielding immutable count only_pos\n            otherwise:\n                verify item <= 0 strictly\n                otherwise hold with HOLD_W8_K\n",
+            "not bound across all non-holding 'when' branches",
+        ),
+    ] {
+        let p = tmp.path().join(format!("p1_2_sym_bad_{}.ci", tag));
+        fs::write(
+            &p,
+            format!(
+                concat!(
+                    "use lexicon core\n\n",
+                    "scope fe_sym_bad_body:\n",
+                    "    given immutable value sym_seq\n",
+                    "    step guard:\n",
+                    "        verify 1 == 1 strictly\n",
+                    "        otherwise hold with HOLD_W8_GUARD\n",
+                    "    step s1 after guard:\n",
+                    "        for each count item over bounded sym_seq at most 16:\n",
+                    "{}",
+                    "    emit 0\n",
+                    "    falsify when:\n",
+                    "        1 == 0\n"
+                ),
+                loop_body
+            ),
+        )
+        .unwrap();
+        let sym_chk = Command::new(cicode_bin())
+            .args(["check", "--strict"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            sym_chk.status.success(),
+            "symbolic fixture `{}` must pass check --strict: {}",
+            tag,
+            String::from_utf8_lossy(&sym_chk.stdout)
+        );
+        let sym_bad_run = Command::new(cicode_bin())
+            .args(["run", "--json"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            sym_bad_run.status.code(),
+            Some(2),
+            "[P1-2] loop-body validation `{}` must run unconditionally even on symbolic dry-run iterables: stderr={}",
+            tag,
+            String::from_utf8_lossy(&sym_bad_run.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&sym_bad_run.stderr).contains(expected_err),
+            "expected `{}` on `{}`, got: {}",
+            expected_err,
+            tag,
+            String::from_utf8_lossy(&sym_bad_run.stderr)
+        );
+    }
+
+    // =========================================================================
+    // 6. Live `cicode jit` + `cicode run --backend dec-aot` parity across all Wave 8 cases!
+    // =========================================================================
+    let Some((dec_bin, aod_root)) = live_jit_env() else {
+        return;
+    };
+
+    // Valid matching `compute x * 2 from x * 2` succeeds (`14`) in both `cicode jit` and `dec-aot`
+    for args in [
+        vec!["jit", "--dec-bin"],
+        vec!["run", "--backend", "dec-aot", "--dec-bin"],
+    ] {
+        let out = Command::new(cicode_bin())
+            .args(&args)
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(&p0_3_ok)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "expected valid p0_3_ok to succeed under {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "14");
+    }
+
+    // All `P0-1`, `P0-3`, `P1-1`, and `P1-2` invalid units fail closed at `admit`
+    // (`exit 66` `[admit / unsupported_feature]` in `cicode jit`, `exit 2` in `cicode run --backend dec-aot`)!
+    for (label, p) in p0_1_cases
+        .iter()
+        .chain(p0_3_bad_cases.iter())
+        .chain(p1_1_cases.iter())
+        .chain(p1_2_nonseq_cases.iter())
+    {
+        let jit_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            jit_out.status.code(),
+            Some(66),
+            "expected exit 66 (admit/unsupported_feature, never 65 or 0) in `cicode jit` for `{}`: stderr={}",
+            label,
+            String::from_utf8_lossy(&jit_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&jit_out.stderr).contains("[admit / unsupported_feature]"),
+            "expected `[admit / unsupported_feature]` in `cicode jit` stderr for `{}`, got: {}",
+            label,
+            String::from_utf8_lossy(&jit_out.stderr)
+        );
+
+        let aot_out = Command::new(cicode_bin())
+            .args(["run", "--backend", "dec-aot", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            aot_out.status.code(),
+            Some(2),
+            "expected exit 2 fail-closed admit error in `cicode run --backend dec-aot` for `{}`: stderr={}",
+            label,
+            String::from_utf8_lossy(&aot_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&aot_out.stderr).contains("error:"),
+            "expected `error:` diagnostic in `dec-aot` stderr for `{}`, got: {}",
+            label,
+            String::from_utf8_lossy(&aot_out.stderr)
+        );
+    }
+
+    // Also verify `__dec_jit_*` fails closed with `exit 66` in `dec-cadence`, `dec-timeline`, and `dec-markov`!
+    let staged_cad = tmp.path().join("staged_w8_cad");
+    fs::create_dir_all(staged_cad.join("cicode/main")).unwrap();
+    fs::create_dir_all(staged_cad.join("manual/cicode/cadence")).unwrap();
+    for rel in [
+        "cicode/main/relational_cadence.ci",
+        "cicode/main/relational_cadence.declaration.json",
+        "manual/cicode/cadence/cadence_import.ci",
+        "manual/cicode/cadence/manual_one_cadence_adapter.dec",
+    ] {
+        fs::copy(aod_root.join(rel), staged_cad.join(rel)).unwrap();
+    }
+    let orig_m1_cad_src =
+        fs::read_to_string(aod_root.join("manual/cicode/cadence/cadence_import.ci")).unwrap();
+    let cad_dec_jit_adapter = staged_cad
+        .join("manual/cicode/cadence")
+        .join("cad_dec_jit_adapter.ci");
+    fs::write(
+        &cad_dec_jit_adapter,
+        orig_m1_cad_src.replacen(
+            "local::manual_one_cadence_adapter::run_manual_one_cadence",
+            "local::manual_one_cadence_adapter::__dec_jit_getpid",
+            1,
+        ),
+    )
+    .unwrap();
+    let cad_dj_out = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&cad_dec_jit_adapter)
+        .output()
+        .unwrap();
+    assert_eq!(cad_dj_out.status.code(), Some(66));
+
+    let tl_dec_jit = tmp.path().join("tl_dec_jit.ci");
+    fs::write(
+        &tl_dec_jit,
+        concat!(
+            "use lexicon core\nuse lexicon bip_timeline\n\n",
+            "scope timeline_dj frozen:\n",
+            "    given immutable bip_reference reference_clock = \"clk_a\"\n",
+            "    given exact count event_id = 1\n",
+            "    given exact count initial_due = 0\n",
+            "    given exact count stride_bips = 5\n",
+            "    given immutable trace observations = [2, 12]\n",
+            "    step verify_recurrence:\n",
+            "        verify stride_bips >= 1 and initial_due >= 0 strictly\n",
+            "        otherwise hold with HOLD_INVALID_BIP_RECURRENCE\n",
+            "    step run_schedule after verify_recurrence:\n",
+            "        repeat_bip event_id on reference_clock from initial_due with stride_bips at observations\n",
+            "        yielding immutable bip_schedule __dec_jit_sched\n",
+            "    emit __dec_jit_sched\n",
+            "    falsify when:\n",
+            "        stride_bips < 1\n"
+        ),
+    )
+    .unwrap();
+    let tl_dj_out = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&tl_dec_jit)
+        .output()
+        .unwrap();
+    assert_eq!(tl_dj_out.status.code(), Some(66));
+
+    let mk_dec_jit = tmp.path().join("mk_dec_jit.ci");
+    fs::write(
+        &mk_dec_jit,
+        concat!(
+            "use lexicon core\nuse lexicon markov\n\n",
+            "scope markov_dj frozen:\n",
+            "    given immutable finite_model model\n",
+            "    given immutable window cuts = (0, 4]\n",
+            "    step guard:\n",
+            "        verify 1 == 1 strictly\n",
+            "        otherwise hold with HOLD_W8_GUARD\n",
+            "    step walk after guard:\n",
+            "        propagate model over cuts\n",
+            "        yielding immutable distribution __dec_jit_dist\n",
+            "    emit __dec_jit_dist\n",
+            "    falsify when:\n",
+            "        1 == 0\n"
+        ),
+    )
+    .unwrap();
+    let mk_dj_out = Command::new(cicode_bin())
+        .args(["jit", "--dec-bin"])
+        .arg(&dec_bin)
+        .arg("-I")
+        .arg(&aod_root)
+        .arg(&mk_dec_jit)
+        .output()
+        .unwrap();
+    assert_eq!(mk_dj_out.status.code(), Some(66));
+
+    // All `P0-2` pure division-by-zero traps fail closed (`exit 74` in `cicode jit`, non-zero trap in `dec-aot`)!
+    for (label, p) in &p0_2_pure_trap_cases {
+        let jit_out = Command::new(cicode_bin())
+            .args(["jit", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(p)
+            .output()
+            .unwrap();
+        assert_eq!(
+            jit_out.status.code(),
+            Some(74),
+            "[P0-2] expected exit 74 runtime division-by-zero trap in `cicode jit` for `{}`: stderr={}",
+            label,
+            String::from_utf8_lossy(&jit_out.stderr)
+        );
+
+        let aot_out = Command::new(cicode_bin())
+            .args(["run", "--backend", "dec-aot", "--dec-bin"])
+            .arg(&dec_bin)
+            .arg("-I")
+            .arg(&aod_root)
+            .arg(p)
+            .output()
+            .unwrap();
+        assert!(
+            !aot_out.status.success(),
+            "[P0-2] expected non-zero runtime trap in `dec-aot` for `{}`, got 0: stdout={}",
+            label,
+            String::from_utf8_lossy(&aot_out.stdout)
+        );
+    }
+}

@@ -137,13 +137,16 @@ fn stmts_have_foundation_null(stmts: &[Stmt]) -> bool {
 }
 
 pub fn is_reserved_cicode_ident(name: &str) -> bool {
-    name.starts_with("_cicode_") || name.starts_with("__cicode_") || name.starts_with("__Cicode")
+    name.starts_with("_cicode_")
+        || name.starts_with("__cicode_")
+        || name.starts_with("__Cicode")
+        || name.starts_with("__dec_jit_")
 }
 
 fn check_no_reserved_ident(name: &str) -> Result<(), String> {
     if is_reserved_cicode_ident(name) {
         return Err(format!(
-            "reserved internal identifier '{}' starting with '_cicode_' / '__cicode_' / '__Cicode' is forbidden in dec-pure lowering",
+            "reserved internal identifier '{}' starting with '_cicode_' / '__cicode_' / '__Cicode' / '__dec_jit_' is forbidden in dec-pure lowering",
             name
         ));
     }
@@ -1316,18 +1319,27 @@ fn lower_pure_clause(
         ));
     }
 
-    let src_expr = cl
-        .prepositions
-        .iter()
-        .find(|(p, _)| matches!(p.as_str(), "from" | "with" | "using" | "on" | "over"))
-        .map(|(_, e)| e)
-        .or(cl.direct_object.as_ref())
-        .ok_or_else(|| {
-            format!(
-                "line {}: verb '{}' lacks value expression in dec-pure lowering",
+    if cl.prepositions.len() > 1 || cl.prepositions.iter().any(|(p, _)| p != "from") {
+        return Err(format!(
+            "line {}: verb '{}' with secondary modifier prepositions is unsupported in pure-num dec-pure lowering",
+            cl.line, cl.verb
+        ));
+    }
+    let from_expr = cl.prepositions.first().map(|(_, e)| e);
+    if let (Some(dobj), Some(fe)) = (cl.direct_object.as_ref(), from_expr) {
+        if dobj.to_canonical_string() != fe.to_canonical_string() {
+            return Err(format!(
+                "line {}: verb '{}' with distinct direct object and 'from' expression is unsupported in pure-num dec-pure lowering",
                 cl.line, cl.verb
-            )
-        })?;
+            ));
+        }
+    }
+    let src_expr = from_expr.or(cl.direct_object.as_ref()).ok_or_else(|| {
+        format!(
+            "line {}: verb '{}' lacks value expression in dec-pure lowering",
+            cl.line, cl.verb
+        )
+    })?;
     let (val_expr, val_ty) = lower_typed_pure_expr(src_expr, var_types, &ctx.adapter_syms)
         .map_err(|e| format!("line {}: {}", cl.line, e))?;
 
